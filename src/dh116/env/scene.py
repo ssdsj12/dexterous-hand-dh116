@@ -344,8 +344,17 @@ def load_anatomical_reference(grasp, reference_sha256, *, root=ROOT):
     targets = tuple(tuple(hand['target_active_q_rad']) for hand in hands)
     for row in targets:
         expand(row)
-    return dict(root_pose_wxyz=poses, station_nodes=stations, rod_nodes_w_m=nodes,
-                target_active_q_rad=targets)
+    result = dict(root_pose_wxyz=poses, station_nodes=stations, rod_nodes_w_m=nodes,
+                  target_active_q_rad=targets)
+    if 'palm_approach' in ref:
+        approach = ref['palm_approach']
+        if grasp != 'power' or not isinstance(approach, dict) or set(approach) != {'wrist_height_above_station_m'}:
+            raise ValueError('Power requires an explicit per-hand palm approach height')
+        height = _array(approach['wrist_height_above_station_m'], (2,), 'Power palm approach height')
+        if not ((height > .03) & (height < .12)).all():
+            raise ValueError('Power palm approach heights must be in .03–.12 m')
+        result['palm_approach_height_m'] = height
+    return result
 
 def anatomical_hand_axes(asset, pose):
     """Measure longitudinal and thumb-side axes from original USD joint origins."""
@@ -494,6 +503,7 @@ def load_scene_inputs(path, expected_sha256, *, root=ROOT):
     return result
 from dh116.env.contracts import _SOURCE_UPPER
 PROXIMAL_LINK = 'finger52_link'
+POWER_THUMB_LINKS = ('finger12_link', 'finger13_link')
 load_param__LEGACY_LOAD_PARAMETERS = LoadParameters()
 
 def verify_hand_link_material(properties, profile, link, expected_envs):
@@ -615,9 +625,13 @@ def contact_links(values):
         return PADS
     if names == set((*HAND_NAMES, *PALM_NAMES)):
         return (*PADS, 'base_link')
-    if names == set((*HAND_NAMES, *PALM_NAMES, *PROXIMAL_NAMES)):
+    original = set((*HAND_NAMES, *PALM_NAMES, *PROXIMAL_NAMES))
+    if names == original:
         return (*PADS, 'base_link', PROXIMAL_LINK)
-    raise ValueError('both hands must bind the same original pad, palm and optional proximal layout')
+    thumb = {f'{side}.{link}' for side in scene_reset__SIDES for link in POWER_THUMB_LINKS}
+    if names == original | thumb:
+        return (*PADS, 'base_link', PROXIMAL_LINK, *POWER_THUMB_LINKS)
+    raise ValueError('both hands must bind the same pad, palm and phalanx layout')
 
 def verify_drive_readback(stiffness, damping, effort, parameters=None):
     """Fail before training if the simulator did not apply the requested limits."""
@@ -646,7 +660,149 @@ def verify_material_properties(properties, profile, expected_shapes):
     return dict(shapes=expected_shapes, static_friction=values[0, :, 0].tolist(), dynamic_friction=values[0, :, 1].tolist(), restitution=values[0, :, 2].tolist())
 ERROR_FIELDS = tuple(('finger_goal_max_error_' + side for side in teach_pose_goal__SIDES))
 
-def load_task_scene(grasp, *, root=ROOT, full_grasp=False):
+def _near_wire_receipt(source_sha256, candidate):
+    if (not isinstance(candidate, dict)
+            or set(candidate) != {'source_scene_sha256', 'root_pose_wxyz', 'active_q_rad'}
+            or candidate['source_scene_sha256'] != source_sha256):
+        raise ValueError('near-wire Reset must identify its source scene')
+    return _digest(dict(schema='dh116-near-wire-reset-v1', candidate=candidate))
+
+
+def task_scene_sha256(task, *, full_grasp, near_wire=False):
+    spec = task.get('full_scene_input', task['scene_input']) if full_grasp else task['scene_input']
+    scene_sha = spec['sha256']
+    if near_wire:
+        if not full_grasp:
+            raise ValueError('near-wire Reset requires the full-grasp scene')
+        scene_sha = _near_wire_receipt(scene_sha, task.get('near_wire_reset'))
+    rise = task.get('support_raise_m', 0) if full_grasp else 0
+    if rise:
+        if task.get('grasp') != 'power':
+            raise ValueError('support raise requires the full Power scene')
+        scene_sha = _support_rise_receipt(scene_sha, rise)
+    return scene_sha
+
+
+def near_wire_scene_inputs(inputs, candidate):
+    '''Bind measured pre-grasp roots and finger angles to the unchanged supported wire.'''
+    receipt = _near_wire_receipt(inputs['manifest_sha256'], candidate)
+    original = _seed(inputs['authored_seed'])
+    archive = dict(inputs['archive'])
+    if archive['task'] is None or inputs.get('anatomical_placement') is None:
+        raise ValueError('near-wire Reset requires the original anatomical supported scene')
+    poses = _array(candidate['root_pose_wxyz'], (2, 7), 'near-wire world wrist pose')
+    _require_anatomical_hand_positions(poses, inputs['authored_rod_nodes'][20])
+    active = _array(candidate['active_q_rad'], (2, 6), 'near-wire active angles')
+    roots = poses.copy()
+    roots[:, :3] -= original['origin']
+    roots[:, :2] -= original['root_xy']
+    roots[:, 2] -= original['initial_offset_m']
+    seed = prepare_reset_state(
+        hand_roots=dict(zip(ANATOMICAL_SIDES, roots, strict=True)), origin=original['origin'],
+        root_xy=original['root_xy'], initial_offset_m=original['initial_offset_m'],
+        joint_positions=[expand(row).tolist() for row in active], joint_velocities=[[0.] * 11 for _ in roots],
+        source_description=receipt,
+    )
+    layout = dict(inputs['author_layout'], hand_roots={}, active_joints={})
+    hands = {}
+    for i, side in enumerate(ANATOMICAL_SIDES):
+        root = scene_input__np.asarray(seed['authored_root_seed_w'][i]).copy()
+        root[2] -= BUILDER_OFFSET_M
+        layout['hand_roots'][side] = root
+        layout['active_joints'][side] = active[i]
+        hands[side] = dict(archive['task']['hands'][side], pose_wxyz=seed['reset_root_pose_w'][i])
+    archive['task'] = dict(archive['task'], hands=hands)
+    archive['task_seed_sha256'] = seed['sha256']
+    return dict(inputs, manifest_sha256=receipt, archive=archive, author_layout=layout,
+                authored_seed=seed, reset=dict(inputs['reset'], seed=seed))
+
+
+
+def _support_rise_receipt(source_sha256, rise):
+    return _digest(dict(schema='dh116-power-support-rise-v1', source_scene_sha256=source_sha256, rise_m=rise))
+
+
+def raise_power_supports(inputs, rise):
+    """Extend both static supports and translate the supported Reset geometry."""
+    np = scene_input__np
+    archive = inputs['archive']
+    task = archive['task']
+    if (inputs['grasp'] != 'power' or task is None or inputs.get('anatomical_placement') is None
+            or not np.isfinite(rise) or not 0 < rise <= .05):
+        raise ValueError('Power support rise requires its supported scene and a rise in (0, .05] m')
+    receipt = _support_rise_receipt(inputs['manifest_sha256'], rise)
+
+    def shifted(value):
+        out = np.array(value, copy=True)
+        out[..., 2] += rise
+        return out
+
+    original = _seed(inputs['authored_seed'])
+    roots = shifted(original['hand_roots'])
+    seed = prepare_reset_state(
+        hand_roots=dict(zip(ANATOMICAL_SIDES, roots, strict=True)), origin=original['origin'],
+        root_xy=original['root_xy'], initial_offset_m=original['initial_offset_m'],
+        joint_positions=original['joint_positions'], joint_velocities=original['joint_velocities'],
+        source_description=receipt,
+    )
+    supports = []
+    support_scene = dict(task['support_scene'])
+    old_supports = support_scene['supports']
+    if len(old_supports) != 2:
+        raise ValueError('exactly two fixed end supports required')
+    for support in old_supports:
+        center = list(support['center_m'])
+        size = list(support['size_m'])
+        center[2] += rise / 2
+        size[2] += rise
+        supports.append(dict(support, center_m=center, size_m=size))
+    support_scene['supports'] = supports
+    for key in ('dz_m', 'clearance_m', 'lift_reference_bottom_m'):
+        support_scene[key] += rise
+
+    plan = dict(archive['mesh_plan'])
+    entries = {entry['name']: entry for entry in plan['entries']}
+    for slot, (old, support) in enumerate(zip(old_supports, supports, strict=True)):
+        name = f'support_{slot}'
+        entry = entries[name]
+        xyz, quaternion = entry['static_pose']
+        if (not np.allclose(xyz, old['center_m'], rtol=0, atol=1e-7)
+                or not np.allclose(quaternion, (0, 0, 0, 1), rtol=0, atol=1e-7)):
+            raise ValueError('source SDF pose differs from its static end support')
+        half = np.asarray(support['size_m'], dtype=float) / 2
+        spacing = float(entry['spacing'])
+        margin = -np.asarray(entry['origin'], dtype=float) - np.asarray(old['size_m']) / 2
+        if not (margin > 0).all():
+            raise ValueError('original supported SDF needs a positive box margin')
+        lower = -(half + margin)
+        shape = np.ceil(2 * (half + margin) / spacing - 1e-6).astype(int) + 1
+        axes = [lower[i] + np.arange(shape[i]) * spacing for i in range(3)]
+        lattice = np.stack(np.meshgrid(*axes, indexing='ij'), axis=-1)
+        delta = np.abs(lattice) - half
+        values = np.linalg.norm(delta.clip(min=0), axis=-1) + np.minimum(delta.max(axis=-1), 0)
+        entries[name] = dict(entry, values=values.astype(np.float32), origin=lower.astype(np.float32),
+                             static_pose=[np.asarray(support['center_m'], dtype=np.float32), quaternion])
+    plan['entries'] = [entries[entry['name']] for entry in plan['entries']]
+    plan['sha256'] = _support_rise_receipt(plan['sha256'], rise)
+
+    old_layout = inputs['author_layout']
+    layout = dict(old_layout, wire_center=shifted(old_layout['wire_center']),
+                  wire_points=shifted(old_layout['wire_points']),
+                  hand_roots={side: shifted(pose) for side, pose in old_layout['hand_roots'].items()})
+    old_reset = inputs['reset']
+    reset = dict(old_reset, seed=seed,
+                 rod_reset=dict(old_reset['rod_reset'], node_positions=shifted(old_reset['rod_reset']['node_positions'])),
+                 pad_poses_xyzw={name: (shifted(xyz), quat)
+                                 for name, (xyz, quat) in old_reset['pad_poses_xyzw'].items()})
+    hands = {side: dict(task['hands'][side], pose_wxyz=seed['reset_root_pose_w'][i])
+             for i, side in enumerate(ANATOMICAL_SIDES)}
+    task = dict(task, hands=hands, support_scene=support_scene, rod_nodes_w_m=shifted(task['rod_nodes_w_m']))
+    archive = dict(archive, task=task, mesh_plan=plan, task_seed_sha256=seed['sha256'])
+    return dict(inputs, manifest_sha256=receipt, archive=archive, author_layout=layout,
+                authored_seed=seed, authored_rod_nodes=shifted(inputs['authored_rod_nodes']), reset=reset)
+
+
+def load_task_scene(grasp, *, root=ROOT, full_grasp=False, near_wire=False):
     from types import SimpleNamespace
     root = scene_input__Path(root)
     task = scene_input__json.loads((root / 'configs/tasks' / (grasp + '.json')).read_text())
@@ -654,6 +810,13 @@ def load_task_scene(grasp, *, root=ROOT, full_grasp=False):
     inputs = load_scene_inputs(root / spec['path'], spec['sha256'], root=root)
     if inputs['grasp'] != grasp:
         raise ValueError('independent grasp scene identity differs')
+    expected = task_scene_sha256(task, full_grasp=full_grasp, near_wire=near_wire)
+    if near_wire:
+        inputs = near_wire_scene_inputs(inputs, task['near_wire_reset'])
+    if full_grasp and task.get('support_raise_m'):
+        inputs = raise_power_supports(inputs, task['support_raise_m'])
+    if inputs['manifest_sha256'] != expected:
+        raise ValueError('loaded scene differs from its task identity')
     archive = SimpleNamespace(**inputs['archive'])
     archive.scene_inputs = inputs
     return (archive, inputs['reset'])

@@ -293,3 +293,275 @@ def test_wrist_projection_matches_issued_mount_targets_at_rotated_hard_stop():
     assert (world[..., 2] >= base[..., 2] - 1e-8).all()
     torch.testing.assert_close(projection['projected_root_poses'][..., :3], world, atol=1e-9, rtol=0)
     torch.testing.assert_close(projection['palm_offsets_m'], world - control.roots[..., :3], atol=1e-9, rtol=0)
+
+
+
+def test_clamp_lift_dwell_is_consecutive_and_lane_local():
+    from dh116.hand.safety import stable_clamp_step
+    ticks = torch.zeros(2, dtype=torch.long)
+    for _ in range(95):
+        ticks, unlocked = stable_clamp_step(ticks, torch.tensor([True, True]), required_steps=96)
+    assert not unlocked.any()
+    ticks, unlocked = stable_clamp_step(ticks, torch.tensor([True, False]), required_steps=96)
+    assert unlocked.tolist() == [True, False]
+    assert ticks.tolist() == [96, 0]
+    ticks, unlocked = stable_clamp_step(ticks, torch.tensor([False, True]), required_steps=96)
+    assert ticks.tolist() == [0, 1] and not unlocked.any()
+
+
+
+def test_reduced_dof_wrist_alignment_does_not_need_finger_arrival():
+    from dh116.physics.runtime import NativeTensorPhysicsRuntime
+    fields = dict(wrist_goal_m=torch.tensor([0.009, 0.001, 0.012]),
+                  wrist_goal_rad=torch.tensor([0.1, 0.2, 0.1]))
+    assert NativeTensorPhysicsRuntime.wrist_aligned(fields).tolist() == [True, False, False]
+
+
+def test_coordinated_lift_preserves_clamp_until_lost_and_shares_mount_headroom():
+    control, stamp, state, _, _, _, _ = control_fixture(soft_constraints=True)
+    control.invalidate()
+    control.fixed_fingers = (3, 4, 5, 9, 10, 11)
+    anchors = state['root_pose_wxyz']
+    angle = torch.tensor(torch.pi / 8, dtype=torch.float64)
+    anchors[0, 0, 3] = angle.cos()
+    anchors[0, 0, 5] = angle.sin()
+    root = control.roots
+    control.palms[0, 0, 0] = -0.085
+    control.palms[0, 0, 2] = 0.1 * 2 ** .5 - 0.085 - 0.000025
+    measured = root.clone()
+    measured[..., :3] += control.palms
+    pose = torch.cat([state['q'][:, side, control.active[side]].double()
+                      for side in (0, 1)], dim=1)
+    action = torch.zeros(2, 24)
+    action[:, :12] = -1
+    action[:, (14, 17)] = torch.tensor([1., -.25])
+    actor_request = action.clone()
+
+    def prepare(clamped, reference, ready, clearance=.01):
+        control.pending = None
+        return control.prepare(action, state, torch.full((2, 2), clearance, dtype=torch.float64),
+                               measured, stamp=stamp, grasp_lift=(clamped, reference, ready))
+
+    clamped = torch.tensor([True, False])
+    ready = torch.tensor([True, False])
+    reference = pose.clone()
+    reference[1] = torch.nan
+    good = prepare(clamped, reference, ready)
+    dz = good['projection']['projected_root_poses'][..., 2] - measured[..., 2]
+    torch.testing.assert_close(dz[0, 0], dz[0, 1], rtol=0, atol=1e-8)
+    assert 0 < dz[0, 0] <= .000026
+    assert dz[1, 0] > 0 > dz[1, 1]
+    for side in (0, 1):
+        first = state['backend_targets'][0, side, control.active[side][0]]
+        assert 0 < first - good['expected'][side][0, 0] < .001
+        torch.testing.assert_close(good['expected'][side][:, 3:6],
+                                   state['backend_targets'][:, side, control.active[side][3:]])
+    assert torch.equal(action, actor_request)
+    assert not good['constraint_failure'].any()
+
+    # Losing support releases both the finger band and coordinated wrist command.
+    reference[0] = torch.nan
+    recovery = prepare(torch.zeros_like(clamped), reference, torch.zeros_like(ready))
+    dz = recovery['projection']['projected_root_poses'][..., 2] - measured[..., 2]
+    assert dz[0, 0] > 0 > dz[0, 1]
+    assert (state['backend_targets'][0, 0, control.active[0][0]]
+            - recovery['expected'][0][0, 0]) > .002
+
+    # On re-acquisition the measured shape can differ from the old command.
+    # Bring the target back at its normal rate before permitting lift.
+    reference[0] = pose[0]
+    state['backend_targets'][0, 0, control.active[0][0]] += .09
+    catchup = prepare(clamped, reference, ready)
+    dz = catchup['projection']['projected_root_poses'][..., 2] - measured[..., 2]
+    torch.testing.assert_close(dz[0], torch.zeros_like(dz[0]), atol=1e-8, rtol=0)
+    drift = state['backend_targets'][0, 0, control.active[0][0]] - catchup['expected'][0][0, 0]
+    assert .002 < drift <= .002501
+
+    # Infeasible hold at the table must go through the original safe projection.
+    blocked = prepare(clamped, reference, torch.zeros_like(ready), clearance=.0019)
+    assert blocked['constraint_failure'][0]
+    required_z = root[..., 2] + blocked['projection']['safe_z_offset_m']
+    assert (blocked['projection']['projected_root_poses'][0, :, 2] >= required_z[0] - 1e-8).all()
+
+
+def test_per_hand_capture_survives_load_dip_and_requires_current_bilateral_for_ascent():
+    from dh116.physics.runtime import NativeTensorPhysicsRuntime
+
+    rt = NativeTensorPhysicsRuntime.__new__(NativeTensorPhysicsRuntime)
+    rt.ctrl, _, rt.state, _, _, _, _ = control_fixture(soft_constraints=True)
+    rt.gated_lift = True
+    rt._clamp_dwell_steps = 96
+    rt._clamp_steps = torch.zeros(2, dtype=torch.long)
+    rt._stable_clamp_s = rt._clamp_steps.double()
+    rt._lift_unlocked = rt._clamp_steps.bool()
+    rt._grasp_latched = rt._lift_unlocked.clone()
+    rt._grasp_pose = torch.full((2, 12), torch.nan, dtype=torch.float64)
+    rt._grasp_force = torch.zeros((2, 2, 2), dtype=torch.float64)
+    rt._held_measured_q = rt._grasp_pose.clone()
+    rt._filtered_load = torch.zeros_like(rt._grasp_force)
+    rt._force_integral = torch.zeros_like(rt._grasp_force)
+    rt._hold_trim = torch.zeros_like(rt._grasp_force)
+    rt._hand_ticks = torch.zeros((2, 2), dtype=torch.long)
+    rt._hand_lost_ticks = torch.zeros_like(rt._hand_ticks)
+    z = torch.zeros(2)
+    rt.reward = SimpleNamespace(_median=z, _min=z)
+    rt.config = SimpleNamespace(success={'net_lift_m': .03})
+    rt.last = SimpleNamespace(fields=dict(median_z=z, min_z=z, off_table=z.bool(), no_external_support=z.bool()))
+    rt.state['backend_targets'][0, 0, rt.ctrl.active[0][0]] = .21
+    loads = torch.full_like(rt._grasp_force, .41)
+    def step(left, right):
+        sides = torch.tensor([[left, right], [False, False]])
+        rt._count_clamp(sides.all(1), sides, loads)
+    for _ in range(8):
+        step(True, False)
+    assert rt._grasp_pose[0, 0].item() == pytest.approx(.21)
+    assert rt._grasp_pose[0, 6:].isnan().all() and rt._grasp_pose[1].isnan().all()
+    rt.state['backend_targets'][0, 0, rt.ctrl.active[0][0]] = .35
+    for _ in range(96):
+        step(True, True)
+    assert rt._grasp_lift_control()[2].tolist() == [True, False]
+    anchor = rt._grasp_pose[0].clone()
+    loads.fill_(.12)
+    step(False, True)
+    assert rt._grasp_lift_control()[0].tolist() == [True, False]
+    assert not rt._grasp_lift_control()[2].any()
+    torch.testing.assert_close(rt._grasp_pose[0], anchor)
+    assert (rt._grasp_force[0] == .41).all()
+    for _ in range(95):
+        step(True, True)
+    assert not rt._lift_unlocked.any()
+    step(True, True)
+    assert rt._lift_unlocked.tolist() == [True, False]
+    torch.testing.assert_close(rt._grasp_pose[0], anchor)
+
+    loads[:, 0] = 0
+    for _ in range(120):
+        step(False, True)
+    assert rt._grasp_pose[0, :6].isnan().all() and rt._grasp_force[0, 0].count_nonzero() == 0
+    torch.testing.assert_close(rt._grasp_pose[0, 6:], anchor[6:])
+    assert not rt._lift_unlocked[0]
+
+
+@pytest.mark.parametrize('style,digits', [('pinch', 2), ('tripod', 3), ('power', 5)])
+def test_reference_closure_preserves_authority_and_regulates_individual_pads(style, digits):
+    from dh116.hand.safety import guided_closure_action
+    q = torch.zeros((2, 12), dtype=torch.float64)
+    reference = q[0].reshape(2, 6)
+    request = torch.zeros((2, 24), dtype=q.dtype)
+    loads = q.new_zeros(2, 2, digits + (style == 'power'))
+    enabled = torch.tensor([True, False])
+    guided = guided_closure_action(request, q, reference, loads, style, enabled)
+    assert (guided[0, 1:digits + 1] > 0).all() and guided[0, 0] == 0
+    assert guided[1].count_nonzero() == 0
+    assert torch.equal(guided[:, 12:], request[:, 12:])
+    loads[0, 0, 0] = 2.0
+    guided = guided_closure_action(request, q, reference, loads, style, enabled)
+    assert guided[0, 1] < 0 and guided[0, 2] > 0
+    request[:, 1::2] = -1
+    request[:, ::2] = 1
+    assert torch.equal(request, guided_closure_action(request, q, reference, loads, style, enabled))
+
+@pytest.mark.parametrize('style,digits', [('pinch', 2), ('tripod', 3), ('power', 5)])
+def test_held_hand_resists_policy_reopening_while_peer_seeks(style, digits):
+    from dh116.hand.safety import guided_closure_action
+    q = torch.zeros((1, 12), dtype=torch.float64)
+    goal = torch.full((1, 2, 6), .1, dtype=q.dtype)
+    force = q.new_zeros(1, 2, digits + (style == 'power'))
+    force[:, 0] = .3
+    if style == 'tripod':
+        force[:, 0, 0] = .6
+    retained = force.clone()
+    request = -torch.ones((1, 24), dtype=q.dtype)
+    enabled = torch.tensor([True])
+    result = guided_closure_action(request, q, goal, force, style, enabled, retained)
+    torch.testing.assert_close(result[0, 1:digits+1], torch.zeros(digits, dtype=q.dtype))
+    if style == 'power':
+        assert (result[0, 7:12] > 0).all()
+    force[0, 0, 1] = 0
+    recovery = guided_closure_action(request, q, goal, force, style, enabled, retained)
+    assert recovery[0, 2] > 0
+    force[0, 0, 1] = 3.
+    relief = guided_closure_action(request, q, goal, force, style, enabled, retained)
+    assert relief[0, 2] < 0 and (request == -1).all()
+
+def test_drive_preload_is_not_mistaken_for_lift_pose_drift():
+    control, stamp, state, _, _, _, _ = control_fixture(soft_constraints=True)
+    control.invalidate()
+    measured = torch.cat([state['q'][:, s, ids].double() for s, ids in enumerate(control.active)], 1)
+    drive = measured.clone()
+    drive[:, 1] += .05
+    state['backend_targets'][:, 0, control.active[0][1]] = drive[:, 1]
+    action = torch.zeros((2, 24))
+    action[:, (14, 17)] = 1
+    ready = torch.ones(2, dtype=torch.bool)
+    state['q'][1, 0, control.active[0][1]] -= .06
+    trans = control.prepare(action, state, torch.full((2, 2), .02), control.roots,
+                            stamp=stamp, grasp_lift=(ready, drive, ready), held_measured_q=measured)
+    delta = trans['projection']['coordinated_lift_delta_m']
+    assert delta[0] > 0 and delta[1] == 0
+
+
+def test_latched_pi_is_per_hand_and_freezes_without_valid_opposition():
+    from types import SimpleNamespace
+    from dh116.physics.runtime import NativeTensorPhysicsRuntime
+
+    load = torch.tensor([[[.4, .4], [.8, .8]]], dtype=torch.float64)
+    rt = SimpleNamespace(style="pinch", _grasp_force=load.clone(), _filtered_load=load.clone(),
+                         _hold_trim=torch.zeros_like(load), _force_integral=torch.zeros_like(load))
+    neither = torch.zeros((1, 2), dtype=torch.bool)
+    left = torch.tensor([[True, False]])
+    weak = .25 * load
+    for _ in range(160):
+        NativeTensorPhysicsRuntime._update_hold_trim(rt, weak, left, neither, neither)
+    assert (rt._hold_trim[0, 0] > 0).all() and rt._hold_trim[0, 0].max() <= .03 * 160 / 480
+    assert not rt._hold_trim[0, 1].any()
+    frozen = rt._hold_trim.clone()
+    NativeTensorPhysicsRuntime._update_hold_trim(rt, weak * 0, neither, neither, neither)
+    torch.testing.assert_close(rt._hold_trim, frozen)
+    NativeTensorPhysicsRuntime._update_hold_trim(rt, weak * 0, neither, neither, left)
+    assert not rt._hold_trim.any() and not rt._force_integral.any()
+
+
+def test_power_palm_acquisition_delays_thumb_and_reopens_only_unseated_hand():
+    from dh116.physics.runtime import NativeTensorPhysicsRuntime
+
+    open_goal = torch.zeros(1, 2, 6)
+    closed_goal = torch.full((2, 6), .9)
+    measured = open_goal.clone()
+    runtime = SimpleNamespace(
+        n=1, _power_entry_gap=torch.tensor([[.006, .020]]),
+        _power_entry_ticks=torch.full((1, 2), 23), _power_open_goal=open_goal,
+        _power_seated_z=torch.zeros(1, 2), clear=torch.full((1, 2), .020),
+        _closure_goal=closed_goal, state={'q': measured, 'backend_targets': measured.clone()},
+        nodes=torch.zeros(1, 41, 3), wrist_stations=torch.tensor([[7, 33]]),
+        power_palm_approach=torch.tensor([.07, .07]), _lift_unlocked=torch.tensor([False]),
+        ctrl=SimpleNamespace(active=(list(range(6)), list(range(6))), roots=torch.zeros(1, 2, 7),
+                             palms=torch.zeros(1, 2, 3), rates={'wrist_rate_m_s': .05}),
+    )
+    policy = torch.ones(1, 24)
+    held = torch.zeros(1, 2, dtype=torch.bool)
+    anchor = torch.full_like(open_goal, torch.nan)
+    halted = torch.tensor([False])
+    command, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
+    assert not command[0, :2].any() and not command[0, 6:12].any()
+    torch.testing.assert_close(goal[0, 0, :2], open_goal[0, 0, :2])
+    torch.testing.assert_close(goal[0, 0, 2:], closed_goal[0, 2:])
+    torch.testing.assert_close(goal[0, 1], open_goal[0, 1])
+    measured[0, 0, 2:] = closed_goal[0, 2:]
+    command, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
+    assert command[0, :2].all()
+    torch.testing.assert_close(goal[0, 0], closed_goal[0])
+    runtime.clear[0, 0] = .0021
+    command, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
+    assert not command[0, :6].any() and command[0, 14] > 0
+    torch.testing.assert_close(goal[0, 0], runtime.state['backend_targets'][0, 0])
+    runtime._power_entry_gap[0, 0] = .015
+    command, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
+    assert not command[0, :6].any() and command[0, 14] > 0
+    torch.testing.assert_close(goal[0, 0], runtime.state['backend_targets'][0, 0])
+    runtime.clear[0, 0] = .020
+    held[0, 1] = True
+    anchor[0, 1] = .7
+    _, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
+    torch.testing.assert_close(goal[0, 0], open_goal[0, 0])
+    torch.testing.assert_close(goal[0, 1], anchor[0, 1])

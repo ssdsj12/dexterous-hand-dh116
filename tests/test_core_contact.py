@@ -51,11 +51,11 @@ def test_native_training_flat_capture_reuses_bound_reductions():
     assert rejected['valid'].tolist() == [True, False]
     raw['lane_meta_gpu'][1, 1] = 0
     raw['indices_gpu'][0, 0] = -1
-    malformed = flat_cuda_pair_capture(
-        raw, n=2, vertices=41, meshes=2, substeps=12, device='cpu',
-        expected_owner_time_s=0.1, strict_audit=False,
-    )
-    assert malformed['valid'].tolist() == [False, False]
+    with pytest.raises(ValueError, match='indices'):
+        flat_cuda_pair_capture(
+            raw, n=2, vertices=41, meshes=2, substeps=12, device='cpu',
+            expected_owner_time_s=0.1, strict_audit=False,
+        )
     raw['indices_gpu'][0, 0] = 0
     raw['node_forces_gpu'][1, 0, 0] += 0.002
     rejected = flat_cuda_pair_capture(
@@ -229,6 +229,17 @@ def test_flat_reward_readout_separates_light_contact_from_vertical_carry():
     torch.testing.assert_close(result['support_vertical_n'], nodes.new_tensor([0, 0, 0.12]))
     torch.testing.assert_close(result['hand_vertical_n'], nodes.new_tensor([0, 0, 0.06]))
     torch.testing.assert_close(result['balanced_hand_vertical_n'], nodes.new_tensor([0, 0, 0.04]))
+    # A lateral normal with upward friction and a tilted normal are different mechanisms.
+    readout.trace_pad_vertical = True
+    vectors[(indices[:, 0] == 2) & (indices[:, 3] == 2), 3:6] = nodes.new_tensor([0.8, 0, 0.6])
+    packet['normal_force'] = (vectors[:, 3:6] * vectors[:, 6:9]).sum(-1)
+    readout(packet, nodes)
+    diag = readout.last_diagnostics
+    torch.testing.assert_close(diag['pad_normal_z_mean'][2, :, 0], nodes.new_tensor([0, 0.6]))
+    torch.testing.assert_close(diag['pad_normal_vertical_n'][2, :, 0], nodes.new_tensor([0, 0.0552]))
+    torch.testing.assert_close(diag['pad_tangential_vertical_n'][2, :, 0], nodes.new_tensor([0.04, -0.0352]))
+    assert not diag['pad_normal_z_mean'][:, :, 1].any()
+    assert not readout(packet, nodes)['bilateral_support'].any()
     nodes[0, 8, 1] = 0.15  # A left material node displaced into the right world half.
     assert readout(packet, nodes)['load_progress_left'][0] == 0
 
@@ -347,3 +358,155 @@ def test_native_float_clock_uses_exact_advance_once_ulp_is_large():
     assert solver_clock_matches(float(old), float(known), steps=1)
     assert not solver_clock_matches(float(old), float(known + dt), steps=1)
     assert not solver_clock_matches(float(old), float(old), steps=1)
+
+
+
+def test_flat_global_count_mismatch_and_local_nonfinite_are_distinct():
+    raw = flat()
+    options = dict(n=2, vertices=41, meshes=2, substeps=12, device='cpu',
+                   expected_owner_time_s=0.1, strict_audit=False)
+    raw['indices_gpu'][3, 0] = 0
+    with pytest.raises(ValueError, match='lane counts'):
+        flat_cuda_pair_capture(raw, **options)
+    raw['indices_gpu'][3, 0] = 1
+    raw['vectors_gpu'][3, 7] = float('nan')
+    packet = flat_cuda_pair_capture(raw, **options)
+    assert packet['valid'].tolist() == [True, False]
+    assert packet['lane_failure_bits'].tolist() == [0, 2]
+    assert packet['env_ids'].tolist() == [0, 0, 0]
+    assert not packet['mesh_wrenches'][1].any()
+    assert not packet['node_forces'][1].any()
+
+
+@pytest.mark.parametrize('force_band_n', (None, (.4, 2.5)))
+def test_grip_balance_uses_substep_normal_loads_and_grasp_specific_ratios(force_band_n):
+    from dh116.physics.runtime import GraspContactReadout
+
+    for grasp, target in (('pinch', (.4, .4)), ('tripod', (.4, .2, .2)),
+                          ('power', (.06, .12, .12, .12, .12, .26))):
+        count = len(target)
+        pads = (*GraspContactReadout.PADS, 'base_link')[:count]
+        names = tuple(f'{side}.{pad}' for side in ('left', 'right') for pad in pads)
+        names += GraspContactReadout.SUPPORTS
+        loads = torch.tensor(target, dtype=torch.float64).expand(9, 12, 2, count).clone()
+        loads[1, :, 1] *= .5
+        loads[2, :, :, 0] += .05
+        loads[2, :, :, 1] -= .05
+        loads[3, :, :, -1] = 0
+        loads[4] *= 5
+        loads[5, 1:] = 0
+        loads[6] = 0
+        if grasp == 'tripod':
+            loads[7, :, :, 1] += .09
+            loads[7, :, :, 2] -= .09
+        keys = torch.tensor([(env, step, node, side * count + pad)
+                             for env in range(len(loads)) for step in range(12)
+                             for side, node in enumerate((8, 32)) for pad in range(count)])
+        force = loads.flatten()
+        vectors = force.new_zeros((len(keys), 12))
+        positive = (keys[:, 3] % count == 0)
+        if grasp == 'power':
+            positive |= keys[:, 3] % count == 5
+        vectors[:, 3] = torch.where(positive | (keys[:, 0] == 8), 1., -1.)
+        vectors[:, 6] = force * vectors[:, 3]
+        nodes = force.new_zeros((len(loads), 41, 3))
+        nodes[..., 1] = torch.linspace(-.25, .25, 41)
+        readout = GraspContactReadout(grasp, names, device='cpu', balance_enabled=True,
+                                      force_band_n=force_band_n)
+        result = readout(dict(env_ids=keys[:, 0], indices=keys[:, 1:],
+                              vectors=vectors, normal_force=force), nodes)
+        score = result['grip_balance']
+        assert score[0] == 1
+        assert 0 < score[1] < score[0]
+        if grasp != 'power':
+            assert 0 < score[2] < score[0]
+        else:
+            assert score[2] == score[0]
+        if grasp == 'tripod':
+            assert 0 < score[7] < score[0]
+        assert score[3] == score[6] == score[8] == 0
+        assert result['bilateral_support'][4]
+        torch.testing.assert_close(score[4], score.new_tensor(1.0 if force_band_n is None else .4))
+        torch.testing.assert_close(score[5], score[0] / 12)
+
+
+def test_power_wrap_is_independent_of_load_shares_and_rejects_empty_and_wrong_side_grasps():
+    from dh116.physics.runtime import GraspContactReadout
+
+    names = tuple(side + '.' + pad for side in ('left', 'right')
+                  for pad in (*GraspContactReadout.PADS, 'base_link', 'finger52_link'))
+    readout = GraspContactReadout('power', (*names, 'table', 'support_0', 'support_1'), device='cpu')
+    nodes = torch.zeros(4, 41, 3, dtype=torch.float64)
+    nodes[..., 1] = torch.linspace(-.25, .25, 41)
+    # Lanes have two real middle-phalanx contacts, no right contact, a wrong-side
+    # right contact, or a fist around empty space with both hands brushing the wire.
+    keys = torch.tensor([(0, 0, 7, 6), (0, 0, 32, 13), (1, 0, 7, 6),
+                         (2, 0, 7, 6), (2, 0, 7, 13), (3, 0, 7, 6), (3, 0, 32, 13)])
+    enclosed = torch.ones(4, 2, dtype=torch.bool)
+    enclosed[3] = False
+    for f in (.001, 2.0):
+        w = nodes.new_zeros(len(keys), 12)
+        w[:, 3], w[:, 6] = 1., f
+        out = readout(dict(env_ids=keys[:, 0], indices=keys[:, 1:], vectors=w,
+                           normal_force=w[:, 6]), nodes, wrap=(enclosed, enclosed.double()))
+        assert out['bilateral_support'].tolist() == [True, False, False, False]
+        assert out['contact_nodes'][0].tolist() == [7, 32]
+        assert not out['non_target_normal_n'].any()
+
+
+    thumb_names = ('left.finger12_link', 'left.finger13_link',
+                   'right.finger12_link', 'right.finger13_link')
+    thumb_readout = GraspContactReadout(
+        'power', (*names, *thumb_names, 'table', 'support_0', 'support_1'), device='cpu')
+    crossing = torch.tensor([[0, 0, 7, len(names)], [0, 0, 32, len(names) + 3]])
+    loads = nodes.new_zeros(2, 12)
+    loads[:, 3], loads[:, 6] = 1., .3
+    thumb_result = thumb_readout(
+        dict(env_ids=crossing[:, 0], indices=crossing[:, 1:], vectors=loads, normal_force=loads[:, 6]),
+        nodes, wrap=(enclosed, enclosed.double()))
+    assert thumb_result['bilateral_support'].tolist() == [True, False, False, False]
+    assert not thumb_result['non_target_normal_n'].any()
+
+
+def test_power_wrap_requires_measured_closure_and_circumferential_enclosure():
+    from dh116.physics.runtime import GraspContactReadout
+
+    nodes = torch.zeros(4, 41, 3)
+    nodes[..., 1] = torch.linspace(-.25, .25, 41)
+    indices = torch.tensor([7, 32]).view(1, 2, 1).expand(4, 2, 6)
+    theta = torch.arange(6) * (torch.pi / 3)
+    normals = torch.stack((theta.cos(), torch.zeros(6), theta.sin()), -1).repeat(4, 2, 1, 1)
+    tangent = nodes.new_tensor([0, 1, 0]).expand(4, 2, 3)
+    near = torch.ones(4, 2, 6)
+    error = torch.zeros(4, 2)
+    normals[1] = normals[1, :, :1].clone()
+    near[2, :, 5] = 0.
+    error[3] = .3
+    enclosed, _ = GraspContactReadout.power_wrap(nodes, tangent, indices, near * 0, normals,
+                                                  near, torch.full((4,), .005), error)
+    assert enclosed.tolist() == [[True, True], [False, False], [False, False], [False, False]]
+
+
+
+def test_power_finger_loops_require_wire_inside_the_closed_hand_on_its_own_side():
+    from dh116.physics.runtime import GraspContactReadout
+
+    nodes = torch.zeros(3, 2, 41, 3)
+    nodes[..., 0] = torch.linspace(-.2, .2, 41)
+    nodes[..., 1] = -.016
+    nodes[..., 2] = .095
+    # Two curled fingers per hand cross their own portion of the wire.
+    # The other two fingers are clear of the wire's sagittal cross section.
+    fingers = torch.tensor([[[-.08, .006, .12], [-.08, -.035, .12]],
+                            [[-.06, .006, .12], [-.06, -.035, .12]],
+                            [[-.04, .006, .12], [-.04, -.035, .12]],
+                            [[-.02, .006, .12], [-.02, -.035, .12]]])
+    bones = fingers.expand(3, 2, 4, 2, 3).clone()
+    bones[:, 1, :, :, 0] *= -1
+    bones[..., 2:, 1, 1] = .002
+    tips = bones[..., 1, :].clone()
+    tips[..., 2] = torch.tensor([.070, .070, .15, .15])
+    nodes[1, :, :, 1] = -.050
+    bones[2, 0, :, :, 0] = bones[2, 0, :, :, 0].abs()
+    hits = GraspContactReadout.power_finger_loops(nodes, bones, tips)
+    assert hits.sum(-1).tolist() == [[2, 2], [0, 0], [0, 2]]

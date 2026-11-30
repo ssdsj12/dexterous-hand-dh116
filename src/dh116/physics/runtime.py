@@ -18,7 +18,8 @@ from dh116.hand.kinematics import palm_mount__CONTRACT as WRIST
 from dh116.hand.articulation import capture_regex_state
 from dh116.hand.articulation import restore_regex_seed
 from dh116.env.contracts import validate_runtime_execution
-from dh116.hand.safety import TensorControl
+from dh116.env.scene import POWER_THUMB_LINKS
+from dh116.hand.safety import TensorControl, stable_clamp_step
 from dh116.physics.geometry import _rotation_xyzw
 from dh116.physics.geometry import make_tensor_geometry
 from dh116.physics.geometry import TensorMeshBridge
@@ -80,8 +81,10 @@ class GraspContactReadout:
     MAX_OPPOSITION_COS = -0.25
     SUPPORT_LOAD_LIMIT_N = 1e-6
 
-    def __init__(self, grasp, mesh_names, *, device):
+    def __init__(self, grasp, mesh_names, *, device, balance_enabled=False, force_band_n=None):
         self.grasp = grasp
+        self.force_band_n = force_band_n
+        self.balance_enabled = balance_enabled or force_band_n is not None
         self.device = torch.device(device)
         self.mesh_names = tuple(mesh_names)
         if len(self.mesh_names) != len(set(self.mesh_names)):
@@ -89,6 +92,8 @@ class GraspContactReadout:
         fingers = {'pinch': self.PADS[:2], 'tripod': self.PADS[:3],
                    'power': (*self.PADS, 'base_link')}[grasp]
         self.required = tuple((side, fingers) for side in SIDES)
+        self.last_diagnostics = None
+        self.trace_pad_vertical = False
         self.pad_slots = tuple(
             tuple(self.mesh_names.index(f'{side}.{name}') for name in pads)
             for side, pads in self.required
@@ -100,6 +105,19 @@ class GraspContactReadout:
         self.required_slots = torch.zeros((2, len(self.mesh_names)), device=self.device, dtype=torch.bool)
         for i, slots in enumerate(self.pad_slots):
             self.required_slots[i, list(slots)] = True
+        if grasp == 'power':
+            self.wrap_slots = self.required_slots.clone()
+            wrap_links = (*POWER_THUMB_LINKS, 'finger52_link')
+            for i, side in enumerate(SIDES):
+                extra = [self.mesh_names.index(f'{side}.{link}') for link in wrap_links
+                         if f'{side}.{link}' in self.mesh_names]
+                self.wrap_slots[i, extra] = True
+            self.wrap_hand_slots = tuple(tuple(i for i, name in enumerate(self.mesh_names)
+                                               if name.startswith(side + '.') and
+                                               name.split('.')[1] in (*self.PADS, 'base_link', *wrap_links))
+                                         for side in SIDES)
+            self.wrap_non_target_slots = tuple(k for k in self.non_target_slots
+                                               if self.mesh_names[k].split('.')[1] not in wrap_links)
         # The actual native rod runs from -Y to +Y, with the left hand at -Y.
         self.side_by_mesh = torch.tensor(
             [-1 if name.startswith('left.') else 1 if name.startswith('right.') else 0
@@ -131,7 +149,63 @@ class GraspContactReadout:
             return hard, torch.minimum((palm + fingers) * 0.5, fraction[..., 5])
         return opposed[..., 0, 1], angular[..., 0, 1] * fraction.amin(-1)
 
-    def __call__(self, packet, nodes):
+    @staticmethod
+    def _imbalance(a, b):
+        return (a - b).abs() / (a + b).clamp_min(1e-12)
+
+    @staticmethod
+    def power_finger_loops(nodes, bones, tips):
+        '''Test the wire centreline against the measured closed finger contours.'''
+        start, segment = nodes[..., :-1, :], nodes[..., 1:, :] - nodes[..., :-1, :]
+        across = segment[..., 0].abs() > .65 * segment.norm(dim=-1)
+        along = ((bones[..., 0, 0, None] - start[..., None, :, 0]) /
+                 torch.where(across, segment[..., 0], 1.)[..., None, :])
+        material = torch.arange(segment.shape[-2], device=nodes.device)
+        side = torch.stack((material < 19, material >= 21))
+        crosses = across[..., None, :] & side[:, None, :] & (along >= 0.) & (along <= 1.)
+        # The heel closes the contour at the inside face of the original DH116 palm.
+        heel = bones.new_tensor([-.007, .066]).expand(*tips.shape[:-1], 1, 2)
+        corners = torch.cat((bones[..., 1:], tips[..., None, 1:], heel), dim=-2)
+        edges = torch.roll(corners, -1, dims=-2)
+        point = start[..., None, :, 1:] + along[..., None] * segment[..., None, :, 1:]
+        y, z = point[..., :, None, :].unbind(-1)
+        low, high = corners[..., None, :, :], edges[..., None, :, :]
+        intersect = (low[..., 1] > z) != (high[..., 1] > z)
+        fraction = (z - low[..., 1]) / torch.where(intersect, high[..., 1] - low[..., 1], 1.)
+        boundary = low[..., 0] + fraction * (high[..., 0] - low[..., 0])
+        inside = (intersect & (y < boundary)).sum(-1).remainder(2).bool()
+        return (crosses & inside).any(-1)
+
+    @staticmethod
+    def power_wrap(nodes, tangent, indices, gap, normals, proximity, radius, joint_error):
+        """Test whether the measured palm and fingers enclose the local wire cross-section."""
+        rows = torch.arange(len(nodes), device=nodes.device)[:, None, None]
+        centers = nodes[rows, indices]
+        points = centers - normals * (radius[:, None, None, None] + gap[..., None])
+        axis = torch.nn.functional.normalize(tangent, dim=-1)
+        up = torch.zeros_like(axis)
+        up[..., 2] = 1
+        other = torch.zeros_like(up)
+        other[..., 0] = 1
+        up = torch.where(axis[..., 2:].abs() > .9, other, up)
+        x = torch.nn.functional.normalize(torch.linalg.cross(axis, up), dim=-1)
+        y = torch.linalg.cross(axis, x)
+        offsets = points - centers.mean(-2, keepdim=True)
+        a = (offsets * x[..., None, :]).sum(-1)
+        b = (offsets * y[..., None, :]).sum(-1)
+        angles = torch.atan2(b, a).sort(-1).values
+        largest = torch.maximum(angles.diff(dim=-1).amax(-1), 2 * math.pi + angles[..., 0] - angles[..., -1])
+        fingers, palm = offsets[..., :5, :], offsets[..., 5:, :]
+        inner = fingers.mean(-2) - palm.squeeze(-2)
+        inner -= (inner * axis).sum(-1, keepdim=True) * axis
+        palm_inward = (normals[..., 5, :] * inner).sum(-1) > 0
+        nearby = (proximity > 0).all(-1)
+        closed = joint_error <= .15
+        enclosed = (largest < math.pi) & palm_inward & nearby & closed
+        progress = proximity.mean(-1) * (1 - (joint_error / .35).clamp(0, 1))
+        return enclosed, progress
+
+    def __call__(self, packet, nodes, *, wrap=None):
         # Each pair has already been checked against the owned solver reductions,
         # and the complete per-lane pair capacity and clock have been verified.
         env = packet['env_ids']
@@ -172,8 +246,11 @@ class GraspContactReadout:
         result = {}
         effective = []
         contact_nodes = []
-        for side, slots, required_slot in zip(SIDES, self.pad_slots, self.required_slots, strict=True):
+        pad_means = []
+        totals, clamp_quality = [], []
+        for i, (side, slots, required_slot) in enumerate(zip(SIDES, self.pad_slots, self.required_slots, strict=True)):
             pad_loads = loads[:, :, slots]
+            pad_means.append(pad_loads.mean(1))
             pad_normals = weighted_normal[:, :, slots]
             lengths = pad_normals.norm(dim=-1)
             directions = pad_normals / lengths.clamp_min(1e-12)[..., None]
@@ -181,35 +258,87 @@ class GraspContactReadout:
             available = lengths > 1e-12
             fraction = (lengths / self.MIN_PAD_LOAD_N).clamp(0, 1).masked_fill(~available, 0)
             opposed_steps, opposition_progress = self._opposed(directions, available, fraction)
+            total = pad_loads.sum(-1)
             opposed = opposed_steps.all(1) & correct_side
             effective.append(opposed & loaded.all(dim=(1, 2)) &
-                             (pad_loads.sum(-1) > self.MIN_HAND_LOAD_N).all(1))
+                             (total > self.MIN_HAND_LOAD_N).all(1))
             result['coverage_' + side] = loaded.all(1).double().mean(-1) * correct_side
             pad_fraction = (pad_loads / self.MIN_PAD_LOAD_N).clamp(0, 1)
+            if self.balance_enabled:
+                ratio = 1.0
+                if self.grasp != 'power':
+                    ratio = 1 - self._imbalance(pad_loads[..., 0], pad_loads[..., 1:].sum(-1))
+                    if self.grasp == 'tripod':
+                        ratio = ratio * (1 - self._imbalance(pad_loads[..., 1], pad_loads[..., 2]))
+                totals.append(total)
+                quality = ratio * pad_fraction.amin(-1) * opposition_progress
+                if self.force_band_n is not None:
+                    lo, hi = self.force_band_n
+                    quality = quality * (total / lo).clamp(0, 1) * (1 - ((total - hi) / hi).clamp(0, 1))
+                clamp_quality.append(quality)
             weakest_pad = pad_fraction.amin(dim=-1).mean(1)
             pad_progress = 0.5 * (pad_fraction.mean(dim=(1, 2)) + weakest_pad)
             if self.grasp == 'power':
                 finger_progress = (pad_loads[..., :5].sum(-1) / self.MIN_HAND_LOAD_N).clamp(0, 1)
                 hand_progress = (finger_progress + pad_fraction[..., 5]).mean(1) * 0.5
             else:
-                hand_progress = (pad_loads.sum(-1) / self.MIN_HAND_LOAD_N).clamp(0, 1).mean(1)
+                hand_progress = (total / self.MIN_HAND_LOAD_N).clamp(0, 1).mean(1)
             load_progress = 0.5 * (pad_progress + hand_progress)
             result['load_progress_' + side] = 0.5 * (load_progress + opposition_progress.mean(1)) * correct_side
             result['opposed_' + side] = opposed
             node_load = loads.new_zeros(batch * 41)
-            node_load.index_add_(0, env * 41 + node, normal_force * required_slot[mesh])
+            if wrap is not None:
+                # Solver contact identity is independent of how the hand shares load.
+                legal = self.wrap_slots[i]
+                hit = legal[mesh] & ~wrong & (normal_force > 0)
+                node_load.index_add_(0, env * 41 + node, hit.to(node_load))
+                touching = node_load.view(batch, 41).amax(-1) > 0
+                enclosed, progress = wrap
+                effective[-1] = enclosed[:, i] & touching & correct_side
+                result['coverage_' + side] = effective[-1].double()
+                result['opposed_' + side] = enclosed[:, i] & correct_side
+                result['load_progress_' + side] = progress[:, i] * correct_side
+            else:
+                node_load.index_add_(0, env * 41 + node, normal_force * required_slot[mesh])
             contact_nodes.append(node_load.view(batch, 41).argmax(1))
+        if self.balance_enabled:
+            balance = 1 - self._imbalance(*totals)
+            result['grip_balance'] = (
+                torch.minimum(*clamp_quality) * balance
+            ).mean(1) * correct_side
         result['contact_nodes'] = torch.stack(contact_nodes, dim=1)
         result['bilateral_support'] = effective[0] & effective[1]
         result['off_table'] = (support_loads[:, :, 0] <= self.SUPPORT_LOAD_LIMIT_N).all(1)
         result['no_external_support'] = (support_loads <= self.SUPPORT_LOAD_LIMIT_N).all(dim=(1, 2))
         result['support_load_n'] = support_loads.amax(1)
+        self.last_diagnostics = dict(effective_hand=torch.stack(effective, 1),
+                                     pad_loads_mean_n=torch.stack(pad_means, 1),
+                                     support_load_n=result['support_load_n'])
+        if self.trace_pad_vertical:
+            # Each normal is sampled at its own solver substep. Contact point height
+            # relative to that node center equals -radius * normal.z in world space.
+            slots = self.hand_slots
+            normal_z = weighted_normal[..., slots, 2].mean(1).reshape(batch, 2, -1)
+            total_z = vertical[..., slots].mean(1).reshape_as(normal_z)
+            pad_load = self.last_diagnostics['pad_loads_mean_n']
+            self.last_diagnostics.update(
+                pad_normal_z_mean=normal_z / pad_load.clamp_min(1e-12),
+                pad_normal_vertical_n=normal_z,
+                pad_tangential_vertical_n=total_z - normal_z,
+            )
         result['support_vertical_n'] = vertical[:, :, self.support_slots].clamp_min(0).sum(-1).amax(1)
-        result['hand_vertical_n'] = vertical[:, :, self.hand_slots].sum(-1).amin(1) * correct_side
-        left_up, right_up = (vertical[:, :, slots].sum(-1) for slots in self.pad_slots)
+        hand_slots = self.wrap_hand_slots if wrap is not None else self.pad_slots
+        left_up, right_up = (vertical[:, :, slots].sum(-1) for slots in hand_slots)
+        result['hand_vertical_n'] = (left_up + right_up).amin(1) * correct_side
         result['balanced_hand_vertical_n'] = 2 * torch.minimum(left_up, right_up).amin(1) * correct_side
         result['non_target_normal_n'] = (loads[:, :, self.non_target_slots].amax((1, 2))
                                          if self.non_target_slots else loads.new_zeros(batch))
+        if wrap is not None:
+            self.last_diagnostics['wrap_enclosed'] = wrap[0]
+            # Reactions along wrapped phalanges belong to the hand, including
+            # the inner thumb and the little finger's middle phalanx.
+            extra = self.wrap_non_target_slots
+            result['non_target_normal_n'] = loads[:, :, extra].amax((1, 2)) if extra else loads.new_zeros(batch)
         return result
 
 
@@ -440,6 +569,7 @@ class NativeTensorPhysicsRuntime:
         self.radii = torch.full((self.n,), self.radius, dtype=torch.float64, device=self.device)
         self.geometry = None
         self.support_geometry = None
+        self.power_palm_approach = None
         if self.full_grasp or self.style == 'power':
             from dh116.env.scene import load_anatomical_reference
 
@@ -491,6 +621,13 @@ class NativeTensorPhysicsRuntime:
                 grids = {s: {} for s in SIDES}
                 sources = {s: {'sdf_binding': {}} for s in SIDES}
                 pads = (*GraspContactReadout.PADS, 'base_link')
+                if all(f'{side}.{link}' in bindings for side in SIDES for link in POWER_THUMB_LINKS):
+                    pads += POWER_THUMB_LINKS
+                    self._power_loop_ids = tuple(
+                        [[side_names.index(f'finger{digit}{joint}_link') for joint in (1, 2, 3)]
+                         for digit in range(2, 6)] for side_names in names)
+                    self._power_finger_tips = roots.new_tensor(
+                        [[0., -.010, .040], [0., -.010, .047], [0., -.010, .040], [0., -.009, .031]])
                 for entry in archive.mesh_plan['entries']:
                     label = entry['name']
                     if label in bindings:
@@ -505,15 +642,26 @@ class NativeTensorPhysicsRuntime:
                 )
             reference_nodes = roots.new_tensor(reference['rod_nodes_w_m'])
             self.wrist_stations = reference_stations.expand(self.n, -1)
+            if 'palm_approach_height_m' in reference:
+                self.power_palm_approach = roots.new_tensor(reference['palm_approach_height_m'])
             self.wrist_reference = rod_local_wrists(
                 reference_nodes[None], reference_poses[None], reference_stations[None],
             )
             if not all(bool(torch.isfinite(x).all()) for x in self.wrist_reference):
                 raise ValueError('finite source-bound bilateral wrist reference required')
-            if len(runtime.mesh_names) != 17 or archive.task is None:
-                raise ValueError('complete grasp reward requires the original supported 17-mesh scene')
-            self.contact = GraspContactReadout(self.style, runtime.mesh_names, device=self.device)
-            pad_order = tuple((i, name) for i, (_, names) in enumerate(self.contact.required) for name in names)
+            supported_layout = len(runtime.mesh_names) == 17 or (
+                self.style == 'power' and len(runtime.mesh_names) == 21 and
+                all(f'{side}.{link}' in bindings for side in SIDES for link in POWER_THUMB_LINKS))
+            if not supported_layout or archive.task is None:
+                raise ValueError('complete grasp reward needs the supported hand contact layout')
+            self.contact = GraspContactReadout(
+                self.style, runtime.mesh_names, device=self.device,
+                balance_enabled=self.config.grip_balance_enabled,
+                force_band_n=self.config.grip_force_band_n,
+            )
+            extra_pads = POWER_THUMB_LINKS if hasattr(self, '_power_loop_ids') else ()
+            pad_order = tuple((i, name) for i, (_, hand_pads) in enumerate(self.contact.required)
+                              for name in (*hand_pads, *extra_pads))
             if tuple(self.geometry.pad_columns) != pad_order:
                 raise ValueError('approach and native contact pad identities differ')
             inverse_mass = np.asarray(parameters['inverse_masses_kg_inv'], dtype=np.float64)
@@ -528,10 +676,40 @@ class NativeTensorPhysicsRuntime:
             self._hold_position = torch.full((self.n, 41, 3), torch.nan, dtype=torch.float64, device=self.device)
 
     def _initialize_episode(self):
-        self.reward = TensorTrainingReward(self.config, num_envs=self.n, device=self.device,
-                                           defer_checks=self.full_grasp)
+        self._clamp_steps = torch.zeros(self.n, device=self.device, dtype=torch.long)
+        self._stable_clamp_s = self._clamp_steps.double()
+        self._lift_unlocked = self._clamp_steps.bool()
+        self._grasp_latched = self._lift_unlocked.clone()
+        self._grasp_pose = torch.full((self.n, 12), torch.nan, device=self.device, dtype=torch.float64)
+        self._wrist_aligned = self._lift_unlocked.clone()
+        self._window_fault_bits = self._clamp_steps.clone()
+        self._clamp_dwell_steps = 96
+        self.reward = TensorTrainingReward(
+            self.config, num_envs=self.n, device=self.device, defer_checks=self.full_grasp,
+            prelift_dwell_steps=self._clamp_dwell_steps if getattr(self, 'dof_mode', None) == 'grasp_lift' else None,
+        )
+        self.reward.prelift_contact_steps = self._clamp_steps
         self.ages = torch.zeros(self.n, device=self.device, dtype=torch.long)
         self.controls = 0
+        if getattr(self, 'gated_lift', False):
+            self._closure_goal = self.state['q'].new_tensor(self.config.finger_goal.target_rad).reshape(2, 6)
+            self._closure_zero_load = self._closure_goal.new_zeros((self.n, 2, len(self.contact.pad_slots[0])))
+            self._grasp_force = torch.zeros_like(self._closure_zero_load)
+            self._filtered_load = torch.zeros_like(self._grasp_force)
+            self._force_integral = torch.zeros_like(self._grasp_force)
+            self._hold_trim = torch.zeros_like(self._grasp_force)
+            self._held_measured_q = self._grasp_pose.clone()
+            self._hand_ticks = self._clamp_steps[:, None].expand(-1, 2).clone()
+            self._hand_lost_ticks = torch.zeros_like(self._hand_ticks)
+            if getattr(self, 'power_palm_approach', None) is not None:
+                self._power_entry_ticks = torch.zeros_like(self._hand_ticks)
+                self._power_entry_gap = self._grasp_force.new_full((self.n, 2), float('inf'))
+                self._power_seated_z = self._grasp_force.new_zeros((self.n, 2))
+                self._power_open_goal = torch.stack(
+                    [self.state['q'][:, hand, joints] for hand, joints in enumerate(self.ctrl.active)], 1
+                )
+                node_ids = torch.arange(41, device=self.device)
+                self._power_entry_nodes = torch.stack((node_ids < 20, node_ids > 20))
         self._initialize_window_state()
         self._reset_refs(self.ids)
 
@@ -563,6 +741,7 @@ class NativeTensorPhysicsRuntime:
                 self.first_sdk = self.runtime.physics_step
             if not isinstance(token, str) or not token.strip():
                 raise ValueError('one producer-owned action batch token required')
+            self._window_fault_bits.zero_()
             self.reward.begin(tuple(self.reward.schemas), request=actions, tokens=(token,) * self.n, policy_uids=policy_uids, physics_tick=self.last.physics_tick, solver_time_s=self.last.solver_time_s, remaining_substeps=end - self.runtime.physics_step)
             self._action_window = dict(actions=actions, action_version=actions._version, token=token, policy_uids=tuple(policy_uids), start_step=self.runtime.physics_step, end=end, recorded=False)
             if self._capture_cadence == 'window':
@@ -793,7 +972,47 @@ class NativeTensorPhysicsRuntime:
         self._geometry_bad = torch.zeros(len(p), dtype=torch.bool, device=self.device)
         if self.full_grasp:
             radii = self.radii[subset]
-            gaps, valid, normals, proximity = self.geometry.policy_pad_gaps(poses, p, radii, approach_normals=True)
+            power = getattr(self, 'style', None) == 'power' and not reset
+            sample = self.geometry.policy_pad_gaps(poses, p, radii, approach_normals=True, material_indices=True) if power else self.geometry.policy_pad_gaps(poses, p, radii, approach_normals=True)
+            gaps, valid, normals, proximity = sample[:4]
+            if power:
+                count = gaps.shape[1] // 2
+                palms = self.state['base_link_pose_w'][subset]
+                orient = _rotation_xyzw(palms[..., [0, 1, 2, 4, 5, 6, 3]])
+                local = (p[:, None] - palms[..., None, :3]) @ orient
+                if hasattr(self, '_power_entry_ticks'):
+                    # Evaluate the direction where the wire actually reaches the palm.
+                    forward = torch.cat((p[:, 1:], p[:, -1:]), dim=1)
+                    back = torch.cat((p[:, :1], p[:, :-1]), dim=1)
+                    tangent = torch.nn.functional.normalize(forward - back, dim=-1)
+                    along_palm = (tangent[:, None] * orient[..., None, :, 0]).sum(-1).abs() > .65
+                    palm_region = ((local[..., 0].abs() < .055) & (local[..., 1] > -.065)
+                                   & (local[..., 1] < .006) & (local[..., 2] > .055) & (local[..., 2] < .145))
+                    palm_columns = (5, count + 5)
+                    in_palm = valid[:, palm_columns] & self._power_entry_nodes & palm_region & along_palm
+                    self._power_entry_gap = gaps[:, palm_columns].masked_fill(~in_palm, float('inf')).amin(-1)
+                q = torch.stack([self.state['q'][subset, i][:, ids] for i, ids in enumerate(self.ctrl.active)], 1)
+                error = measured_finger_errors(q, self.config.finger_goal)
+                if hasattr(self, '_power_loop_ids'):
+                    links = torch.stack([poses[:, i, ids] for i, ids in enumerate(self._power_loop_ids)], 1)
+                    local_bones = ((links[..., :2, :3] - palms[..., None, None, :3]) @
+                                   orient[..., None, :, :])
+                    tip = links[..., 2, :]
+                    tip_world = tip[..., :3] + (
+                        _rotation_xyzw(tip) @ self._power_finger_tips.to(tip.dtype)[..., None]).squeeze(-1)
+                    local_tips = (tip_world - palms[..., None, :3]) @ orient
+                    caught = self.contact.power_finger_loops(local, local_bones, local_tips)
+                    self._power_wrap = ((caught.sum(-1) >= 2) & (error <= .15),
+                                        caught.double().mean(-1) * (1 - (error / .35).clamp(0, 1)))
+                else:
+                    indices = sample[4].reshape(len(p), 2, 6)
+                    nearest = gaps.gather(-1, sample[4].unsqueeze(-1)).reshape_as(indices)
+                    rows = torch.arange(len(p), device=p.device)[:, None]
+                    station = indices.median(-1).values
+                    tangent = p[rows, (station + 1).clamp_max(40)] - p[rows, (station - 1).clamp_min(0)]
+                    self._power_wrap = self.contact.power_wrap(
+                        p, tangent, indices, nearest, normals.reshape(len(p), 2, 6, 3),
+                        proximity.reshape_as(indices), radii, error)
             nearest = gaps.masked_fill(~valid, float('inf')).amin(-1)
             min_gap = nearest.amin(-1)
             if not reset:
@@ -804,6 +1023,9 @@ class NativeTensorPhysicsRuntime:
             # Reward facing pads before they load. Only native forces can qualify contact.
             normals = normals.reshape(len(p), 2, -1, 3)
             proximity = proximity.reshape(len(p), 2, -1)
+            if hasattr(self, '_power_loop_ids'):
+                normals = normals[..., :6, :]
+                proximity = proximity[..., :6]
             _, alignment = self.contact._opposed(normals, proximity > 0, proximity)
             balanced = (alignment.sum(-1) + 2 * alignment.amin(-1)) * 0.25
             distance = gaps.amin(-1).clamp_min(0).mean(-1)
@@ -869,6 +1091,7 @@ class NativeTensorPhysicsRuntime:
         fields['wrist_goal_rad'] = ((angle_delta - 1) * 0.5).clamp(-1.0, 1.0).acos().amax(-1)
         z = nodes[..., 2]
         fields.update(median_z=z.median(1).values, min_z=z.amin(1))
+        shaping_fields = (*GOAL_SHAPING_FIELDS, 'grip_balance') if self.config.grip_balance_enabled else GOAL_SHAPING_FIELDS
         if capture is None:
             # Reset has no completed 12-substep contact capture. No support-free
             # assertion or new contact is made on that boundary.
@@ -879,11 +1102,11 @@ class NativeTensorPhysicsRuntime:
                 off_table=zeros, no_external_support=zeros,
                 contact_nodes=torch.zeros((self.n, 2), device=self.device, dtype=torch.long),
             )
-            contact.update({name: torch.zeros_like(distance) for name in GOAL_SHAPING_FIELDS})
+            contact.update({name: torch.zeros_like(distance) for name in shaping_fields})
         else:
             if capture['pair_owner_time_s'] != stamp.solver_time_s:
                 raise ValueError('grasp contact does not belong to the elapsed solver boundary')
-            contact = self.contact(capture, nodes)
+            contact = self.contact(capture, nodes, wrap=self._power_wrap) if self.style == 'power' else self.contact(capture, nodes)
             contact['support_unload'] = (1 - contact.pop('support_vertical_n') / self.rod_weight_n).clamp(0, 1)
             contact['hand_lift_load'] = (contact.pop('hand_vertical_n') / self.rod_weight_n).clamp(0, 1)
             contact['balanced_hand_lift_load'] = (
@@ -893,7 +1116,7 @@ class NativeTensorPhysicsRuntime:
         if suppress_contact is not None:
             # Physical work after a lane terminates does not qualify as task contact.
             for key in ('coverage_left', 'coverage_right', 'opposed_left', 'opposed_right',
-                        'bilateral_support', 'off_table', 'no_external_support', *GOAL_SHAPING_FIELDS):
+                        'bilateral_support', 'off_table', 'no_external_support', *shaping_fields):
                 fields[key] = fields[key].masked_fill(suppress_contact, 0)
         present = fields['bilateral_support']
         fields['prohibited_support'] = self._lift_reached & ~fields['no_external_support'] if capture is not None else torch.zeros_like(present)
@@ -970,6 +1193,28 @@ class NativeTensorPhysicsRuntime:
             self._lift_reached[list(ids)] = False
             self._hold_position[list(ids)] = torch.nan
         frame = self.frame(stamp, d)
+        if self.full_grasp:
+            self._clamp_steps[selected] = 0
+            self._stable_clamp_s[selected] = 0
+            self._lift_unlocked[selected] = False
+            self._grasp_latched[selected] = False
+            self._grasp_pose[selected] = torch.nan
+            if getattr(self, 'gated_lift', False):
+                self._grasp_force[selected] = 0
+                self._filtered_load[selected] = 0
+                self._force_integral[selected] = 0
+                self._hold_trim[selected] = 0
+                self._held_measured_q[selected] = torch.nan
+                self._hand_ticks[selected] = 0
+                self._hand_lost_ticks[selected] = 0
+                if hasattr(self, '_power_entry_ticks'):
+                    self._power_entry_ticks[selected] = 0
+                    self._power_entry_gap[selected] = float('inf')
+                    self._power_seated_z[selected] = 0
+            self._wrist_aligned[selected] = self.wrist_aligned(frame.fields)[selected]
+            if self.contact.last_diagnostics is not None:
+                for value in self.contact.last_diagnostics.values():
+                    value[selected] = 0
         for (field, seed_field) in (('q', 'seed_q'), ('qd', 'seed_qd'), ('root_pose_wxyz', 'seed_root_pose_w')):
             if not torch.allclose(self.state[field][selected], self.initial[seed_field][selected], atol=1e-06, rtol=0):
                 raise ValueError('selected hand Reset readback differs from seed: ' + field)
@@ -997,6 +1242,8 @@ class NativeTensorPhysicsRuntime:
             specs += tuple((key, unit, frame_sources.get(key, contact_source))
                            for key, unit in train_rewar___FULL_UNITS.items())
             specs += tuple((key, 'dimensionless', contact_source) for key in GOAL_SHAPING_FIELDS)
+            if self.config.grip_balance_enabled:
+                specs += (('grip_balance', 'dimensionless', contact_source),)
             guard_sources = dict(cable_fall='actual_41_rod_nodes_and_table_bounds',
                                  joint_dislocation='native_q_and_articulation_hard_limits',
                                  pad_backface='actual_41_rod_nodes_and_locked_pad_SDF',
@@ -1053,6 +1300,10 @@ class NativeTensorPhysicsRuntime:
                 **{key: updated(getattr(keep, key), value) for key, value in annotations.items()},
             )
 
+    @staticmethod
+    def wrist_aligned(fields):
+        return (fields['wrist_goal_m'] <= 0.010) & (fields['wrist_goal_rad'] <= 0.15)
+
     def _reaction_force_cost(self, mesh_wrenches):
         # Hold checks the native force before the independent SDK wrench cap.
         raw_force = mesh_wrenches[:, self._hand_mesh_slots, :3].norm(dim=-1).amax(1)
@@ -1073,7 +1324,26 @@ class NativeTensorPhysicsRuntime:
         halted = self.reward._terminal
         if self.full_grasp:
             halted = halted | self.reward._window_bad
-        trans = self.ctrl.prepare(actions, self.state, self.clear, self.state['base_link_pose_w'], stamp=pre, halted=halted)
+        lift = closure_guide = None
+        if getattr(self, 'gated_lift', False):
+            diag = self.contact.last_diagnostics
+            loads = self._closure_zero_load if diag is None else diag['pad_loads_mean_n']
+            anchor = self._grasp_pose.reshape(-1, 2, 6)
+            goal = torch.where(torch.isfinite(anchor), anchor, self._closure_goal)
+            closure_guide = (goal, loads, self.style,
+                             self._wrist_aligned & ~halted, self._grasp_force)
+            if self.style == 'power':
+                held = torch.isfinite(anchor[..., 0])
+                if hasattr(self, '_power_entry_ticks'):
+                    actions, goal = self._power_palm_command(actions, halted, held, anchor)
+                    closure_guide = (goal, loads, self.style, ~halted, self._grasp_force)
+                closure_guide += (held,)
+            else:
+                closure_guide += (None, self._hold_trim)
+            lift = self._grasp_lift_control()
+        trans = self.ctrl.prepare(actions, self.state, self.clear, self.state['base_link_pose_w'],
+                                  stamp=pre, halted=halted, grasp_lift=lift, closure_guide=closure_guide,
+                                  held_measured_q=self._held_measured_q if lift is not None else None)
         if self.controls == 0 and pre.sdk_step == self.first_sdk:
             reaction = self.runtime.initial_reaction(physics_step=pre.sdk_step + 1)
         else:
@@ -1095,10 +1365,10 @@ class NativeTensorPhysicsRuntime:
         measured = capture_regex_state(self.batch, body_com_pose_b_xyzw=self.initial['body_com_pose_b_xyzw'])
         mark('sdk_readback')
         if self.full_grasp:
-            sdk_valid = trans['submit_valid']
+            sdk_valid = torch.ones_like(halted)
             for name in _MEASURED_FIELDS:
                 sdk_valid = sdk_valid & torch.isfinite(measured[name]).flatten(1).all(1)
-            quaternion = measured['link_pose_xyzw'][..., 3:]
+            quaternion = measured['link_pose_xyzw'][..., 3:].double()
             sdk_valid &= ((quaternion.norm(dim=-1) - 1).abs() <= 1e-5).flatten(1).all(1)
             # Invalid SDK rows retain the last finite poses for native submission.
             # A bad readback on a live row still invalidates the whole window.
@@ -1117,9 +1387,8 @@ class NativeTensorPhysicsRuntime:
         mark('mesh_pose_submit')
         capture = self.runtime.advance(physics_step=sdk)
         if self.full_grasp:
-            # An invalid owned packet can signal a global indexing, count or
-            # force-balance fault. Validate it even after every lane has ended.
-            self.reward._window_bad |= ~capture['valid']
+            # Global index/count faults have already raised. Each bad lane's
+            # contact packet was zeroed before it could be used or submitted.
             rod_valid = self._read_full_rod_state()
         mark('rod_flat_export_reduce')
         post = self.source._boundary()
@@ -1127,7 +1396,11 @@ class NativeTensorPhysicsRuntime:
         distance = self.distance(post)
         mark('pad_geometry')
         if self.full_grasp:
-            numerical_ok = sdk_valid & capture['valid'] & rod_valid
+            submit_bad = ~trans['submit_valid']
+            physical_bad = ~capture['valid'] | submit_bad
+            numerical_ok = (sdk_valid & rod_valid) | halted
+            self._window_fault_bits |= (capture['lane_failure_bits'] | ((~sdk_valid).long() << 4)
+                                        | ((~rod_valid).long() << 5) | (submit_bad.long() << 6))
             relative = self.nodes - self.table_centers[:, None]
             outside = (relative[..., :2].abs() > self.table_half_size[:2] + self.radius).any(-1)
             fallen = (outside & (relative[..., 2] < self.table_half_size[2] - self.radius)).any(1)
@@ -1138,9 +1411,15 @@ class NativeTensorPhysicsRuntime:
                         soft_wrist_tracking=((tracking - 0.010) / 0.010).clamp(0, 1),
                         soft_mimic=trans['soft_mimic'], soft_joint_limit=trans['soft_joint_limit'],
                         soft_reaction_force=self._reaction_force_cost(capture['mesh_wrenches']))
-            self.last = self.frame(post, distance, capture=capture, suppress_contact=halted,
-                                   constraint=trans['constraint_failure'], hard_causes=hard,
-                                   soft_costs=soft, numerical_ok=numerical_ok)
+            self.last = self.frame(post, distance, capture=capture, suppress_contact=halted | physical_bad,
+                                   constraint=trans['constraint_failure'] | physical_bad,
+                                   hard_causes=hard, soft_costs=soft, numerical_ok=numerical_ok)
+            fields = self.last.fields
+            self._wrist_aligned |= ~halted & fields['numerical_health'] & self.wrist_aligned(fields)
+            safe = fields['numerical_health'] & ~halted & ~fields['constraint_failure'] & ~fields['pad_backface']
+            diag = self.contact.last_diagnostics
+            self._count_clamp(fields['bilateral_support'] & safe, diag['effective_hand'] & safe[:, None],
+                              diag['pad_loads_mean_n'])
         else:
             guard |= joint_bad | self._geometry_bad
             if self.geometry is not None:
@@ -1166,9 +1445,125 @@ class NativeTensorPhysicsRuntime:
             mark('n2_cold_parity_evidence')
         return ready
 
+    def _power_palm_command(self, actions, halted, held, anchor):
+        # Approaching hands keep the open Reset shape. A lost palm entry releases
+        # the closing request for that hand only. Held hands use the existing latch.
+        gap = self._power_entry_gap
+        armed = self._power_entry_ticks >= 24
+        visible = torch.isfinite(gap)
+        seated = visible & (gap >= -.0008) & (gap <= torch.where(armed, .010, .007))
+        self._power_entry_ticks = (self._power_entry_ticks + 1).clamp_max(24).masked_fill(
+            ~seated | halted[:, None], 0,
+        )
+        closing = self._power_entry_ticks >= 24
+        measured = torch.stack([self.state['q'][:, hand, joints] for hand, joints in enumerate(self.ctrl.active)], 1)
+        fingers_ready = (measured[..., 2:] - self._closure_goal[..., 2:]).abs().amax(-1) < .14
+        thumb_goal = torch.where(fingers_ready[..., None], self._closure_goal[..., :2],
+                                 self._power_open_goal[..., :2])
+        closed_goal = torch.cat((thumb_goal, self._closure_goal[..., 2:].expand(self.n, 2, 4)), dim=-1)
+        goal = torch.where(closing[..., None], closed_goal, self._power_open_goal)
+        goal = torch.where(held[..., None], anchor, goal)
+        station_height = self.nodes[..., 2].gather(1, self.wrist_stations)
+        desired_z = station_height + self.power_palm_approach
+        commanded_z = self.ctrl.roots[..., 2] + self.ctrl.palms[..., 2]
+        self._power_seated_z = torch.where(closing & ~armed, commanded_z, self._power_seated_z)
+        delta_window = self.ctrl.rates['wrist_rate_m_s'] / 60
+        approach_z = ((desired_z - commanded_z) / delta_window).clamp(-.85, .35)
+        seat_z = ((.0016 - gap) / .009).clamp(-.36, 0.)
+        # Limit seating travel from the first palm entry so a yielding wire
+        # cannot keep pulling the wrist toward the table.
+        seat_floor = torch.maximum(desired_z - .012, self._power_seated_z - .006)
+        seat_z = torch.maximum(seat_z, ((seat_floor - commanded_z) / delta_window).clamp(-.36, 0.))
+        requested_z = torch.where(closing, seat_z, approach_z)
+        room = ((self.clear - CLEARANCE_M) / .003).clamp(0, 1)
+        requested_z = torch.where(requested_z < 0, requested_z * room, requested_z)
+        # Either closing or reopening can sweep a link downward. Pause both
+        # motions and recover clearance before following another finger target.
+        retreating = ~held & (room < .5)
+        retreat_z = ((CLEARANCE_M + .003 - self.clear) / delta_window).clamp(0., .65)
+        requested_z = torch.where(retreating, retreat_z, requested_z)
+        measured_target = torch.stack(
+            [self.state['backend_targets'][:, hand, joints] for hand, joints in enumerate(self.ctrl.active)], 1
+        )
+        goal = torch.where(retreating[..., None], measured_target, goal)
+        output = actions.clone()
+        finger_mask = (closing & ~retreating)[..., None].expand(-1, -1, 6).clone()
+        finger_mask[..., :2] &= fingers_ready[..., None]
+        output[:, :12] = actions[:, :12].masked_fill(~finger_mask.flatten(1), 0)
+        output[:, (14, 17)] = torch.where(self._lift_unlocked[:, None] | held,
+                                          actions[:, (14, 17)], requested_z.to(actions.dtype))
+        return output, goal
+
+    def _grasp_lift_control(self):
+        fields = self.last.fields
+        height = torch.minimum(fields['median_z'] - self.reward._median,
+                               fields['min_z'] - self.reward._min)
+        at_height = (fields['off_table'] & fields['no_external_support']
+                     & (height >= self.config.success['net_lift_m']))
+        both_held = torch.isfinite(self._grasp_pose.reshape(-1, 2, 6)[..., 0]).all(1)
+        return both_held, self._grasp_pose, self._lift_unlocked & ~at_height
+
+    def _update_hold_trim(self, loads, sensed, acquire, release):
+        """Bounded per-pad PI about the immutable captured drive and local hand load."""
+        filtered = self._filtered_load
+        new_load = filtered + (-math.expm1(-1 / (480 * .03))) * (loads - filtered)
+        valid = sensed[..., None] & ~release[..., None]
+        filtered.copy_(torch.where(acquire[..., None], loads, torch.where(valid, new_load, filtered)))
+        share = (.5, .5) if self.style == 'pinch' else (.5, .25, .25)
+        reference = self._grasp_force.sum(-1, keepdim=True) * loads.new_tensor(share)
+        error = (reference * .8 - filtered).clamp_min(0) - (filtered - reference * 1.2).clamp_min(0)
+        trial = (self._force_integral + error / 480).clamp(-2, 2)
+        raw = .01 * error + .02 * trial
+        winding = ((raw > .04) & (error > 0)) | ((raw < -.005) & (error < 0))
+        self._force_integral.copy_(torch.where(valid & ~winding, trial, self._force_integral))
+        desired = (.01 * error + .02 * self._force_integral).clamp(-.005, .04)
+        delta = (desired - self._hold_trim).clamp(-.03 / 480, .03 / 480)
+        self._hold_trim.add_(torch.where(valid & (error != 0), delta, 0))
+        clear = (acquire | release)[..., None]
+        self._hold_trim.masked_fill_(clear, 0)
+        self._force_integral.masked_fill_(clear, 0)
+        filtered.masked_fill_(release[..., None], 0)
+
+    def _count_clamp(self, clamp_safe, hand_safe, pad_loads):
+        steps, unlocked = stable_clamp_step(
+            self._clamp_steps, clamp_safe, required_steps=self._clamp_dwell_steps,
+        )
+        if getattr(self, 'gated_lift', False):
+            # Capture each already-applied hand command once. Keep it through a
+            # pressure dip; prolonged complete loss releases just that hand.
+            pose = self._grasp_pose.view(-1, 2, 6)
+            held = torch.isfinite(pose[..., 0])
+            self._hand_ticks = (self._hand_ticks + 1).clamp_max(3).masked_fill(~hand_safe, 0)
+            lost = held & (~hand_safe if getattr(self, 'style', None) == 'power' else pad_loads.amax(-1) < 0.02)
+            self._hand_lost_ticks = (self._hand_lost_ticks + 1).clamp_max(120).masked_fill(~lost, 0)
+            release = self._hand_lost_ticks >= 120
+            acquire = ~held & (self._hand_ticks >= 3)
+            command = torch.stack([self.state['backend_targets'][:, side, ids].double()
+                                   for side, ids in enumerate(self.ctrl.active)], dim=1)
+            pose.copy_(torch.where(acquire[..., None], command, pose).masked_fill(release[..., None], torch.nan))
+            measured = torch.stack([self.state['q'][:, side, ids].double()
+                                    for side, ids in enumerate(self.ctrl.active)], dim=1)
+            measured_anchor = self._held_measured_q.view(-1, 2, 6)
+            measured_anchor.copy_(torch.where(acquire[..., None], measured, measured_anchor)
+                                  .masked_fill(release[..., None], torch.nan))
+            self._grasp_force.copy_(torch.where(acquire[..., None], pad_loads, self._grasp_force)
+                                    .masked_fill(release[..., None], 0))
+            if getattr(self, 'style', None) in ('pinch', 'tripod'):
+                self._update_hold_trim(pad_loads, held & hand_safe, acquire, release)
+            self._grasp_latched |= unlocked
+        self._lift_unlocked = unlocked
+        self._clamp_steps.copy_(steps)
+        self._stable_clamp_s.copy_(steps.double() / 480)
+
     def peer_state(self, peers):
         """Cold probe only. Keep exact byte patterns including signed zero and NaNs."""
         tensors = {**self.state, 'rod_nodes': self.nodes, 'rod_v': self.velocity, 'palm': self.ctrl.palms, 'angles': self.ctrl.angles, 'age': self.ages, 'rest': self.source.rest_lengths_m, 'request': self.source.previous_request, 'reset_z': self.source.reset_z, 'reset_distance': self.source.reset_distance_m}
+        tensors.update(clamp_steps=self._clamp_steps, grasp_latched=self._grasp_latched,
+                       grasp_pose=self._grasp_pose, lift_unlocked=self._lift_unlocked)
+        if getattr(self, 'gated_lift', False):
+            tensors.update(hand_ticks=self._hand_ticks, hand_lost_ticks=self._hand_lost_ticks,
+                           grasp_force=self._grasp_force, held_measured_q=self._held_measured_q, filtered_load=self._filtered_load,
+                           force_integral=self._force_integral, hold_trim=self._hold_trim)
         for (name, value) in vars(self.reward).items():
             if isinstance(value, torch.Tensor) and value.ndim and (len(value) == self.n):
                 tensors['reward.' + name] = value

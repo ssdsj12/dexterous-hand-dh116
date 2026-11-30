@@ -2,7 +2,7 @@
   "version": "dh116-deformable-privileged-teacher-config-v1",
   "task_kind": "deformable_rod",
   "grasp": "pinch",
-  "task_config_sha256": "8b4f7f8d3fb96c12b9794a7c5daaa2b65f9231699348d5635044bd3f5ac75d63",
+  "task_config_sha256": "27b0956a0d278b4811cd618869ad08dd56ed6faea6d69e471b62d9b755db3472",
   "checkpoint_namespace": "deformable_teacher_pinch_v1",
   "model": {
     "common_size": 371,

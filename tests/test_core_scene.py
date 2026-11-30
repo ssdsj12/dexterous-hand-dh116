@@ -141,9 +141,13 @@ def test_task_scene_uses_original_hand_assets_on_anatomical_sides(grasp, full_gr
     for key in ('joint_positions', 'joint_velocities'):
         assert seed[key] == old_seed[key]
     assert scene['assets'] == original['assets']
+    task = json.loads((root / 'configs/tasks' / f'{grasp}.json').read_text())
+    raise_m = task.get('support_raise_m', 0.) if full_grasp else 0.
     for i, side in enumerate(('left', 'right')):
         pose = seed['reset_root_pose_w'][i]
-        np.testing.assert_array_equal(np.delete(pose, 1), np.delete(old_seed['reset_root_pose_w'][i], 1))
+        expected_pose = np.array(old_seed['reset_root_pose_w'][i])
+        expected_pose[2] += raise_m
+        np.testing.assert_allclose(np.delete(pose, 1), np.delete(expected_pose, 1), atol=1e-12, rtol=0)
         for candidate in (pose, reference['root_pose_wxyz'][i]):
             axis, thumb = anatomical_hand_axes(root / scene['assets'][side], candidate)
             assert axis[0] < 0
@@ -451,3 +455,64 @@ def test_usd_template_clone_preserves_precise_origins_and_local_physics():
     result = subprocess.run([sys.executable, '-B', '-c', script, str(cloner), str(schema / 'pxr')],
                             env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+def test_near_wire_overlay_preserves_rod_and_binds_reset_pose_to_scene():
+    from dh116.env.contracts import linea_coupl__ACTIVE, expand
+    from dh116.env.scene import load_task_scene, near_wire_scene_inputs
+
+    base, reset = load_task_scene('pinch', full_grasp=True)
+    inputs = base.scene_inputs
+    seed = inputs['authored_seed']
+    poses = np.asarray(seed['reset_root_pose_w']).copy()
+    poses[:, 2] -= 0.003
+    indices = [seed['joint_names'].index(name) for name in linea_coupl__ACTIVE]
+    active = np.asarray(seed['joint_positions'])[:, indices]
+    candidate = dict(source_scene_sha256=inputs['manifest_sha256'], root_pose_wxyz=poses.tolist(),
+                     active_q_rad=active.tolist())
+    near = near_wire_scene_inputs(inputs, candidate)
+    np.testing.assert_allclose(near['authored_seed']['reset_root_pose_w'], poses, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(near['authored_seed']['joint_positions'], [expand(row) for row in active])
+    np.testing.assert_array_equal(near['reset']['rod_reset']['node_positions'], reset['rod_reset']['node_positions'])
+    assert near['archive']['task']['support_scene'] == base.task['support_scene']
+    assert near['manifest_sha256'] != inputs['manifest_sha256']
+    assert near['archive']['task_seed_sha256'] == near['authored_seed']['sha256']
+    candidate['source_scene_sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='source scene'):
+        near_wire_scene_inputs(inputs, candidate)
+
+
+def test_power_raised_supports_keep_the_rod_and_wrist_reset_on_the_same_height_change():
+    from dh116.env.scene import load_scene_inputs, near_wire_scene_inputs, raise_power_supports
+
+    root = Path(__file__).resolve().parents[1]
+    task = json.loads((root / 'configs/tasks/power.json').read_text())
+    spec = task['scene_input']
+    source = load_scene_inputs(root / spec['path'], spec['sha256'])
+    source = near_wire_scene_inputs(source, task['near_wire_reset'])
+    reset = source['reset']
+    raised = raise_power_supports(source, .015)
+    support_scene = raised['archive']['task']['support_scene']
+    assert support_scene['clearance_m'] == pytest.approx(.075)
+    assert support_scene['table_top_m'] == pytest.approx(.3)
+    np.testing.assert_allclose(raised['authored_rod_nodes'] - source['authored_rod_nodes'],
+                               np.tile([0, 0, .015], (41, 1)), rtol=0, atol=5e-8)
+    before = np.asarray(reset['seed']['reset_root_pose_w'])
+    after = np.asarray(raised['reset']['seed']['reset_root_pose_w'])
+    np.testing.assert_allclose(after - before, np.tile([0, 0, .015, 0, 0, 0, 0], (2, 1)),
+                               rtol=0, atol=5e-8)
+    entries = {entry['name']: entry for entry in raised['archive']['mesh_plan']['entries']}
+    for slot, support in enumerate(support_scene['supports']):
+        entry = entries[f'support_{slot}']
+        assert support['center_m'][2] + support['size_m'][2] / 2 == pytest.approx(.375)
+        np.testing.assert_allclose(entry['static_pose'][0], support['center_m'], rtol=0, atol=5e-8)
+        values = entry['values']
+        assert values.ndim == 3 and np.isfinite(values).all()
+        top_local = np.array([0., 0., support['size_m'][2] / 2])
+        top_ijk = np.rint((top_local - entry['origin']) / entry['spacing']).astype(int)
+        x, y, z = top_ijk
+        assert values[x, y, z] == pytest.approx(0., abs=1e-7)
+        assert values[x, y, z - 1] < 0 < values[x, y, z + 1]
+    assert raised['manifest_sha256'] != source['manifest_sha256']
+    assert source['archive']['task']['support_scene']['clearance_m'] == pytest.approx(.060)

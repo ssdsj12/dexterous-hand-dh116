@@ -13,7 +13,7 @@
   },
   "finger_goal": {
     "grasp": "pinch",
-    "reference_sha256": "3b597850ff95cfd7668af8f7764375380180a1235a90987fbe60d2bc05fbe2bf",
+    "reference_sha256": "138b8c2252dff7e4cbc3849a8dbc8bfc2d9abdf307985a70882163001591a9c6",
     "schema": "dh116-teacher-finger-goal-v1"
   },
   "finite_task_deadline": {
@@ -21,6 +21,7 @@
     "remaining_s": null
   },
   "gamma_source": "ppo.gamma",
+  "grip_balance_enabled": true,
   "legacy_r1_enabled": false,
   "legacy_r2_enabled": false,
   "potential_weights": {

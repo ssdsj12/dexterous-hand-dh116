@@ -1,5 +1,52 @@
 # Changelog
 
+## Power wrap and lift
+
+- Allow Power wrist Z commands immediately after measured bilateral wrap unlocks lift. Replay of checkpoint 1024 lifts the wire about 31.78 mm.
+
+Match the MuJoCo open approach, palm entry and finger wrap with the existing flexible wire. Bake both thumb phalanges into the native contact route and verify the wire crossing the closed fingers. Both native lanes lift about 31.5 mm clear of the supports. Slip still exceeds the 0.5 mm hold limit.
+
+## Pinch right-hand alignment
+
+Align the right wrist and participating finger targets to the existing flexible wire. The two-lane native controller check reaches 30 mm detached lift in both lanes. The 5 s hold remains unqualified at the measured slip.
+
+## Grasp recovery and sustained contact
+
+A lost clamp restores independent wrist-height control. Clean bilateral support earns a time-based reward capped at two points per episode. The two-lane controller check records recovery commands, measured wrist heights and reacquisitions.
+
+## Contact-guided finger closure
+
+Gated Teacher grasp/lift now uses posture and measured pad load guidance with a bounded residual policy. Added a two-lane controller-only reachability check.
+
+## Episode-based Teacher curriculum
+
+Three consecutive qualifying episodes promote each lane at its own reset boundary. Checkpoints preserve lane levels and streaks.
+
+## Graded Teacher grasp curriculum
+
+- Unlock four ordered, once-per-episode objectives for gated Teacher training, from two-hand pad contact to continuous 15 mm detached lift. Track lesson attainment independently of final success.
+
+## Grip-preserving, coordinated Teacher lift
+
+- Keep independent wrist-Z exploration until stable bilateral contact. Preserve measured finger posture with bounded trim and use one world-Z lift increment across both rotated mounts.
+- Pause lift on contact loss, release finger trim for regrasp, and recapture measured posture after a new stable clamp.
+
+## Teacher PPO grip-force balance
+
+- Keep normal-load balance shaping active with the per-hand force band disabled in all three training recipes.
+- Score required-pad normal-load balance per DeformX substep. Target 50/50 in Pinch, 50/25/25 in Tripod, and left/right total balance in all grasps.
+- Add a configurable exploratory per-hand force band and record its score and the measured hand totals in PPO logs.
+
+## Teacher PPO scale and Power reset
+
+- Verify 4096 physical environments per grasp with the shared CUDA contact buffer and unchanged per-lane admission checks.
+- Start Power with the palms near the wire and wider finger clearance for the closing motion.
+
+## Reduced-DoF Teacher and native lifecycle
+
+- Use a measured near-wire reset for reduced-DoF Teacher runs. Enable bidirectional wrist Z from the first grasp-lift window, with optional contact gating, per-window PPO masks, and verified model-only warm start.
+- Record per-pad load diagnostics, distinguish isolated contact rows from invalid shared indices/counts, and accept the observed float32 SDK period at normal cleanup.
+
 ## Teacher PPO KL acceptance and checkpoint selection
 
 - Verify post-step exact KL on the full rollout before keeping an Adam step. Restore policy, optimizer and RNG on rejection, with the configured learning-rate backtracking.

@@ -44,8 +44,8 @@
   },
   "material_status": "explicit_candidate_inherits_P0_solver_coefficients_not_measured_task_material",
   "scene_input": {
-    "path": "build/scene_bundle/anatomical/pinch_legacy/scene.json",
-    "sha256": "1b3d42ec95dc3dbbbae316b4d99a447e12dd9af168a9fb6a52e85e5590c3908a",
+    "path": "build/scene_bundle/anatomical/pinch_legacy/scene-138b8c2252dff7e4.json",
+    "sha256": "dca09013bddd03d7f2b16b61120d6e006cb6424eb6085abe4b69d7b2341c6fc7",
     "source_scene": {
       "path": "build/scene_bundle/scene.json",
       "sha256": "d1b8b5404af1ee809e88ffdf384c629fe7833e86ea471f88a3ccfaee5fac9a93"
@@ -54,7 +54,7 @@
       36,
       4
     ],
-    "reference_sha256": "3b597850ff95cfd7668af8f7764375380180a1235a90987fbe60d2bc05fbe2bf"
+    "reference_sha256": "138b8c2252dff7e4cbc3849a8dbc8bfc2d9abdf307985a70882163001591a9c6"
   },
   "qualification": {
     "teacher": false,
@@ -70,8 +70,8 @@
     "evidence_path": "build/scene_bundle/height_failure.json"
   },
   "full_scene_input": {
-    "path": "build/scene_bundle/anatomical/pinch/scene.json",
-    "sha256": "4bc89729e0fbf91686141ced6e4d046f926614d805b3b05ea02fff5218fa3d55",
+    "path": "build/scene_bundle/anatomical/pinch/scene-138b8c2252dff7e4.json",
+    "sha256": "c728043930b963de4d7ed3cfa7a7ec778e55edc0ebeacb8ba917d77fcb2e5866",
     "source_scene": {
       "path": "build/scene_bundle/pinch_supported/scene.json",
       "sha256": "c43d29b93ef94799eaaf1edf2f97d0241a48994f6ac1891766e5bc4bca86cc44"
@@ -80,6 +80,47 @@
       36,
       4
     ],
-    "reference_sha256": "3b597850ff95cfd7668af8f7764375380180a1235a90987fbe60d2bc05fbe2bf"
+    "reference_sha256": "138b8c2252dff7e4cbc3849a8dbc8bfc2d9abdf307985a70882163001591a9c6"
+  },
+  "near_wire_reset": {
+    "source_scene_sha256": "c728043930b963de4d7ed3cfa7a7ec778e55edc0ebeacb8ba917d77fcb2e5866",
+    "root_pose_wxyz": [
+      [
+        0.5004137724202211,
+        -0.16550934363298733,
+        0.47556608394831906,
+        -0.5279263358452151,
+        -0.38553126024171164,
+        0.7548033117809595,
+        0.054142329299528086
+      ],
+      [
+        0.5403854784986784,
+        0.15818889385484172,
+        0.43890990574718175,
+        -0.2592684257056787,
+        -0.5883315659618413,
+        0.49299721578972894,
+        0.586173691962171
+      ]
+    ],
+    "active_q_rad": [
+      [
+        0.22608626274279453,
+        0.47593302391103726,
+        0.6726715895399307,
+        1.1503485441207886,
+        1.149911880493164,
+        1.1510348320007324
+      ],
+      [
+        0.555221853992359,
+        0.11644746869728183,
+        0.6596048856585939,
+        0.27531737089157104,
+        0.5642440915107727,
+        0.2512429654598236
+      ]
+    ]
   }
 }

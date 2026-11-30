@@ -559,7 +559,7 @@ class TensorGeometry:
             side_sources = sources.get(label)
             source_bindings = side_sources.get('sdf_binding') if isinstance(side_sources, dict) else None
             if not isinstance(side_grids, dict) or not isinstance(source_bindings, dict) or any((name not in inventory['source']
-                        or (name not in inventory['cooked'] and name not in ('base_link', 'finger52_link'))
+                        or (name not in inventory['cooked'] and name not in ('base_link', 'finger52_link', 'finger12_link', 'finger13_link'))
                         or name not in side_grids or not isinstance(source_bindings.get(name), dict)
                         for name in required)):
                 raise ValueError('every required pad needs its original hull, locked grid and source binding')
@@ -611,7 +611,7 @@ class TensorGeometry:
         self.validate_metadata(bindings=bindings, body_names=body_names)
         return self.result
 
-    def policy_pad_gaps(self, poses, nodes, radii, *, approach_normals=False):
+    def policy_pad_gaps(self, poses, nodes, radii, *, approach_normals=False, material_indices=False):
         """Return signed gaps and optionally near-surface normals for approach shaping."""
         if not hasattr(self, '_policy_pad_data'):
             self.validate_metadata()
@@ -683,7 +683,8 @@ class TensorGeometry:
         direction = ((gradient / length.clamp_min(1e-12)[..., None]).unsqueeze(-2)
                      @ rotation.transpose(-1, -2)).squeeze(-2)
         proximity = (1.0 - nearest.squeeze(-1) / radii[:, None].to(gap.dtype)).clamp(0, 1)
-        return approach_gap, inside, direction.masked_fill(~normal_valid[..., None], 0), proximity.masked_fill(~normal_valid, 0)
+        result = approach_gap, inside, direction.masked_fill(~normal_valid[..., None], 0), proximity.masked_fill(~normal_valid, 0)
+        return (*result, node.squeeze(-1)) if material_indices else result
 
     def _separation(self, minimum, maximum):
         low = [minimum[:, ids].amin(1) for ids in self._side_ids]
@@ -898,7 +899,7 @@ class TensorGeometry:
         """
         self.frame = self.result = None
         self.validate_metadata()
-        if frame is None or not isinstance(poses, tenso_geome__torch.Tensor) or poses.device != self.device or (poses.ndim != 4) or (poses.shape[1:] != (2, 23, 7)) or (not 1 <= len(poses) <= 2048) or (poses.dtype not in (tenso_geome__torch.float32, tenso_geome__torch.float64)) or (not isinstance(nodes, tenso_geome__torch.Tensor)) or (nodes.device != self.device) or (nodes.shape != (len(poses), 41, 3)) or (nodes.dtype not in (tenso_geome__torch.float32, tenso_geome__torch.float64)):
+        if frame is None or not isinstance(poses, tenso_geome__torch.Tensor) or poses.device != self.device or (poses.ndim != 4) or (poses.shape[1:] != (2, 23, 7)) or (not 1 <= len(poses) <= 4096) or (poses.dtype not in (tenso_geome__torch.float32, tenso_geome__torch.float64)) or (not isinstance(nodes, tenso_geome__torch.Tensor)) or (nodes.device != self.device) or (nodes.shape != (len(poses), 41, 3)) or (nodes.dtype not in (tenso_geome__torch.float32, tenso_geome__torch.float64)):
             raise ValueError('complete same-device floating native poses/material41 and frame required')
         if isinstance(radius, tenso_geome__torch.Tensor):
             if radius.device != self.device or radius.dtype not in (tenso_geome__torch.float32, tenso_geome__torch.float64):
@@ -1327,7 +1328,7 @@ class TripodSupportGuard:
         self.geometry = geometry
         self.device = geometry.device
         self.origins = torch.as_tensor(env_origins, device=self.device, dtype=torch.float64).detach().clone()
-        if (self.origins.ndim != 2 or self.origins.shape[1] != 3 or not 1 <= len(self.origins) <= 2048
+        if (self.origins.ndim != 2 or self.origins.shape[1] != 3 or not 1 <= len(self.origins) <= 4096
                 or not bool(torch.isfinite(self.origins).all()) or bool((self.origins[:, 2] != 0).any())):
             raise ValueError('finite horizontal actual environment origins required')
         if (len(supports) != 2 or any(type(box['name']) is not str or not box['name'] for box in supports)
