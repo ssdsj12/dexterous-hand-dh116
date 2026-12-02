@@ -1,7 +1,8 @@
 """Closed-loop bimanual routing expert, route planner, anchor ledger and native session runner."""
 
-from dataclasses import asdict, dataclass, field
-from functools import partial
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache, partial
 import hashlib
 from itertools import permutations
 import json
@@ -47,10 +48,16 @@ from dh116.hand.kinematics import (
 )
 from dh116.physics.bore import (
     BoreSpec,
+    certify_bore_sweep,
     measure_bore_threading,
     sweep_segments_against_bore,
+    sweep_spatiotemporal_against_bore,
     trilinear_sdf_sample,
 )
+
+
+from dh116.rl.routing_bypass import BypassReleaseController, new_contact_station
+from dh116.rl.routing_state import ContactState
 
 
 ROUTING_RECEIPT_SCHEMA = 'dh116-native-routing-receipt-v1'
@@ -59,6 +66,16 @@ DT_PHYSX = 1.0 / 480.0
 DT_CTRL = 1.0 / 60.0
 SUBSTEPS_PER_CTRL = 8
 ROD_SUBSTEPS = 12
+ROUTING_SKILL_POLICIES = ('bc', 'dagger', 'chunk', 'diffusion', 'stereo')
+
+
+@lru_cache(maxsize=1)
+def _left_anchor_slip_limit_m() -> float:
+    recipe = json.loads((PROJECT_ROOT / 'configs/tasks/routing.json').read_text())
+    limit = float(recipe['acceptance_criteria']['max_left_anchor_slip_m'])
+    if not 0.0 < limit <= 0.008:
+        raise ValueError('invalid routing left-anchor slip limit')
+    return limit
 
 # Exact manufacturer link-frame pad offsets and live-PhysX calibrated 10mm-wire grasp pockets
 LEFT_POWER_POCKET_LOCAL_M = np.array([-0.024712, -0.003116, 0.108955], dtype=np.float64)
@@ -153,13 +170,7 @@ def _bore_crossing_err_radial(nodes: np.ndarray, bore: BoreSpec) -> np.ndarray:
     return np.array([float(rel[0]), float(rel[2])], dtype=np.float64)
 
 
-def _select_bypass_offset(nodes, frame, radius, meshes, poses, *, extra_offset=None) -> np.ndarray | None:
-    # Screen wrist translation using measured right-hand meshes and swept wire segments.
-    candidates = np.array([[64., -10.], [-64., -10.], [64., 18.], [-64., 18.],
-                           [64., -35.], [-64., -35.], [-45., 45.], [-32., 55.]]) * 0.001
-    offsets = candidates @ frame[:, [0, 2]].T
-    if extra_offset is not None:
-        offsets = np.vstack((offsets, extra_offset))
+def _bypass_wire_clearance(nodes, radius, meshes, poses, offsets, *, separating=False):
     fractions = np.linspace(0.0, 1.0, 9, endpoint=False)
     wire = (nodes[:-1, None, :] + fractions[None, :, None] * np.diff(nodes, axis=0)[:, None, :]).reshape(-1, 3)
     wire = np.vstack((wire, nodes[-1]))
@@ -170,17 +181,41 @@ def _select_bypass_offset(nodes, frame, radius, meshes, poses, *, extra_offset=N
         rotation = _quat_wxyz_to_rotmat(pose[3:])
         points = (fixed_link_points - pose[:3]) @ rotation
         samples = trilinear_sdf_sample(mesh['values'], mesh['origin'], mesh['spacing'], points.reshape(-1, 3))
-        clearance = np.minimum(clearance, samples.reshape(len(offsets), -1).min(1) - radius)
+        trace = samples.reshape(len(offsets), 33, -1).min(axis=2) - radius
+        if separating:
+            # Before retreat, allow separation from an existing cable contact only
+            # if no hand link is pushed deeper or newly intersects along the stroke.
+            separating_path = np.all(trace >= np.minimum(trace[:, :1], 0.0) - 1e-9, axis=1)
+            link_clearance = np.where(separating_path, trace[:, -1], -np.inf)
+        else:
+            link_clearance = trace.min(axis=1)
+        clearance = np.minimum(clearance, link_clearance)
         if (clearance < 0.0).all():
-            return None
+            break
+    return clearance
+
+
+def _select_bypass_offset(nodes, frame, radius, meshes, poses, *, extra_offset=None, fixture_clearance=None):
+    # Screen wrist translation using measured right-hand meshes and swept wire segments.
+    candidates = np.array([[64., -10.], [-64., -10.], [64., 18.], [-64., 18.],
+                           [64., -35.], [-64., -35.], [-45., 45.], [-32., 55.]]) * 0.001
+    offsets = candidates @ frame[:, [0, 2]].T
+    if extra_offset is not None:
+        offsets = np.vstack((offsets, extra_offset))
+    clearance = _bypass_wire_clearance(nodes, radius, meshes, poses, offsets)
     # Cap distant clearance so candidate order prefers the smaller changes.
-    return offsets[int(np.argmax(np.minimum(clearance, 0.003)))]
+    for i in np.argsort(-np.minimum(clearance, 0.003), kind='stable'):
+        if clearance[i] < 0.0:
+            break
+        if fixture_clearance is None or fixture_clearance(offsets[i]) > 0.0:
+            return offsets[i]
+    return None
 
 
-def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z) -> float:
+def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z, *, trajectory=()) -> float:
     """Sample the shortest fixture clearance during one translation of the open hand."""
     minimum = math.inf
-    sweep = np.linspace(0.0, 1.0, 9)[:, None, None] * offset
+    fractions = np.linspace(0.0, 1.0, 17)[:, None, None]
     for mesh, pose in zip(meshes, poses, strict=True):
         spacing = float(mesh['spacing'])
         grid = mesh['values']
@@ -188,21 +223,37 @@ def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z) -> float
         if len(surface) == 0:
             return -math.inf
         world = surface @ _quat_wxyz_to_rotmat(pose[3:]).T + pose[:3]
-        moved = (world[None, :, :] + sweep).reshape(-1, 3)
-        hand_error = 1.75 * spacing + float(np.linalg.norm(offset)) / 16.0
-        minimum = min(minimum, float(moved[:, 2].min() - table_z - hand_error))
-        for fixture in fixtures:
-            pos, quat = fixture['static_pose']
-            local = (moved - pos) @ Rotation.from_quat(quat).as_matrix()
-            grid = fixture['values']
-            step = float(fixture['spacing'])
-            lo = np.asarray(fixture['origin'])
-            hi = lo + (np.asarray(grid.shape) - 1.000002) * step
-            clamped = np.clip(local, lo, hi)
-            outside = np.linalg.norm(local - clamped, axis=1)
-            distance = trilinear_sdf_sample(grid, lo, step, clamped)
-            lower = np.where(outside > 0.0, np.maximum(outside, distance - outside), distance)
-            minimum = min(minimum, float(lower.min() - hand_error - math.sqrt(3.0) * step))
+        travel = (offset, *trajectory)
+        start = np.zeros(3)
+        for waypoint in travel:
+            if isinstance(waypoint, tuple):
+                end, pivot, rotvec = waypoint
+                angles = fractions[:, 0] * rotvec
+                rotations = Rotation.from_rotvec(angles).as_matrix()
+                orbit = np.linalg.norm(world - pivot, axis=1).max() * np.linalg.norm(rotvec)
+                cloud = (world - pivot) @ np.swapaxes(rotations, -1, -2) + pivot
+            else:
+                end, orbit, cloud = waypoint, 0.0, world
+            moved = (cloud + start + fractions * (end - start)).reshape(-1, 3)
+            hand_error = 1.75 * spacing + (np.linalg.norm(end - start) + orbit) / 32.0
+            minimum = min(minimum, float(moved[:, 2].min() - table_z - hand_error))
+            if minimum <= 0.0:
+                return minimum
+            for fixture in fixtures:
+                pos, quat = fixture['static_pose']
+                local = (moved - pos) @ Rotation.from_quat(quat).as_matrix()
+                grid = fixture['values']
+                step = float(fixture['spacing'])
+                lo = np.asarray(fixture['origin'])
+                hi = lo + (np.asarray(grid.shape) - 1.000002) * step
+                clamped = np.clip(local, lo, hi)
+                outside = np.linalg.norm(local - clamped, axis=1)
+                distance = trilinear_sdf_sample(grid, lo, step, clamped)
+                lower = np.where(outside > 0.0, np.maximum(outside, distance - outside), distance)
+                minimum = min(minimum, float(lower.min() - hand_error - math.sqrt(3.0) * step))
+                if minimum <= 0.0:
+                    return minimum
+            start = end
     return minimum
 
 
@@ -335,6 +386,7 @@ def plan_board_route(
             'entry_pt': entry_pt,
             'exit_pt': exit_pt,
             'internal_length_m': internal_len,
+            'inner_radius_m': bore.inner_radius_m,
             'peg_pass_side': None,
             'bore_axis_xyz': tuple(float(v) for v in axis),
             'exit_dir_xyz': tuple(float(v) for v in axis),
@@ -470,7 +522,7 @@ def plan_board_route(
                 'max_penetration_m': 0.00015,
                 'min_pulled_extension_m': 0.026 if is_bore else 0.0,
                 'min_hold_s': 0.5 if is_bore else 0.2,
-                'radial_clearance_m': 0.003 if is_bore else 0.004,
+                'radial_clearance_m': round(item['inner_radius_m'] - wire_radius_m, 6) if is_bore else 0.004,
             },
             deadline=round(elapsed_deadline, 3),
         ))
@@ -508,10 +560,41 @@ class RoutingAnchorLedger:
     handoff_events: list[dict] = field(default_factory=list)
     rollback_or_slip_events: list[dict] = field(default_factory=list)
     unplanned_anchor_losses: int = 0
+    left_reference_s_m: float | None = None
+    left_hand_reference_point_m: np.ndarray | None = None
+    max_left_anchor_slip_m: float = 0.0
+    left_anchor_slip_sum_m: float = 0.0
+    left_anchor_slip_samples: int = 0
+    left_anchor_slip_exceeded: bool = False
+    max_right_regrasp_station_error_m: float | None = None
+    max_tip_rollback_m: float = 0.0
+
+    def observe_left_material(self, nodes, rest_material_s, base_pos, base_rot, *, load_n: float) -> float | None:
+        """Track and return the material station crossing the original hand-fixed anchor."""
+        if self.left_station_m is None or load_n < 0.15:
+            return None
+        if self.left_reference_s_m is None:
+            station = float(np.clip(self.left_station_m, 0.0, rest_material_s[-1]))
+            reference = np.array([np.interp(station, rest_material_s, coord) for coord in nodes.T])
+            self.left_reference_s_m = station
+            self.left_hand_reference_point_m = base_rot.T @ (reference - base_pos)
+        reference = base_pos + base_rot @ self.left_hand_reference_point_m
+        station, _, _ = polyline_nearest_station(
+            nodes, reference, rest_material_s=rest_material_s,
+            s_min=self.left_reference_s_m - 0.075, s_max=self.left_reference_s_m + 0.075,
+        )
+        slip = abs(station - self.left_reference_s_m)
+        self.max_left_anchor_slip_m = max(self.max_left_anchor_slip_m, slip)
+        self.left_anchor_slip_sum_m += slip
+        self.left_anchor_slip_samples += 1
+        self.left_anchor_slip_exceeded |= slip > _left_anchor_slip_limit_m()
+        return station
 
     def set_initial_anchors(self, left_station_m: float, right_station_m: float):
         self.left_station_m = float(left_station_m)
         self.right_station_m = float(right_station_m)
+        self.left_reference_s_m = None
+        self.left_hand_reference_point_m = None
 
     def begin_planned_release(
         self,
@@ -536,6 +619,9 @@ class RoutingAnchorLedger:
         if not self.planned_release_active:
             return
         self.min_left_force_during_release_n = min(self.min_left_force_during_release_n, float(left_force_n))
+        if self.pending_exposed_at_release_m is not None and current_exposed_m is not None:
+            self.max_tip_rollback_m = max(self.max_tip_rollback_m,
+                                          self.pending_exposed_at_release_m - current_exposed_m)
         if (
             self.pending_exposed_at_release_m is not None
             and current_exposed_m is not None
@@ -559,6 +645,7 @@ class RoutingAnchorLedger:
         bilateral_contact: bool,
         exposed_m: float | None = None,
         require_non_retracted: bool = False,
+        target_station_m: float | None = None,
     ) -> dict:
         if not self.planned_release_active:
             raise ValueError('commit_new_right_anchor requires an active planned release')
@@ -574,7 +661,11 @@ class RoutingAnchorLedger:
         if self.pending_exposed_at_release_m is not None and exposed_m is not None:
             rollback = max(0.0, float(self.pending_exposed_at_release_m - exposed_m))
 
+        error = None if target_station_m is None else abs(new_right_station_m - target_station_m)
+        if error is not None:
+            self.max_right_regrasp_station_error_m = max(self.max_right_regrasp_station_error_m or 0.0, error)
         record = {
+            'target_right_station_m': target_station_m, 'right_station_error_m': error,
             'kind': self.pending_release_kind,
             'release_time_s': self.pending_release_time_s,
             'reacquire_time_s': round(float(sim_time_s), 5),
@@ -609,11 +700,11 @@ def polyline_nearest_station(
     wire_length_m: float = 1.0,
     s_min: float = 0.0,
     s_max: float | None = None,
+    rest_material_s: np.ndarray | None = None,
 ) -> tuple[float, float, np.ndarray]:
+    s_grid = np.linspace(0.0, wire_length_m, len(nodes)) if rest_material_s is None else rest_material_s
     if s_max is None:
-        s_max = wire_length_m
-    v = len(nodes)
-    s_grid = np.linspace(0.0, wire_length_m, v)
+        s_max = float(s_grid[-1])
     p0 = nodes[:-1]
     p1 = nodes[1:]
     seg = p1 - p0
@@ -703,13 +794,15 @@ def summarize_lane_contacts(
     wire_length_m: float,
     *,
     include_release_normal: bool = False,
+    include_contact_details: bool = False,
+    rest_material_s: np.ndarray | None = None,
 ) -> list[dict]:
     """Extract exact per-lane finger pad loads, contact material stations, and fixture loads from DeformX."""
     s_grid = np.linspace(0.0, wire_length_m, node_count)
     env_ids = capture['env_ids'].detach().cpu().numpy()
     indices = capture['indices'].detach().cpu().numpy()
     nf = (capture['normal_force'].detach().cpu().numpy() / float(ROD_SUBSTEPS))
-    normals = capture['vectors'][:, 3:6].detach().cpu().numpy() if include_release_normal else None
+    normals = capture['vectors'][:, 3:6].detach().cpu().numpy() if include_release_normal or include_contact_details else None
 
     mesh_to_idx = {name: i for i, name in enumerate(mesh_names)}
     out = []
@@ -718,6 +811,7 @@ def summarize_lane_contacts(
         lane_nodes = indices[mask, 1]
         lane_meshes = indices[mask, 2]
         lane_nf = np.maximum(nf[mask], 0.0)
+        material = s_grid if rest_material_s is None else rest_material_s[lane]
 
         def group_force_and_station(names_sub: tuple[str, ...]) -> tuple[float, float | None]:
             slots = [mesh_to_idx[n] for n in names_sub if n in mesh_to_idx]
@@ -727,7 +821,7 @@ def summarize_lane_contacts(
             total = float(lane_nf[m_sel].sum())
             if total <= 1e-6:
                 return 0.0, None
-            st = float(np.average(s_grid[lane_nodes[m_sel]], weights=lane_nf[m_sel]))
+            st = float(np.average(material[lane_nodes[m_sel]], weights=lane_nf[m_sel]))
             return total, st
 
         right_thumb = ('right.finger14_link', 'right.finger13_link', 'right.finger12_link')
@@ -767,6 +861,26 @@ def summarize_lane_contacts(
             ('left.finger53_link', 'left.finger52_link', 'left.finger51_link'),
         )
         left_digit_loads = [group_force_and_station(g)[0] for g in left_digit_groups]
+        right_digit_groups = tuple(tuple(name.replace('left.', 'right.') for name in group)
+                                   for group in left_digit_groups)
+        right_digit_loads = (r_thumb_n, r_index_n, *(group_force_and_station(group)[0]
+                                                   for group in right_digit_groups[2:]))
+        right_palm_n, _ = group_force_and_station(('right.base_link',))
+        contact_details = {}
+        if include_contact_details:
+            for side, groups in (('left', left_digit_groups), ('right', right_digit_groups)):
+                pad_groups = (*groups, (side + '.base_link',))
+                for pad, group in zip(('thumb', 'index', 'middle', 'ring', 'little', 'palm'), pad_groups, strict=True):
+                    rows = np.isin(lane_meshes, [mesh_to_idx[name] for name in group if name in mesh_to_idx])
+                    if not rows.any() or lane_nf[rows].sum() <= 1e-6:
+                        continue
+                    weighted = lane_nf[rows] @ normals[mask][rows]
+                    magnitude = float(np.linalg.norm(weighted))
+                    slot = int(lane_meshes[rows][lane_nf[rows].argmax()])
+                    contact_details[f'{side}.{pad}'] = {
+                        'link': mesh_names[slot],
+                        'normal': (weighted / magnitude).tolist() if magnitude > 1e-6 else None,
+                    }
         left_palm_n, left_palm_s = group_force_and_station(('left.base_link',))
         all_left_names = tuple(n for n in mesh_names if n.startswith('left.'))
         left_total_n, left_mean_s = group_force_and_station(all_left_names)
@@ -786,6 +900,9 @@ def summarize_lane_contacts(
             'right_index_n': r_index_n,
             'right_index_station_m': r_index_s,
             'right_other_n': r_other_n,
+            'right_digit_loads_n': right_digit_loads,
+            'right_palm_n': right_palm_n,
+            'contact_details': contact_details,
             'right_residual_contact': residual_contact,
             'left_total_n': left_total_n,
             'left_palm_n': left_palm_n,
@@ -816,6 +933,7 @@ class SingleLaneRoutingExpert:
         right_meshes: tuple[dict, ...] = (),
         segment_contact: bool = False,
         bypass_fixtures: tuple[dict, ...] = (),
+        anchor_squeeze: bool = False,
     ):
         self.env_id = int(env_id)
         self.board_spec = board_spec
@@ -828,6 +946,7 @@ class SingleLaneRoutingExpert:
         self.right_meshes = right_meshes
         self.bypass_fixtures = bypass_fixtures
         self.segment_contact = segment_contact
+        self.anchor_squeeze = anchor_squeeze
 
         self.pegs_by_id = {p.slot: p for p in board_spec.pegs}
         self.bores_by_id = {b.slot: b.bore for b in board_spec.bores}
@@ -842,6 +961,11 @@ class SingleLaneRoutingExpert:
         self.cmd_q = initial_q_active.copy()
 
         self.ledger = RoutingAnchorLedger(env_id=self.env_id)
+        self.rest_material_s: np.ndarray | None = None
+        self.physical_bore_metrics: dict[str, dict] = {}
+        self.crossing_events: list[dict] = []
+        self.peg_retention_windows = self.peg_compliant_windows = 0
+        self.receive_station_target_m: float | None = None
         self.completed_pegs: list[str] = []
         self.completed_bores: list[str] = []
 
@@ -869,6 +993,10 @@ class SingleLaneRoutingExpert:
         self.left_hold_rad = CLOSED_POWER_RAD.copy()
         self.left_hold_digits: np.ndarray | None = None
         self.left_hold_limit_rad: np.ndarray | None = None
+        self.left_anchor_squeeze_updates = 0
+        self.left_anchor_squeeze_first_update: dict | None = None
+        self.left_anchor_squeeze_max_force_n: float | None = None
+        self.left_anchor_first_slip_exceedance: dict | None = None
         self.terminal_close_s = 0.0
         self.terminal_airborne_pinch: bool | None = None
         self.terminal_approach_s = 0.0
@@ -904,12 +1032,19 @@ class SingleLaneRoutingExpert:
         self.send_rot_cmd: np.ndarray | None = None
         self.bypass_start_pocket: np.ndarray | None = None
         self.bypass_start_rot: np.ndarray | None = None
+        self.bypass_release = BypassReleaseController()
         self.bypass_unclamped_s: float | None = None
         self.bypass_thumb_opening = False
         self.bypass_palm_relief_s: float | None = None
         self.bypass_min_residual: dict | None = None
         self.bypass_normal_stroke: dict | None = None
         self.bypass_first_full_unload: dict | None = None
+        self.bypass_contact_state: dict | None = None
+        self.bypass_thumb_relief_start_s: float | None = None
+        self.bypass_separation_motion: dict | None = None
+        self.bypass_feed_recovery_m = 0.0
+        self.bypass_last_clearance_check_s = -math.inf
+        self.terminal_departure_clearance_m: float | None = None
         self.bypass_extra_index_opening = False
         self.bypass_backoff_start_s: float | None = None
         self.bypass_escape_start: np.ndarray | None = None
@@ -934,6 +1069,9 @@ class SingleLaneRoutingExpert:
         self.peak_bore_node_penetration_m = 0.0
         self.peak_bore_sdk_penetration_m = 0.0
         self.sdk_bore_samples = 0
+        self.previous_sdk_nodes: np.ndarray | None = None
+        self.peak_bore_conservative_upper_m = 0.0
+        self.peak_bore_spatiotemporal_m = 0.0
         self.airborne_table_support_seen = False
         self.peg_seat_start_s: float | None = None
         self.peg_seat_trim_m = 0.0
@@ -943,6 +1081,7 @@ class SingleLaneRoutingExpert:
         self.peg_contact_windows: dict[str, int] = {p.slot: 0 for p in board_spec.pegs}
         self.peg_compliance_latest: dict[str, dict] = {}
         self.recovery_attempts: list[dict] = []
+        self.bypass_recovery_events: list[dict] = []
         self.max_recoveries = 2
         self.pinch_lost_windows = 0
 
@@ -965,6 +1104,7 @@ class SingleLaneRoutingExpert:
         elif next_stage == 'terminal_regrasp':
             self.terminal_close_s = 0.0
             self.terminal_airborne_pinch = None
+            self.terminal_departure_clearance_m = None
         elif next_stage == 'route_peg':
             self.peg_seat_start_s = None
             self.peg_seat_trim_m = 0.0
@@ -986,17 +1126,24 @@ class SingleLaneRoutingExpert:
             self.send_rot_vec[:] = 0.0
             self.send_l_trim_radial[:] = 0.0
         elif next_stage == 'thread_bypass':
+            self.bypass_release.reset(exposed_m=self.ledger.pending_exposed_at_release_m)
             self.bypass_unclamped_s = None
             self.bypass_thumb_opening = False
             self.bypass_palm_relief_s = None
             self.bypass_min_residual = None
             self.bypass_normal_stroke = None
             self.bypass_first_full_unload = None
+            self.bypass_contact_state = None
+            self.bypass_thumb_relief_start_s = None
+            self.bypass_separation_motion = None
+            self.bypass_feed_recovery_m = 0.0
+            self.bypass_last_clearance_check_s = -math.inf
             self.bypass_extra_index_opening = False
             self.bypass_backoff_start_s = None
             self.bypass_escape_start = None
             self.bypass_escape_offset = None
         elif next_stage == 'thread_receive':
+            self.receive_station_target_m = None
             self.receive_seat_s = 0.0
             self.receive_contact_trim_s = 0.0
         elif next_stage == 'thread_pull':
@@ -1110,14 +1257,59 @@ class SingleLaneRoutingExpert:
 
     def note_sdk_bore_sample(self, nodes_local_env: np.ndarray) -> None:
         """Include the SDK-step sweep even when the next policy frame is clean."""
-        peak = max(
-            (sweep_segments_against_bore(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
-             ['segment_sweep_max_penetration_m'] for bore in self.bores_by_id.values()),
-            default=0.0,
-        )
-        self.peak_bore_sdk_penetration_m = max(self.peak_bore_sdk_penetration_m, peak)
-        self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, peak)
+        penetration_limit = 0.00015
+        for bore in self.bores_by_id.values():
+            sampled = certify_bore_sweep(
+                nodes_local_env, bore, wire_radius_m=self.wire_radius_m, penetration_limit_m=penetration_limit,
+            )
+            swept = sampled if self.previous_sdk_nodes is None else sweep_spatiotemporal_against_bore(
+                self.previous_sdk_nodes, nodes_local_env, bore,
+                wire_radius_m=self.wire_radius_m, penetration_limit_m=penetration_limit,
+            )
+            peak = sampled['sampled_max_penetration_m']
+            self.peak_bore_sdk_penetration_m = max(self.peak_bore_sdk_penetration_m, peak)
+            self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, peak)
+            self.peak_bore_conservative_upper_m = max(
+                self.peak_bore_conservative_upper_m, swept['max_penetration_upper_bound_m'],
+                sampled['max_penetration_upper_bound_m'],
+            )
+            self.peak_bore_spatiotemporal_m = max(
+                self.peak_bore_spatiotemporal_m, swept['sampled_max_penetration_m'],
+            )
+        self.previous_sdk_nodes = nodes_local_env.copy()
         self.sdk_bore_samples += 1
+
+    def _advance_left_anchor_squeeze(self, sim_time_s: float, contacts: dict) -> bool:
+        force_n = float(contacts['left_total_n'])
+        if (
+            self.left_hold_limit_rad is None
+            or self.ledger.left_reference_s_m is None
+            or self.ledger.left_anchor_slip_exceeded
+            or contacts['table_n'] != 0.0
+            or contacts.get('left_palm_n', 0.0) < 0.05
+            or not 0.15 <= force_n < 5.0
+            or max(self.peak_bore_penetration_m, self.peak_bore_conservative_upper_m) > 0.00015
+        ):
+            return False
+
+        # Keep the thumb bracket fixed and bring the four fingers toward the seated Power limit.
+        # Scale the existing per-window compensation by the remaining force margin.
+        increment_rad = 0.003 * min(1.0, (5.0 - force_n) / (5.0 - 0.45))
+        finger_q = self.left_hold_rad[2:]
+        next_q = np.minimum(finger_q + increment_rad, self.left_hold_limit_rad[1:])
+        if np.array_equal(next_q, finger_q):
+            return False
+        if self.left_anchor_squeeze_first_update is None:
+            self.left_anchor_squeeze_first_update = {
+                'sim_time_s': round(sim_time_s, 5),
+                'stage': self.stage,
+                'force_n': force_n,
+                'left_hold_rad_before': self.left_hold_rad.tolist(),
+            }
+        self.left_anchor_squeeze_updates += 1
+        self.left_anchor_squeeze_max_force_n = max(self.left_anchor_squeeze_max_force_n or 0.0, force_n)
+        self.left_hold_rad[2:] = next_q
+        return True
 
     def step(
         self,
@@ -1126,37 +1318,67 @@ class SingleLaneRoutingExpert:
         pads: dict,
         contacts: dict,
         right_mesh_poses: np.ndarray | None = None,
+        *,
+        observed_nodes: np.ndarray | None = None,
+        observed_bores: dict[str, BoreSpec] | None = None,
+        observed_tip: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Compute desired (cmd_pos[2,3], cmd_rot[2,3,3], cmd_q[2,6]) from live measurements."""
         if self.done:
             return self.cmd_pos, self.cmd_rot, self.cmd_q
 
+        physics_nodes = nodes_local_env
+        if observed_nodes is not None:
+            nodes_local_env = observed_nodes
+        control_bores = self.bores_by_id if observed_bores is None else observed_bores
+        control_pegs = self.pegs_by_id
+        if observed_bores is not None and self.pegs_by_id:
+            # Fixture relationships are known from the rigid mounting recipe.
+            reference = self.bores_by_id['bore_0']
+            observed = observed_bores['bore_0']
+            rotation = observed.frame @ reference.frame.T
+            control_pegs = {
+                slot: replace(peg, center_m=tuple(
+                    observed.center_m + rotation @ (np.asarray(peg.center_m) - reference.center_m)
+                ))
+                for slot, peg in self.pegs_by_id.items()
+            }
         age = float(sim_time_s - self.stage_enter_s)
         node_spacing_m = self.wire_length_m / (len(nodes_local_env) - 1)
         coarse_nodes = node_spacing_m > 0.020
         material_pickup = len(nodes_local_env) == 81 and self.board_spec.name == 'one_peg_one_bore'
         pinch_profile = int(coarse_nodes)
-        min_wire_clear_m = float(np.min(nodes_local_env[:, 2]) - self.wire_radius_m - self.table_top_z)
+        min_wire_clear_m = float(np.min(physics_nodes[:, 2]) - self.wire_radius_m - self.table_top_z)
         if self.start_mode == 'airborne' and contacts.get('table_n', 0.0) > 0.0:
             self.airborne_table_support_seen = True
 
         # Always audit peg side compliance and bore sweep penetration on active fixtures
         for p_slot, peg in self.pegs_by_id.items():
-            comp = check_peg_compliance(nodes_local_env, peg, self.wire_radius_m)
+            comp = check_peg_compliance(physics_nodes, peg, self.wire_radius_m)
             self.peg_compliance_latest[p_slot] = comp
+            if p_slot in self.completed_pegs:
+                self.peg_retention_windows += 1
+                self.peg_compliant_windows += int(comp['passed'])
             if contacts['fixture_loads_n'].get(p_slot, 0.0) > 0.02:
                 self.peg_contact_windows[p_slot] += 1
 
         bore_metrics_by_id = {}
         for b_slot, bore in self.bores_by_id.items():
-            bm = measure_bore_threading(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
-            sw = sweep_segments_against_bore(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
+            bm = measure_bore_threading(physics_nodes, bore, wire_radius_m=self.wire_radius_m)
+            sw = sweep_segments_against_bore(physics_nodes, bore, wire_radius_m=self.wire_radius_m)
             bm['exposed_past_exit_face_m'] = bm.get('exposed_past_exit_face_m')
             bm['material_past_center_m'] = bm.get('exposed_length_m')
             bm['segment_sweep'] = {
                 'max_penetration_m': sw['segment_sweep_max_penetration_m'],
                 'node_only_max_penetration_m': sw['node_only_max_penetration_m'],
+                'min_surface_clearance_m': sw['min_surface_clearance_m'],
+                'max_penetration_upper_bound_m': sw['segment_sweep_max_penetration_upper_bound_m'],
             }
+            self.peak_bore_conservative_upper_m = max(
+                self.peak_bore_conservative_upper_m, sw['segment_sweep_max_penetration_upper_bound_m'],
+            )
+            if bm['threaded'] and not self.physical_bore_metrics.get(b_slot, {}).get('threaded', False):
+                self.crossing_events.append({'slot': b_slot, 'sim_time_s': round(sim_time_s, 5)})
             bore_metrics_by_id[b_slot] = bm
             self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, sw['segment_sweep_max_penetration_m'])
             self.peak_bore_node_penetration_m = max(
@@ -1164,6 +1386,16 @@ class SingleLaneRoutingExpert:
             )
             if bm['exposed_past_exit_face_m'] is not None:
                 self.peak_exposed_m = max(self.peak_exposed_m, float(bm['exposed_past_exit_face_m']))
+
+        physical_bore_metrics = self.physical_bore_metrics = bore_metrics_by_id
+        if observed_bores is not None:
+            bore_metrics_by_id = {}
+            for slot, bore in control_bores.items():
+                measured = measure_bore_threading(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
+                bore_metrics_by_id[slot] = {
+                    **physical_bore_metrics[slot], **measured,
+                    'material_past_center_m': measured.get('exposed_length_m'),
+                }
 
         # Convert pads to env-local coordinates for clean geometry math
         pads_env = {
@@ -1173,6 +1405,30 @@ class SingleLaneRoutingExpert:
             }
             for side in ('left', 'right')
         }
+
+        if self.rest_material_s is not None:
+            left = pads_env['left']
+            station = self.ledger.observe_left_material(
+                physics_nodes, self.rest_material_s, left['base_pos'], left['base_rot'],
+                load_n=contacts['left_total_n'],
+            )
+            if (
+                station is not None and self.ledger.left_anchor_slip_exceeded
+                and self.left_anchor_first_slip_exceedance is None
+            ):
+                self.left_anchor_first_slip_exceedance = {
+                    'sim_time_s': round(sim_time_s, 5),
+                    'stage': self.stage,
+                    'slip_mm': 1000.0 * self.ledger.max_left_anchor_slip_m,
+                    'reference_station_m': self.ledger.left_reference_s_m,
+                    'projected_material_station_m': station,
+                    'contact_centroid_station_m': contacts.get('left_station_m'),
+                    'force_n': contacts['left_total_n'],
+                    'palm_n': contacts.get('left_palm_n'),
+                    'digit_loads_n': list(contacts.get('left_digit_loads_n', ())),
+                    'left_target_rad': self.cmd_q[0].tolist(),
+                }
+        squeezed_left_fingers = self.anchor_squeeze and self._advance_left_anchor_squeeze(sim_time_s, contacts)
 
         # ---------------- STAGE 0: AIRBORNE STABILIZE ----------------
         if self.stage == 'airborne_stabilize':
@@ -1431,6 +1687,7 @@ class SingleLaneRoutingExpert:
                 )
                 if not coarse_nodes:
                     self.left_hold_digits = np.asarray(contacts['left_digit_loads_n']) >= 0.03
+                if not coarse_nodes or self.anchor_squeeze:
                     self.left_hold_limit_rad = np.minimum(self.left_hold_rad[1:] + 0.12, CLOSED_POWER_RAD[1:])
                 self.table_power_locked = True
             if self.table_power_locked:
@@ -1461,6 +1718,8 @@ class SingleLaneRoutingExpert:
                 and contacts['left_total_n'] < 5.0 and contacts['table_n'] <= 0.75
             ):
                 lost_digits = self.left_hold_digits & (np.asarray(contacts['left_digit_loads_n']) < 0.03)
+                if squeezed_left_fingers:
+                    lost_digits[1:] = False
                 self.left_hold_rad[1:] = np.minimum(
                     self.left_hold_rad[1:] + 0.003 * lost_digits, self.left_hold_limit_rad,
                 )
@@ -1530,11 +1789,33 @@ class SingleLaneRoutingExpert:
                 candidate_clearance = float(projected_z.min() + air_goal[2] - self.table_top_z)
                 actual_clearance = float(collision_points[:, 2].min() - self.origin_xyz[2] - self.table_top_z)
 
+            slalom_departure = self.board_spec.name == 'slalom_three_guided'
+            if slalom_departure:
+                rise = np.array([0.0, 0.0, 0.085])
+                translate = np.array([0.080, 0.0, 0.0])
+                depart = r_orig + rise + translate
             if self.terminal_airborne_pinch is None:
-                self.cmd_pos[1] = r_orig + _smoothstep(age / 0.95) * (depart - r_orig)
-                open_q = WIDE_RELEASE_PINCH_RAD if age >= 0.95 else OPEN_PINCH_RAD
+                if slalom_departure:
+                    if age >= 0.60 and self.terminal_departure_clearance_m is None:
+                        if right_mesh_poses is None:
+                            raise ValueError('slalom departure requires measured right-hand mesh poses')
+                        self.terminal_departure_clearance_m = _bypass_release_clearance(
+                            self.right_meshes, right_mesh_poses, self.bypass_fixtures,
+                            r_orig + rise - right['base_pos'], self.table_top_z,
+                            trajectory=(depart - right['base_pos'],),
+                        )
+                        if self.terminal_departure_clearance_m <= 0.0:
+                            self.failure_reason = 'slalom_terminal_departure_fixture_clearance'
+                            self.done = True
+                            return self.cmd_pos, self.cmd_rot, self.cmd_q
+                    self.cmd_pos[1] = (r_orig + _smoothstep((age - 0.60) / 0.85) * rise
+                                       + _smoothstep((age - 1.45) / 0.85) * translate)
+                    open_q = WIDE_RELEASE_PINCH_RAD
+                else:
+                    self.cmd_pos[1] = r_orig + _smoothstep(age / 0.95) * (depart - r_orig)
+                    open_q = WIDE_RELEASE_PINCH_RAD if age >= 0.95 else OPEN_PINCH_RAD
                 self.cmd_q[1] = open_q.copy()
-                if actual_clearance >= 0.080:
+                if actual_clearance >= 0.080 and (not slalom_departure or age >= 2.30):
                     self.cmd_rot[1] = air_rot
                 angle_error = Rotation.from_matrix(right['base_rot'].T @ air_rot).magnitude()
                 measured_q = pads['right'].get('active_q_rad')
@@ -1645,6 +1926,7 @@ class SingleLaneRoutingExpert:
                     left_station_m=l_st,
                     left_force_n=contacts['left_total_n'],
                     bilateral_contact=True,
+                    target_station_m=s_term,
                 )
                 self.frozen_pad_offset = None
                 right_point = polyline_material_xyz(nodes_local_env, new_r_st, self.wire_length_m)
@@ -1687,7 +1969,7 @@ class SingleLaneRoutingExpert:
                 l_pocket_vec = self.cmd_rot[0] @ l_pivot
                 r_orig_pocket_vec = self.stage_origin_rot[1] @ r_pivot
                 if sg_next is not None and sg_next['fixture_kind'] == 'bore':
-                    bore_next = self.bores_by_id[sg_next['fixture_id']]
+                    bore_next = control_bores[sg_next['fixture_id']]
                     r_goal_rot = _coaxial_entry_rot(bore_next.frame[:, 1])
                     r_pocket_vec = r_goal_rot @ r_pivot
                     r_stage_pkt, l_stage_pkt = self._bore_staging_pockets(
@@ -1700,7 +1982,7 @@ class SingleLaneRoutingExpert:
                     r_goal_rot = _coaxial_entry_rot(np.array([0.0, 1.0, 0.0]))
                     r_pocket_vec = r_goal_rot @ r_pivot
                     if sg_next is not None and use_measured_grip and self.board_spec.tabletop_x_shift_m:
-                        peg = self.pegs_by_id[sg_next['fixture_id']]
+                        peg = control_pegs[sg_next['fixture_id']]
                         x_outboard = peg.center_m[0] + peg.half_length_m + 0.040
                         l_goal = np.array([x_outboard, -0.030, 0.710]) - l_pocket_vec
                         r_goal = np.array([x_outboard, 0.385, 0.710]) - r_pocket_vec
@@ -1744,7 +2026,7 @@ class SingleLaneRoutingExpert:
         # ---------------- STAGE 2: PEG ROUTING ----------------
         elif self.stage == 'route_peg':
             sg = self._current_subgoal()
-            peg = self.pegs_by_id[sg['fixture_id']]
+            peg = control_pegs[sg['fixture_id']]
             self.cmd_q[0] = self.left_hold_rad.copy()
             top_route = self.air_regrasp_pivots is not None and self.board_spec.tabletop_x_shift_m > 0.0
             if top_route:
@@ -1802,7 +2084,7 @@ class SingleLaneRoutingExpert:
 
             if top_route:
                 l_over = np.array([left_seat_x, -0.030, 0.710]) - l_pocket_vec
-                right_x = self.bores_by_id['bore_0'].center_m[0] - 0.009 if coplanar_peg else 0.475
+                right_x = control_bores['bore_0'].center_m[0] - 0.009 if coplanar_peg else 0.475
                 r_over = np.array([right_x, 0.385, 0.710]) - r_pocket_vec
                 right_held = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15
                 if self.peg_seat_start_s is None:
@@ -1895,7 +2177,7 @@ class SingleLaneRoutingExpert:
         elif self.stage == 'thread_send':
             sg = self._current_subgoal()
             bore_id = sg['fixture_id']
-            bore = self.bores_by_id[bore_id]
+            bore = control_bores[bore_id]
             bm = bore_metrics_by_id[bore_id]
             center = np.asarray(bore.center_m, dtype=np.float64)
             frame = bore.frame
@@ -2058,7 +2340,7 @@ class SingleLaneRoutingExpert:
                     tangent_rot = _rot_between(self.send_peg_tangent_ref, grip_tangent, max_rad=math.radians(24))
                     r_rot_now = tangent_rot @ self.send_rot_cmd
                     # Keep the wire span from the seated peg to the grasp while lowering.
-                    peg_y, peg_z = self.pegs_by_id[self.completed_pegs[-1]].center_m[1:]
+                    peg_y, peg_z = control_pegs[self.completed_pegs[-1]].center_m[1:]
                     hover = r_start.copy()
                     hover_margin_m = 0.105 if coplanar_transfer else 0.050
                     hover[2] = min(hover[2], center[2] + hover_margin_m)
@@ -2085,7 +2367,7 @@ class SingleLaneRoutingExpert:
                 l_pkt_now = l_start + left_progress * (l_stage_target - l_start)
                 if peg_transfer and peg_motion_s > 0.95 and l_start[1] < peg_y < r_start[1]:
                     # Pay back the slack of the right-side axial motion on the left side of the peg.
-                    peg_center = np.array(self.pegs_by_id[self.completed_pegs[-1]].center_m)
+                    peg_center = np.array(control_pegs[self.completed_pegs[-1]].center_m)
                     if coplanar_transfer:
                         peg_center[0] = center[0]
                     span_at_seat = np.linalg.norm(l_start - peg_center) + np.linalg.norm(r_start - peg_center)
@@ -2114,7 +2396,7 @@ class SingleLaneRoutingExpert:
                         self.send_l_pocket_cmd = l_stage_target.copy()
                         self.send_rot_cmd = r_send_base.copy()
                     self.send_staged = True
-                tip_w = nodes_local_env[-1]
+                tip_w = nodes_local_env[-1] if observed_tip is None else observed_tip
                 s_grasp_w = (
                     polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
                     if bound_grasp else nodes_local_env[idx_grasp]
@@ -2258,7 +2540,7 @@ class SingleLaneRoutingExpert:
                     r_pkt_now = self.send_r_pocket_cmd + advance
                     l_pkt_now = self.send_l_pocket_cmd + (0.65 if coplanar_transfer else 1.0) * advance
                 if coplanar_transfer:
-                    peg_y = self.pegs_by_id[self.completed_pegs[-1]].center_m[1]
+                    peg_y = control_pegs[self.completed_pegs[-1]].center_m[1]
                     l_pkt_now[1] = min(l_pkt_now[1], peg_y - 0.065)
                     l_pkt_now[0] -= 0.012 * np.clip(feed / 0.125, 0.0, 1.0)
                 self.cmd_rot[1] = self.send_rot_cmd.copy()
@@ -2315,13 +2597,15 @@ class SingleLaneRoutingExpert:
         elif self.stage == 'thread_bypass':
             sg = self._current_subgoal()
             bore_id = sg['fixture_id']
-            bore = self.bores_by_id[bore_id]
+            bore = control_bores[bore_id]
             bm = bore_metrics_by_id[bore_id]
             center = np.asarray(bore.center_m, dtype=np.float64)
             frame = bore.frame
             e0, forward, e2 = frame[:, 0], frame[:, 1], frame[:, 2]
 
+            previous_right = (self.cmd_pos[1].copy(), self.cmd_rot[1].copy(), self.cmd_q[1].copy())
             self.cmd_q[0] = self.left_hold_rad.copy()
+            self.cmd_pos[0] -= self.bypass_feed_recovery_m * forward
             steep_release = self.board_spec.name == 'up30_single_bore' and self.terminal_airborne_pinch
             peg_release = self.board_spec.name == 'one_peg_one_bore' and self.terminal_airborne_pinch
             # Preserve the last correction while unloading the palm or when the rim carries load.
@@ -2340,9 +2624,16 @@ class SingleLaneRoutingExpert:
                 current_exposed_m=bm.get('exposed_past_exit_face_m'),
             )
 
-            release_load = (contacts['right_thumb_n'] + contacts['right_index_n']
-                            + contacts.get('right_other_n', 0.0))
+            contact_state = ContactState.from_contacts(contacts)
+            release_load = contact_state.right_load_n
             residual = contacts.get('right_residual_contact')
+            self.bypass_contact_state = {
+                'mode': contact_state.mode.value, 'right_force_n': release_load,
+                'right_digit_loads_n': contacts.get('right_digit_loads_n'),
+                'right_palm_n': contacts.get('right_palm_n'),
+                'residual_link': residual.get('mesh') if residual else None,
+                'normal_on_wire_world': residual.get('normal_on_wire_world') if residual else None,
+            }
             jaws_unloaded = contacts['right_thumb_n'] + contacts['right_index_n'] < 0.015
             index_unloaded = contacts['right_index_n'] < 0.015
             if ((steep_release or peg_release) and self.bypass_unclamped_s is None and residual is not None
@@ -2383,50 +2674,127 @@ class SingleLaneRoutingExpert:
                 steep_release and self.bypass_palm_relief_s is not None
                 and age >= max(0.82, self.bypass_palm_relief_s + 0.50)
             )
+            physical = physical_bore_metrics[bore_id]
+            decision = self.bypass_release.advance(
+                age_s=age, left_force_n=contacts['left_total_n'],
+                exposed_m=physical.get('exposed_past_exit_face_m'), threaded=physical['threaded'],
+                fingers_ready=normal_ready or release_load < 0.015,
+            )
+            if (decision.hold_motion and not decision.canceled and physical['threaded']
+                    and self.bypass_unclamped_s is not None and release_load < 0.015
+                    and contacts['left_total_n'] >= 0.45 and self.peak_bore_conservative_upper_m <= 0.00015
+                    and all(self.peg_compliance_latest[pid]['passed'] for pid in self.completed_pegs)):
+                if self.bypass_feed_recovery_m == 0.0:
+                    self.bypass_recovery_events.append({
+                        'cause': 'wire_rollback', 'stage': self.stage, 'sim_time_s': round(sim_time_s, 5),
+                        'slot': bore_id, 'correction': 'supporting_hand_axial_feed',
+                    })
+                self.bypass_feed_recovery_m = min(0.006, self.bypass_feed_recovery_m + DT_CTRL * 0.012)
+            self.cmd_pos[0] += self.bypass_feed_recovery_m * forward
+            if decision.canceled or decision.hold_motion:
+                self.cmd_pos[1], self.cmd_rot[1], self.cmd_q[1] = previous_right
+                if decision.canceled or age - decision.motion_age_s >= 0.80:
+                    cause = self.bypass_release.snapshot()['cancel_reason'] or 'wire_rollback_during_bypass'
+                    self.failure_reason, self.done = cause, True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+            age = decision.motion_age_s
             stroke = self.bypass_normal_stroke
             followups = stroke.get('followups', ()) if stroke is not None else ()
             last_stroke = followups[-1] if followups else stroke
-            followup_ready = (peg_release and last_stroke is not None and len(followups) < 3
+            followup_ready = (peg_release and last_stroke is not None and len(followups) < 4
                               and age >= last_stroke['started_s'] + 0.31 and release_load >= 0.015)
             if (normal_ready and (stroke is None or followup_ready) and self.bypass_unclamped_s is None
                     and (jaws_unloaded or (peg_release and index_unloaded))
-                    and residual is not None and residual['mesh'] == 'right.base_link'
                     and right_mesh_poses is not None and self.bypass_fixtures):
-                away = -np.asarray(residual['normal_on_wire_world'])
-                distances = (0.010, 0.008)
-                if not jaws_unloaded:
-                    measured_thumb_normal = contacts.get('right_thumb_normal_on_wire_world')
-                    if measured_thumb_normal is None:
-                        distances = ()
+                motion = self.bypass_release.select_palm_motion(
+                    residual=residual, thumb_normal=contacts.get('right_thumb_normal_on_wire_world'),
+                    fingers_unloaded=jaws_unloaded,
+                    clearance=partial(
+                        _bypass_release_clearance, self.right_meshes, right_mesh_poses, self.bypass_fixtures,
+                        table_z=self.table_top_z,
+                    ),
+                )
+                if motion is not None:
+                    motion['started_s'] = age
+                    if followup_ready:
+                        stroke.setdefault('followups', []).append(motion)
                     else:
-                        away -= np.asarray(measured_thumb_normal)
-                        magnitude = float(np.linalg.norm(away))
-                        if magnitude < 0.20:
-                            distances = ()
-                        else:
-                            away /= magnitude
-                for distance in distances:
-                    direction = distance * away
-                    clearance = _bypass_release_clearance(
-                        self.right_meshes, right_mesh_poses, self.bypass_fixtures, direction, self.table_top_z,
-                    )
-                    if clearance > 0.0:
-                        motion = dict(
-                            residual, started_s=age, offset_m=direction.tolist(), clearance_m=clearance,
-                            thumb_normal_on_wire_world=contacts.get('right_thumb_normal_on_wire_world'),
-                        )
-                        if followup_ready:
-                            stroke.setdefault('followups', []).append(motion)
-                        else:
-                            self.bypass_normal_stroke = motion
-                        break
+                        self.bypass_normal_stroke = motion
             stroke = self.bypass_normal_stroke
             last_stroke = None
             if stroke is not None:
                 for segment in (stroke, *stroke.get('followups', ())):
                     open_pkt += _smoothstep((age - segment['started_s']) / 0.29) * np.asarray(segment['offset_m'])
                     last_stroke = segment
+            if peg_release and self.bypass_unclamped_s is None:
+                # Open only loaded groups while the measured palm relief settles.
+                loaded = contacts.get('right_digit_loads_n', (contacts['right_thumb_n'], contacts['right_index_n'], 0., 0., 0.))
+                actual = previous_right[2]
+                incremental = np.clip(self.cmd_q[1] - actual, -0.035, 0.035)
+                budget = np.repeat(np.asarray(loaded) >= 0.015, (2, 1, 1, 1, 1))
+                if actual_q is not None and actual_q[2] > 0.20 and age > 0.05:
+                    budget[2] = True  # Continue opening to make physical room for the palm.
+                if not self.bypass_thumb_opening:
+                    self.cmd_q[1] = actual + np.where(budget, incremental, 0.0)
+
+                if (last_stroke is not None and age >= last_stroke['started_s'] + 0.22 and index_unloaded
+                        and contacts['right_thumb_n'] >= 0.015 and contacts.get('right_palm_n', 0.0) < 0.015):
+                    if self.bypass_thumb_relief_start_s is None:
+                        self.bypass_thumb_relief_start_s = age
+                if self.bypass_thumb_relief_start_s is not None:
+                    # The remaining thumb is free to swivel once the index and palm have released.
+                    # The full-hand load gate still controls translation around the fixture.
+                    thumb_goal = WIDE_RELEASE_PINCH_RAD[0]
+                    self.cmd_q[1, 0] = actual[0] + np.clip(thumb_goal - actual[0], -0.025, 0.025)
+
+            separation = self.bypass_separation_motion
+            separations = () if separation is None else (separation, *separation.get('followups', ()))
+            last_separation = separations[-1] if separations else None
+            separation_ready = (
+                last_separation is None
+                or (len(separations) < 3 and release_load >= 0.015 and age >= last_separation['started_s'] + 0.32)
+            )
+            if (peg_release and separation_ready and self.bypass_unclamped_s is None
+                    and self.bypass_thumb_relief_start_s is not None
+                    and age >= self.bypass_thumb_relief_start_s + 0.35 and index_unloaded
+                    and contacts.get('right_palm_n', 0.0) < 0.015
+                    and right_mesh_poses is not None and self.bypass_fixtures
+                    and age - self.bypass_last_clearance_check_s >= 0.08):
+                self.bypass_last_clearance_check_s = age
+                offsets = np.array([[8., 0.], [0., 9.], [6., 7.], [-8., 0.], [-6., 7.]]) @ frame[:, [0, 2]].T * 0.001
+                cable_gap = _bypass_wire_clearance(
+                    physics_nodes, self.wire_radius_m, self.right_meshes, right_mesh_poses, offsets, separating=True,
+                )
+                thumb_normal = contacts.get('right_thumb_normal_on_wire_world')
+                # Prefer separating the loaded thumb along its observed normal. Positive
+                # clearance throughout the release stroke is still checked for each fixture.
+                priority = cable_gap if thumb_normal is None else offsets @ -np.asarray(thumb_normal)
+                for idx in np.argsort(-priority, kind='stable'):
+                    if cable_gap[idx] <= 0.0:
+                        continue
+                    fixture_gap = _bypass_release_clearance(
+                        self.right_meshes, right_mesh_poses, self.bypass_fixtures, offsets[idx], self.table_top_z,
+                    )
+                    if fixture_gap > 0.0:
+                        motion = {
+                            'started_s': age, 'offset_m': offsets[idx].tolist(),
+                            'wire_end_clearance_m': float(cable_gap[idx]) if math.isfinite(cable_gap[idx]) else None,
+                            'fixture_clearance_m': fixture_gap,
+                        }
+                        if separation is None:
+                            self.bypass_separation_motion = motion
+                        else:
+                            separation.setdefault('followups', []).append(motion)
+                        separations = (*separations, motion)
+                        last_separation = motion
+                        break
+
+            for motion in separations:
+                open_pkt += _smoothstep((age - motion['started_s']) / 0.30) * np.asarray(motion['offset_m'])
+            clearance_blocker = None
             if self.bypass_unclamped_s is None:
+                # The planner starts from the measured pose; an unloaded hand with
+                # a verified swept retreat need not wait for the old target to settle.
                 released = self.bypass_thumb_opening and release_load < 0.015
                 backed_off = (open_pkt - pads_env['right']['pocket']) @ forward >= 0.016
                 if released and (self.bypass_backoff_start_s is None or backed_off):
@@ -2440,13 +2808,37 @@ class SingleLaneRoutingExpert:
                                 self.right_meshes, right_mesh_poses, self.bypass_fixtures, candidate, self.table_top_z,
                             ) > 0.0:
                                 extra_offset = candidate
+                        cleared = {}
+                        if self.bypass_fixtures:
+                            measured_pocket = pads_env['right']['pocket']
+                            measured_rot = pads_env['right']['base_rot'] if steep_release or peg_release else byp_r0
+                            final_pocket = center + 0.0154 * e0 + 0.0165 * forward + 0.0711 * e2
+                            rel_rot = Rotation.from_matrix(r_recv_rot @ measured_rot.T).as_rotvec()
+
+                            def fixture_clearance(candidate):
+                                lift = candidate - 0.015 * forward + (0.062 - candidate @ e2) * e2
+                                distance = _bypass_release_clearance(
+                                    self.right_meshes, right_mesh_poses, self.bypass_fixtures,
+                                    candidate, self.table_top_z,
+                                    trajectory=(lift, (final_pocket - measured_pocket, measured_pocket, rel_rot)),
+                                )
+                                cleared[tuple(candidate)] = distance
+                                return distance
+                        else:
+                            fixture_clearance = None
                         offset = _select_bypass_offset(
                             nodes_local_env, frame, self.wire_radius_m, self.right_meshes, right_mesh_poses,
-                            extra_offset=extra_offset,
+                            extra_offset=extra_offset, fixture_clearance=fixture_clearance,
                         )
+                        clearance_m = None if offset is None else (cleared[tuple(offset)] if self.bypass_fixtures else 0.003)
+                        if offset is None:
+                            clearance_blocker = 'fixture_sdf_overlap' if cleared else 'wire_sdf_overlap'
                     else:
                         offset = 0.064 * e0 - 0.010 * e2
-                    if offset is not None:
+                        clearance_m = 0.003
+                    if clearance_m is not None and self.bypass_release.begin_retreat(
+                        clearance_m=clearance_m, right_load_n=release_load,
+                    ):
                         self.bypass_unclamped_s = age
                         self.bypass_escape_start = pads_env['right']['pocket'].copy()
                         self.bypass_escape_offset = offset
@@ -2459,12 +2851,21 @@ class SingleLaneRoutingExpert:
                     elif self.bypass_backoff_start_s is not None:
                         # Open further once the measured wrist has cleared the ring and strut.
                         self.bypass_extra_index_opening = True
-                release_timeout = ((1.40 if steep_release or peg_release else 0.60) if self.bypass_backoff_start_s is None
+                release_timeout = ((2.10 if peg_release else 1.40 if steep_release else 0.60)
+                                   if self.bypass_backoff_start_s is None
                                    else self.bypass_backoff_start_s + 0.80)
                 if last_stroke is not None:
                     release_timeout = max(release_timeout, last_stroke['started_s'] + 0.45)
+                if last_separation is not None:
+                    release_timeout = max(release_timeout, last_separation['started_s'] + 0.60)
                 if age >= release_timeout and self.bypass_unclamped_s is None:
                     cause = 'bypass_no_clear_wrist_path' if release_load < 0.015 else 'right_jaws_loaded_during_bypass_release'
+                    if cause == 'bypass_no_clear_wrist_path':
+                        self.bypass_contact_state['geometry_blocker'] = clearance_blocker
+                        if clearance_blocker == 'fixture_sdf_overlap':
+                            self.bypass_contact_state['mode'] = ContactState.from_contacts(
+                                contacts, fixture_blocked=True,
+                            ).mode.value
                     if steep_release or peg_release:
                         self.failure_reason = cause
                         self.done = True
@@ -2526,7 +2927,7 @@ class SingleLaneRoutingExpert:
                 clear_bushing = math.hypot(axial_gap, radial_gap)
                 self.min_bypass_clearance_m = min(self.min_bypass_clearance_m, clear_bushing)
 
-            if byp_done:
+            if byp_done and self.bypass_release.begin_regrasp():
                 if not bm['threaded'] or bm['exposed_past_exit_face_m'] is None:
                     if steep_release:
                         self.failure_reason = 'thread_end_retracted'
@@ -2547,7 +2948,7 @@ class SingleLaneRoutingExpert:
         elif self.stage == 'thread_receive':
             sg = self._current_subgoal()
             bore_id = sg['fixture_id']
-            bore = self.bores_by_id[bore_id]
+            bore = control_bores[bore_id]
             bm = bore_metrics_by_id[bore_id]
             center = np.asarray(bore.center_m, dtype=np.float64)
             frame = bore.frame
@@ -2640,26 +3041,26 @@ class SingleLaneRoutingExpert:
                 self.cmd_pos[1] += contact_trim * (0.000025 * forward + 0.00010 * e2)
                 self.cmd_q[1, 1:3] += contact_trim * np.array([0.006, 0.004])
 
-            r_st_t = contacts['right_thumb_station_m']
-            r_st_i = contacts['right_index_station_m']
+            mean_st = new_contact_station(
+                thumb_force_n=contacts['right_thumb_n'], index_force_n=contacts['right_index_n'],
+                thumb_station_m=contacts['right_thumb_station_m'], index_station_m=contacts['right_index_station_m'],
+            )
             on_exit = False
-            mean_st = None
-            if (
-                bm['threaded']
-                and contacts['right_thumb_n'] >= 0.08
-                and contacts['right_index_n'] >= 0.08
-                and r_st_t is not None
-                and r_st_i is not None
-                and abs(r_st_t - r_st_i) <= 0.035
-            ):
-                mean_st = 0.5 * (float(r_st_t) + float(r_st_i))
-                contact_xyz = polyline_material_xyz(nodes_local_env, mean_st, self.wire_length_m)
-                on_exit = float((contact_xyz - center) @ forward) >= 0.0030
+            if physical_bore_metrics[bore_id]['threaded'] and mean_st is not None:
+                contact_xyz = polyline_material_xyz(physics_nodes, mean_st, self.wire_length_m)
+                physical_bore = self.bores_by_id[bore_id]
+                on_exit = float((contact_xyz - physical_bore.center_m) @ physical_bore.frame[:, 1]) >= 0.0030
 
+            if self.receive_station_target_m is None and self.locked_recv_pkt is not None:
+                self.receive_station_target_m, _, _ = polyline_nearest_station(
+                    physics_nodes, self.locked_recv_pkt, wire_length_m=self.wire_length_m,
+                    rest_material_s=self.rest_material_s,
+                )
             self.dwell = self.dwell + 1 if (age >= receive_settled_s and on_exit) else 0
             if self.dwell >= 6 and mean_st is not None:
-                self.exposed_before_pull_m = float(bm['exposed_past_exit_face_m'])
-                self.material_before_pull_m = float(bm['material_past_center_m'])
+                physical = physical_bore_metrics[bore_id]
+                self.exposed_before_pull_m = float(physical['exposed_past_exit_face_m'])
+                self.material_before_pull_m = float(physical['material_past_center_m'])
                 self.pull_station_m = mean_st
                 self.pull_pad_offset_w = (
                     pads_env['right']['pocket'] - polyline_material_xyz(nodes_local_env, mean_st, self.wire_length_m)
@@ -2677,6 +3078,7 @@ class SingleLaneRoutingExpert:
                     bilateral_contact=True,
                     exposed_m=self.exposed_before_pull_m,
                     require_non_retracted=True,
+                    target_station_m=self.receive_station_target_m,
                 )
                 self.frozen_pad_offset = None
                 pull_l_orig = (self.cmd_pos[0] + self.origin_xyz).copy()
@@ -2699,7 +3101,7 @@ class SingleLaneRoutingExpert:
         elif self.stage == 'thread_pull':
             sg = self._current_subgoal()
             bore_id = sg['fixture_id']
-            bore = self.bores_by_id[bore_id]
+            bore = control_bores[bore_id]
             bm = bore_metrics_by_id[bore_id]
             center = np.asarray(bore.center_m, dtype=np.float64)
             frame = bore.frame
@@ -2737,33 +3139,36 @@ class SingleLaneRoutingExpert:
                 pitch = Rotation.from_rotvec(-self.peg_tail_pitch_rad * frame[:, 0]).as_matrix()
                 self.cmd_rot[0] = pitch @ left_ref
                 self.cmd_pos[0] += (left_ref - self.cmd_rot[0]) @ self.peg_left_pivot
-                peg_y = self.pegs_by_id[self.completed_pegs[-1]].center_m[1]
+                peg_y = control_pegs[self.completed_pegs[-1]].center_m[1]
                 pocket_y = float((self.cmd_rot[0] @ self.peg_left_pivot)[1])
                 self.cmd_pos[0, 1] = min(self.cmd_pos[0, 1], peg_y - 0.065 - pocket_y)
 
             _, pocket_wire_dist, _ = polyline_nearest_station(
-                nodes_local_env, pads_env['right']['pocket'], wire_length_m=self.wire_length_m
+                physics_nodes, pads_env['right']['pocket'], wire_length_m=self.wire_length_m
             )
-            exposed_now = bm['exposed_past_exit_face_m']
+            physical = physical_bore_metrics[bore_id]
+            exposed_now = physical['exposed_past_exit_face_m']
             ext_m = 0.0
-            if bm['threaded'] and exposed_now is not None and self.exposed_before_pull_m is not None:
+            if physical['threaded'] and exposed_now is not None and self.exposed_before_pull_m is not None:
                 ext_m = float(exposed_now - self.exposed_before_pull_m)
                 self.pulled_extension_m = max(self.pulled_extension_m, ext_m)
 
             prior_pegs_ok = all(self.peg_compliance_latest[pid]['passed'] for pid in self.completed_pegs)
+            prior_bores_ok = all(physical_bore_metrics[bid]['threaded'] for bid in self.completed_bores)
             exit_pinch_ok = (min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.06) or (
                 contacts['right_thumb_n'] + contacts['right_index_n'] >= 0.25 and pocket_wire_dist <= 0.015
             )
             left_ok = contacts['left_total_n'] >= 0.15
-            penetration_ok = self.peak_bore_penetration_m <= 0.00015
+            peak_qualified = max(self.peak_bore_penetration_m, self.peak_bore_conservative_upper_m)
+            penetration_ok = peak_qualified <= 0.00015
 
             hold_ready = (
                 age >= 1.10
-                and bm['threaded']
+                and physical['threaded']
                 and ext_m >= 0.026
                 and exit_pinch_ok
                 and left_ok
-                and prior_pegs_ok
+                and prior_pegs_ok and prior_bores_ok
                 and contacts['table_n'] == 0.0
                 and not self.airborne_table_support_seen
                 and penetration_ok
@@ -2786,10 +3191,12 @@ class SingleLaneRoutingExpert:
             elif age >= 3.8:
                 if not prior_pegs_ok:
                     self.failure_reason = 'prior_peg_route_lost_during_pull'
+                elif not prior_bores_ok:
+                    self.failure_reason = 'prior_bore_route_lost_during_pull'
                 elif self.airborne_table_support_seen:
                     self.failure_reason = 'airborne_wire_used_table_support'
                 elif not penetration_ok:
-                    self.failure_reason = f'bore_penetration_exceeded_0p15mm:{self.peak_bore_penetration_m * 1000:.3f}mm'
+                    self.failure_reason = f'bore_penetration_exceeded_0p15mm:{peak_qualified * 1000:.3f}mm'
                 elif not bm['threaded']:
                     self.failure_reason = 'thread_end_retracted_during_pull'
                 elif not exit_pinch_ok:
@@ -2883,11 +3290,41 @@ class SingleLaneRoutingExpert:
         return self.cmd_pos, self.cmd_rot, self.cmd_q
 
     def summary(self) -> dict:
+        ledger = self.ledger
+        qualification_failure = None
+        if self.success:
+            if not ledger.left_anchor_slip_samples:
+                qualification_failure = 'left_anchor_slip_unverified'
+            elif ledger.left_anchor_slip_exceeded:
+                qualification_failure = 'left_anchor_slip_exceeded'
         return {
             'env_id': self.env_id,
-            'success': bool(self.success),
+            'physical_task_completed': bool(self.success),
+            'max_left_anchor_slip_mm': (1000.0 * ledger.max_left_anchor_slip_m
+                                        if ledger.left_anchor_slip_samples else None),
+            'mean_left_anchor_slip_mm': (1000.0 * ledger.left_anchor_slip_sum_m / ledger.left_anchor_slip_samples
+                                       if ledger.left_anchor_slip_samples else None),
+            'left_anchor_slip_samples': ledger.left_anchor_slip_samples,
+            'left_anchor_slip_exceeded': ledger.left_anchor_slip_exceeded,
+            'left_anchor_first_slip_exceedance': self.left_anchor_first_slip_exceedance,
+            'left_anchor_squeeze': {
+                'enabled': self.anchor_squeeze,
+                'updates': self.left_anchor_squeeze_updates,
+                'first_update': self.left_anchor_squeeze_first_update,
+                'max_force_before_update_n': self.left_anchor_squeeze_max_force_n,
+                'final_left_hold_rad': self.left_hold_rad.tolist(),
+            },
+            'max_right_regrasp_station_error_mm': (None if ledger.max_right_regrasp_station_error_m is None
+                                                   else 1000.0 * ledger.max_right_regrasp_station_error_m),
+            'tip_rollback_mm': 1000.0 * ledger.max_tip_rollback_m,
+            'thread_crossing_count': len(self.crossing_events),
+            'crossing_events': self.crossing_events.copy(),
+            'final_bore_threaded': {slot: row['threaded'] for slot, row in self.physical_bore_metrics.items()},
+            'peg_compliance_rate': (self.peg_compliant_windows / self.peg_retention_windows
+                                    if self.peg_retention_windows else None),
+            'success': bool(self.success and qualification_failure is None),
             'final_stage': self.stage,
-            'failure_reason': self.failure_reason,
+            'failure_reason': self.failure_reason or qualification_failure,
             'events_s': dict(self.events),
             'completed_pegs': list(self.completed_pegs),
             'completed_bores': list(self.completed_bores),
@@ -2898,6 +3335,13 @@ class SingleLaneRoutingExpert:
             'max_held_pull_s': round(self.max_held_pull_s, 4),
             'min_bypass_clearance_mm': None if not math.isfinite(self.min_bypass_clearance_m) else round(1000.0 * self.min_bypass_clearance_m, 3),
             'bypass_min_residual': self.bypass_min_residual,
+            'bypass_controller': self.bypass_release.snapshot(),
+            'bypass_thumb_relief_start_s': self.bypass_thumb_relief_start_s,
+            'bypass_separation_motion': self.bypass_separation_motion,
+            'bypass_feed_recovery_mm': 1000.0 * self.bypass_feed_recovery_m,
+            'bypass_contact_state': self.bypass_contact_state,
+            'bypass_min_left_force_n': (self.ledger.min_left_force_during_release_n
+                                        if math.isfinite(self.ledger.min_left_force_during_release_n) else None),
             'bypass_normal_stroke': self.bypass_normal_stroke,
             'bypass_first_full_unload': self.bypass_first_full_unload,
             'peg_transfer_pause': self.peg_transfer_pause,
@@ -2907,10 +3351,13 @@ class SingleLaneRoutingExpert:
             'table_pickup_peak_lift_mm': round(1000.0 * self.table_pickup_peak_lift_m, 4),
             'table_handoff_lift_mm': round(1000.0 * self.table_handoff_lift_m, 4),
             'terminal_airborne_pinch': self.terminal_airborne_pinch,
+            'terminal_departure_fixture_clearance_m': self.terminal_departure_clearance_m,
             'terminal_airborne_seat_z_m': self.terminal_airborne_seat_z_m,
             'terminal_airborne_clearance_peak_m': self.terminal_airborne_clearance_peak_m,
             'terminal_airborne_angle_error_rad': self.terminal_airborne_angle_error_rad,
             'bore_sdk_sweep_samples': self.sdk_bore_samples,
+            'peak_bore_conservative_upper_bound_mm': 1000.0 * self.peak_bore_conservative_upper_m,
+            'peak_bore_spatiotemporal_penetration_mm': 1000.0 * self.peak_bore_spatiotemporal_m,
             'peak_bore_sdk_segment_penetration_mm': None if not self.sdk_bore_samples
             else round(1000.0 * self.peak_bore_sdk_penetration_m, 4),
             'bypass_backoff_start_s': self.bypass_backoff_start_s,
@@ -2924,6 +3371,7 @@ class SingleLaneRoutingExpert:
             'rollback_or_slip_events': list(self.ledger.rollback_or_slip_events),
             'unplanned_anchor_losses': int(self.ledger.unplanned_anchor_losses),
             'recovery_attempts': list(self.recovery_attempts),
+            'bypass_recovery_events': self.bypass_recovery_events.copy(),
         }
 
 
@@ -2974,6 +3422,334 @@ def _routing_piece_xy_offsets(num_envs: int, seed: int, radius_mm: float) -> np.
     return np.column_stack((radius_m * np.cos(theta), radius_m * np.sin(theta), np.zeros(num_envs)))
 
 
+
+def _routing_control_source(mode, observation, node_count, nominal_bores, *, stage):
+    if mode != 'stereo_closed_loop':
+        return None, None, None, 'ground_truth'
+    if observation is None:
+        return None, None, None, 'ground_truth_fallback'
+    nodes, bores, tip = observation.wire_nodes_m, observation.bores, observation.tip_m
+    if nodes is not None and (nodes.shape != (node_count, 3) or not np.isfinite(nodes).all()):
+        nodes = None
+    if bores.keys() != nominal_bores.keys() or stage not in (
+        'dual_handoff_lift', 'whole_wire_lift', 'route_peg',
+        'thread_send', 'thread_bypass', 'thread_receive', 'thread_pull',
+    ):
+        bores = None
+    if tip is None or tip.shape != (3,) or not np.isfinite(tip).all() or stage != 'thread_send' or nodes is not None:
+        tip = None
+    if nodes is not None and bores is not None:
+        source = 'stereo'
+    elif any(signal is not None for signal in (nodes, bores, tip)):
+        source = 'stereo_partial'
+    else:
+        source = 'ground_truth_fallback'
+    return nodes, bores, tip, source
+
+
+def _routing_wire_views(stage, nodes_world, wire_radius_m, path, material):
+    from pxr import UsdGeom, UsdShade, Vt
+    from dh116.env.cameras import rod_preview_mesh
+
+    meshes = []
+    for lane, nodes in enumerate(nodes_world):
+        points, faces = rod_preview_mesh(nodes, wire_radius_m)
+        tube = UsdGeom.Mesh.Define(stage, f'{path}/Wire_{lane}')
+        tube.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        tube.CreateFaceVertexCountsAttr([len(face) for face in faces])
+        tube.CreateFaceVertexIndicesAttr([index for face in faces for index in face])
+        surface = tube.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points))
+        if material is not None:
+            UsdShade.MaterialBindingAPI.Apply(tube.GetPrim()).Bind(material)
+        meshes.append(surface)
+    return meshes
+
+
+class _RoutingStereo:
+    """Native RGB acquisition and separate physics-reference audit for one route attempt."""
+
+    def __init__(self, sim, origins, args, board, run_uuid, output, cleanup):
+        from pxr import Gf, Sdf, UsdGeom, UsdShade
+        from dh116.env.cameras import TiledStereoCapture, look_at_optical
+        from dh116.physics.routing_perception import BORE_MARKER_COLORS, BoreFitPrior, RoutedStereoEstimator, bore_marker_centers
+        from dh116.physics.vision import StereoCalibration
+
+        self.sim, self.origins, self.args = sim, origins, args
+        self.board, self.run_uuid = board, run_uuid
+        self.checkpoint_step = sim.current_time_step_index
+        self.checkpoint_time = float(sim.current_time)
+        self.rows = None
+        self.skill_frame = None
+        self.meshes = None
+        self.active_sample_count = self.valid_wire_count = self.valid_tip_count = self.valid_bore_count = 0
+        self.control_sources = {
+            'ground_truth': 0, 'stereo': 0, 'stereo_partial': 0, 'ground_truth_fallback': 0,
+        }
+        self.visual_signal_frames = {'centerline': 0, 'bore': 0, 'tip_only': 0}
+        self.audit_metrics = {}
+        self.grid_counts = {'fitted': 0, 'correct': 0}
+        self.output_dir = output
+        self.per_frame_path = output / 'stereo_frames.jsonl'
+        self.audit_file = cleanup.enter_context(self.per_frame_path.open('x', encoding='utf-8'))
+        self.path = '/World/DH116RoutingVisuals'
+        stage = sim.stage
+        UsdGeom.Scope.Define(stage, self.path)
+
+        def material(name, rgb, *, emission=1.0):
+            usd_material = UsdShade.Material.Define(stage, f'{self.path}/{name}')
+            shader = UsdShade.Shader.Define(stage, f'{self.path}/{name}/Surface')
+            shader.CreateIdAttr('UsdPreviewSurface')
+            shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
+            shader.CreateInput('emissiveColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*(emission * channel for channel in rgb)))
+            usd_material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+            return usd_material
+
+        self.material = material('OrangeCable', (0.55, 0.15, 0.025))
+        materials = [material(f'MarkerMaterial_{i}', color, emission=3.0) for i, color in enumerate(BORE_MARKER_COLORS)]
+        for lane, origin in enumerate(origins):
+            for slot in board.bores:
+                for marker, center in enumerate(bore_marker_centers(slot.bore)):
+                    sphere = UsdGeom.Sphere.Define(stage, f'{self.path}/Lane{lane}_{slot.slot}_{marker}')
+                    sphere.CreateRadiusAttr(0.004)
+                    sphere.AddTranslateOp().Set(Gf.Vec3d(*(origin + center)))
+                    UsdShade.MaterialBindingAPI.Apply(sphere.GetPrim()).Bind(materials[marker])
+
+        base_path = PROJECT_ROOT / 'configs/cameras/student_stereo.json'
+        base = StereoCalibration.from_json(base_path)
+        mid = look_at_optical((1.27, -0.46, 1.20), (0.51, 0.04, 0.48), (0., 0., 1.))
+        left, right = mid.copy(), mid.copy()
+        left[:3, 3] -= mid[:3, 0] * base.baseline_m / 2
+        right[:3, 3] += mid[:3, 0] * base.baseline_m / 2
+        cal = replace(base, T_world_left=left, T_world_right=right)
+        self.capture_pair = TiledStereoCapture.from_native(
+            sim, origins, cal, lambda: self.rows,
+            width=960, height=720, horizontal_fov_degrees=86.0,
+            initial_reset_clock=True,
+        )
+        cleanup.callback(self.capture_pair.close)
+        self.calibration = self.capture_pair.calibration
+        # Board installation datum supplies slot candidates; only raw image fits reach the controller.
+        grid_z = 0.575 if board.name == 'one_peg_one_bore' else 0.580
+        # The work volume is fixed in the lane frame. This removes visible peer
+        # tables and cables from the wide-FOV rig without relocating physics.
+        self.workspace_m = ((0.15, -0.78, 0.24), (0.96, 0.80, 1.05))
+        self.estimator = RoutedStereoEstimator(
+            self.calibration, near_m=0.45, far_m=1.80, wire_radius_m=args.wire_radius_m,
+            workspace_bounds_m=self.workspace_m,
+            bore_priors=tuple(BoreFitPrior(slot.slot, (0.514621, 0.480, grid_z)) for slot in board.bores),
+        )
+        self.grid_priors = self.estimator.bore_priors
+        self.student_calibration_sha256 = file_sha256(base_path)
+
+    def capture(self, trial, window, runtime, nodes_world, link_poses_world, experts):
+        from pxr import Vt
+        from dh116.env.cameras import rod_preview_mesh
+
+        step = self.sim.current_time_step_index
+        sdk_time = float(self.sim.current_time)
+        run_steps = step - self.checkpoint_step
+        physical_time = sdk_time - self.checkpoint_time
+        solver_time, rod_ticks = runtime.snapshot_clock(physics_step=step)
+        if self.meshes is None:
+            self.meshes = _routing_wire_views(
+                self.sim.stage, nodes_world, self.args.wire_radius_m, self.path, self.material
+            )
+        else:
+            for mesh, nodes in zip(self.meshes, nodes_world, strict=True):
+                points, _ = rod_preview_mesh(nodes, self.args.wire_radius_m)
+                mesh.Set(Vt.Vec3fArray.FromNumpy(points))
+        self.rows = []
+        for i, (wire, poses) in enumerate(zip(nodes_world, link_poses_world, strict=True)):
+            SHA = hashlib.sha256(wire.tobytes() + poses.tobytes()).hexdigest()
+            episode = f'{self.run_uuid}:{i}:{trial + 1}'
+            self.rows.append(dict(
+                run_uuid=self.run_uuid, env_id=i, episode_uid=episode, reset_id=trial,
+                policy_tick=window, physics_tick_start=step, physics_tick_end=step,
+                rod_step=run_steps * ROD_SUBSTEPS, state_sha256=SHA, simulation_timestamp=physical_time,
+                calibration_sha256=self.calibration.sha256, sdk_step=step, sdk_timestamp_s=sdk_time,
+                rod_tick=rod_ticks[i], solver_time_s=solver_time, material_reference_uid=episode,
+                rod_uid=f'{self.run_uuid}:{i}',
+            ))
+        packet = self.capture_pair.capture()
+        if runtime.snapshot_clock(physics_step=step) != (solver_time, rod_ticks):
+            raise RuntimeError('owned rod clock changed during stereo render')
+        if packet['source_scope'] != 'native_tiled_reader':
+            raise RuntimeError('routing stereo requires a native RGB source')
+        timings = packet['render_timing']
+        if trial == 0 and window == 0:
+            from PIL import Image
+
+            for side in ('left', 'right'):
+                rgb = packet[f'{side}_rgb'][0].mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
+                Image.fromarray(rgb).save(self.output_dir / f'stereo_reset_{side}.png')
+        samples = list(self.estimator.estimate(packet['left_rgb'], packet['right_rgb']))
+        if self.args.routing_policy == 'stereo' or self.args.collect_stereo_skills:
+            self.skill_frame = (packet['left_rgb'], packet['right_rgb'], tuple(samples))
+        for lane, sample in enumerate(samples):
+            if experts[lane].done:
+                continue
+            expert = experts[lane]
+            observation, record = self._observe(sample, nodes_world[lane] - self.origins[lane], expert)
+            nodes, bores, tip, source = _routing_control_source(
+                self.args.perception_mode, observation, len(nodes_world[lane]), expert.bores_by_id,
+                stage=expert.stage,
+            )
+            samples[lane] = (nodes, bores, tip)
+            self.control_sources[source] += 1
+            used_visual = {'centerline': nodes is not None, 'bore': bores is not None, 'tip_only': tip is not None}
+            for signal, used in used_visual.items():
+                self.visual_signal_frames[signal] += int(used)
+            record.update(control_source=source, visual_inputs=used_visual)
+            self.audit_file.write(json.dumps({
+                'trial': trial, 'env': lane, 'window': window, 'sdk_step': step,
+                'physical_time_s': physical_time, 'clock': timings['raw_left_clock'],
+                'state_sha256': self.rows[lane]['state_sha256'], 'stage': experts[lane].stage, **record,
+            }, sort_keys=True, allow_nan=False) + '\n')
+        return samples
+
+    def _observe(self, estimate, truth_nodes, expert):
+        from dh116.physics.routing_perception import audit_routing_stereo
+
+        if estimate.calibration_sha256 != self.calibration.sha256:
+            raise ValueError('routing stereo estimate used a different calibration')
+        report = audit_routing_stereo(estimate, wire_truth_m=truth_nodes, bore_truth_by_slot=expert.bores_by_id)
+        self.active_sample_count += 1
+        wire = estimate.wire
+        self.valid_wire_count += int(wire.valid)
+        self.valid_tip_count += int(wire.tip_valid)
+        self.valid_bore_count += int(all(bore.valid for bore in estimate.bores))
+        metrics = {f'wire/{key}': value for key, value in report['wire'].items()}
+        for slot, values in report['bores'].items():
+            metrics.update({f'{slot}/{key}': value for key, value in values.items()})
+        for key, value in metrics.items():
+            if value is not None:
+                self.audit_metrics.setdefault(key, []).append(value)
+        for bore, prior in zip(estimate.bores, self.grid_priors, strict=True):
+            if bore.grid_cell is not None:
+                self.grid_counts['fitted'] += 1
+                expected = np.rint(
+                    np.asarray(prior.grid_axes_xyz) @ (
+                        np.asarray(expert.bores_by_id[bore.slot].center_m) - prior.grid_origin_m
+                    ) / prior.grid_spacing_m
+                )
+                self.grid_counts['correct'] += int(np.array_equal(expected, bore.grid_cell))
+        nodes = None
+        if (wire.reason == 'ok' and wire.tip_valid and wire.confidence >= 0.75 and len(wire.points_m) >= 2
+                and 0.90 * self.args.wire_length_m <= wire.visible_length_m <= 1.10 * self.args.wire_length_m):
+            points = wire.points_m.copy()
+            points[-1] = wire.tip_m
+            arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+            if np.all(np.diff(arc) > 0.0):
+                stations = np.linspace(0., arc[-1], len(truth_nodes))
+                nodes = np.column_stack([np.interp(stations, arc, coords) for coords in points.T])
+        bores = {
+            bore.slot: replace(expert.bores_by_id[bore.slot], center_m=tuple(bore.center_m),
+                               axis_xyz=tuple(bore.axis_xyz))
+            for bore in estimate.bores if bore.valid and bore.grid_cell is not None
+            and bore.confidence >= 0.60
+        }
+        tip = wire.tip_m if wire.tip_valid and not wire.fov_clipped and wire.confidence >= 0.65 else None
+        return SimpleNamespace(wire_nodes_m=nodes, bores=bores, tip_m=tip), {
+            'observation': estimate.as_dict(), 'physical_reference_error': report,
+        }
+
+    def summary(self):
+        self.audit_file.flush()
+        metrics = {
+            key: {'count': len(values), 'median': float(np.median(values)), 'p95': float(np.percentile(values, 95))}
+            for key, values in sorted(self.audit_metrics.items()) if values
+        }
+        total = self.active_sample_count
+        return {
+            'mode': self.args.perception_mode, 'fallback': 'simulation_ground_truth',
+            'calibration': self.calibration.to_dict(), 'calibration_sha256': self.calibration.sha256,
+            'student_config_sha256': self.student_calibration_sha256, 'frames_sha256': file_sha256(self.per_frame_path),
+            'workspace_bounds_m': self.workspace_m,
+            'lane_frames': total, 'valid_wire_frames': self.valid_wire_count, 'valid_bore_frames': self.valid_bore_count,
+            'valid_tip_frames': self.valid_tip_count,
+            'valid_wire_fraction': self.valid_wire_count / max(total, 1),
+            'valid_tip_fraction': self.valid_tip_count / max(total, 1),
+            'bore_miss_fraction': 1.0 - self.valid_bore_count / max(total, 1),
+            'grid_cell_frames': self.grid_counts,
+            'grid_identification_fraction': self.grid_counts['correct'] / max(total, 1),
+            'control_sources': self.control_sources,
+            'visual_signal_frames': self.visual_signal_frames,
+            'complete_fallback_fraction': self.control_sources['ground_truth_fallback'] / max(total, 1),
+            'fallback_fraction': (
+                self.control_sources['ground_truth_fallback'] + self.control_sources['stereo_partial']
+            ) / max(total, 1),
+            'metrics': metrics,
+        }
+
+def _project_skill_action(action, nominal, axis):
+    """Preserve the expert contact schedule and project the residual into the guarded plane."""
+    import torch
+
+    source = action if isinstance(action, torch.Tensor) else torch.as_tensor(action)
+    base = torch.as_tensor(nominal, dtype=source.dtype, device=source.device)
+    axis = torch.as_tensor(axis, dtype=source.dtype, device=source.device)
+    desired = source[..., 15:18] - base[15:18]
+    radial = desired - (desired * axis).sum(dim=-1, keepdim=True) * axis
+    norm = radial.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    radial = radial * (0.12 / norm).clamp(max=1.)
+    room = (1. - base[15:18] * radial.sign()) / radial.abs().clamp_min(1e-12)
+    radial = radial * room.amin(dim=-1, keepdim=True).clamp(0., 1.)
+    result = base.expand_as(source).clone()
+    result[..., 15:18] = (base[15:18] + radial).clamp(-1., 1.)
+    return result if isinstance(action, torch.Tensor) else result.numpy()
+
+
+def _skill_contact_gate(stage, expert, contact):
+    """Only adjust wrists in the native production phase permitted for that skill."""
+    if expert.done or expert.peak_bore_conservative_upper_m > .00015:
+        return False
+    if not (.15 <= contact['left_total_n'] < 30.0):
+        return False
+    if stage == 'thread_bypass':
+        release_load = contact['right_thumb_n'] + contact['right_index_n'] + contact['right_other_n']
+        return release_load < .015
+    if stage == 'thread_receive':
+        return True
+    return stage in ('thread_send', 'thread_pull') and (
+        (stage != 'thread_send' or expert.send_staged
+         or (expert.start_mode == 'airborne' and expert.feed_insertion_m > 0.))
+        and min(contact['right_thumb_n'], contact['right_index_n']) >= .08
+        and max(contact['right_thumb_n'], contact['right_index_n']) < 30.0
+    )
+
+
+def _skill_stereo_observation(stereo, lane, stage, slot, wrist_pos, wrist_rot, active_q):
+    from dh116.rl.routing_skills import stereo_observation, world_to_fixture_frame
+
+    left, right, estimates = stereo.skill_frame
+    estimate = estimates[lane]
+    bore = next((value for value in estimate.bores if value.slot == slot
+                 and value.valid and value.confidence >= .60), None)
+    if bore is None:
+        return None, None
+    cal = stereo.calibration
+    obs = stereo_observation(
+        left_rgb=left[lane], right_rgb=right[lane], image_valid=np.ones(2, dtype=bool),
+        intrinsics=np.stack((cal.K_left, cal.K_right)),
+        world_from_camera=np.stack((cal.T_world_left, cal.T_world_right)),
+        wrist_pos=wrist_pos, wrist_rot=wrist_rot, active_q=active_q,
+        stage=stage, slot=slot, estimate=estimate,
+    )
+    return obs, world_to_fixture_frame(bore.center_m, bore.axis_xyz)
+
+
+def _write_skill_stereo_batch(output, trial, lane, rows, source):
+    if not rows:
+        return None
+    path = output / f'stereo_skill_lane{lane}.npz' if trial == 0 else output / f'stereo_skill_trial{trial}_lane{lane}.npz'
+    with path.open('xb') as f:
+        np.savez_compressed(f, **{key: np.stack([row[key] for row in rows]) for key in rows[0]})
+    return {
+        'file': path.name, 'sha256': file_sha256(path), 'samples': len(rows), 'env_id': lane,
+        'trial': trial, 'source': 'native_tiled_reader', **source,
+    }
+
+
 def _exercise_routing_native(
     sim,
     owners,
@@ -2992,13 +3768,14 @@ def _exercise_routing_native(
     board_spec: RoutingBoardSpec,
     route_plan: dict,
     profile,
+    cleanup,
 ):
     import torch
     from dh116.env.scene import read_surface
     from dh116.hand.articulation import capture_regex_state, prepare_regex_task, restore_regex_seed
     from dh116.physics.geometry import TensorMeshBridge, rotated_points
     from dh116.physics.runtime import mesh_reset
-    from dh116.physics.solver import TensorRodOwner, make_solver
+    from dh116.physics.solver import TensorRodOwner, make_solver, validate_snapshot
     from dh116.rl.training import load_candidate
 
     batch, seed, rod_nodes_template, bindings, initial = prepare_regex_task(
@@ -3048,6 +3825,33 @@ def _exercise_routing_native(
     if segment_mesh_id is not None:
         solver.set_segment_contact_mesh(segment_mesh_id)
         solver.enable_segment_contact_pair_capture(capacity)
+    mechanics = None
+    parameter_fields = validate_snapshot(
+        solver.parameter_snapshot(), expected_num_envs=len(lanes), expected_nodes=node_count,
+        expected_time_s=0.0,
+    )['fields']
+    rest = np.asarray(parameter_fields['rest_lengths_m']['value'], dtype=np.float64)
+    rest_material_s = np.pad(np.cumsum(rest, axis=1), ((0, 0), (1, 0)))
+    if not np.allclose(rest_material_s[:, -1], bundle_meta['initial_centerline_length_m'], rtol=2e-6, atol=0.):
+        raise ValueError('routing native rest lengths do not match the reset wire')
+    if args.identify_wire:
+        radius = parameter_fields['contact_radius_m']['value']
+        ei = np.asarray(parameter_fields['bend_ei_n_m2']['value'])
+        inverse_mass = np.asarray(parameter_fields['inverse_masses_kg_inv']['value'])
+        if np.any(inverse_mass <= 0.):
+            raise ValueError('wire identification requires an unpinned native cable')
+        masses = np.sum(1. / inverse_mass, axis=1)
+        if (not np.isclose(radius, args.wire_radius_m, rtol=2e-6, atol=0.)
+                or not np.allclose(ei, args.wire_ei, rtol=2e-6, atol=0.)
+                or not np.allclose(rest.sum(axis=1), bundle_meta['initial_centerline_length_m'], rtol=2e-6, atol=0.)
+                or not np.allclose(masses, bundle_meta['initial_rod_mass_kg'], rtol=2e-6, atol=0.)):
+            raise ValueError('requested wire specification differs from native parameter readback')
+        mechanics = {
+            'contact_radius_m': radius, 'rest_length_m_by_lane': rest.sum(axis=1).tolist(),
+            'bending_ei_min_n_m2': float(ei.min()), 'bending_ei_max_n_m2': float(ei.max()),
+            'mass_kg_by_lane': masses.tolist(), 'gravity_world_m_s2': parameter_fields['gravity_world_m_s2']['value'],
+            'source': 'RopeBatch.parameter_snapshot',
+        }
     owners.keep('shared_rod_solver', solver)
     run_uuid = uuid.uuid4().hex
     device = initial['q'].device
@@ -3141,12 +3945,132 @@ def _exercise_routing_native(
 
     state = initial
     rod_nodes_gpu = torch.as_tensor(solver.positions(), device=device)
+    if mechanics is not None:
+        from pxr import UsdGeom
+        visual_path = '/World/DH116RoutingSpec'
+        UsdGeom.Scope.Define(sim.stage, visual_path)
+        world_nodes = rod_nodes_gpu.detach().cpu().numpy()
+        surfaces = _routing_wire_views(sim.stage, world_nodes, args.wire_radius_m, visual_path, material=None)
+        measured_radius = []
+        for surface, nodes in zip(surfaces, world_nodes, strict=True):
+            rings = np.asarray(surface.Get(), dtype=np.float64).reshape(node_count, 12, 3)
+            radii = np.linalg.norm(rings - nodes[:, None, :], axis=-1)
+            if not np.allclose(radii, args.wire_radius_m, rtol=0.0, atol=1e-6):
+                raise ValueError('routing visual mesh radius differs from solver contact radius')
+            measured_radius.append([float(radii.min()), float(radii.max())])
+        mechanics['usd_display_radius_range_m_by_lane'] = measured_radius
+        identification_path = output / 'wire_identification.jsonl'
+        identification_file = cleanup.enter_context(identification_path.open('x', encoding='utf-8'))
+        identification_counts = {
+            'gravity_length': {'attempted': 0, 'valid': 0, 'reasons': {}, 'first_valid': None},
+            'diameter': {'attempted': 0, 'valid': 0, 'reasons': {}, 'first_valid': None},
+        }
+        gravity = parameter_fields['gravity_world_m_s2']['value']
+        reference_lg = (args.wire_ei / (bundle_meta['linear_density_kg_m'] * np.linalg.norm(gravity))) ** (1 / 3)
+        mechanics['identification_reference'] = {
+            'diameter_m': 2 * args.wire_radius_m, 'gravity_length_m': float(reference_lg),
+            'source': 'native solver configuration held out from estimation',
+            'free_span_clearance_uses_fixed_radius_envelope_m': 0.006,
+        }
+        from dh116.physics.routing_perception import identify_opposed_pad_diameter, identify_suspended_overhang
+        pad_names = ('right.finger14_link', 'right.finger23_link')
+        pad_surfaces = {
+            row['name']: (row, bindings[row['name']]['body_index'])
+            for row in archive.mesh_plan['entries'] if row['name'] in pad_names
+        }
+    from dh116.rl.routing_mpc import (
+        NativeRightWristGuard, RoutingChoice, RoutingPolicyMetrics, fixture_tensor,
+        load_routing_mpc, pack_contact_normals, pocket_anchor, project_material_station,
+        routing_contact_stable, sag_routing_choice,
+    )
+
+    policy_mode = args.routing_policy
+    use_mpc = policy_mode in ('data_mpc', 'fgn_mpc')
+    use_skill = policy_mode in ROUTING_SKILL_POLICIES
+    use_skill_safety = use_skill or args.skill_disturbance_mm > 0.
+    skill = skill_fgn = None
+    skill_stages = ('thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')
+    if use_skill or args.collect_stereo_skills:
+        from dh116.rl.routing_skills import (
+            choose_diffusion, fixture_to_world_action, load_routing_skill, skill_condition,
+            world_to_fixture_action, world_to_fixture_frame,
+        )
+        if use_skill:
+            skill = load_routing_skill(args.routing_checkpoint, device, variant=policy_mode)
+        if policy_mode == 'diffusion':
+            skill_fgn = load_routing_mpc(args.skill_fgn_checkpoint, device, variant='full')
+            if (skill_fgn.model.position_model != 'cv_residual'
+                    or not skill_fgn.model.action_chunk or skill_fgn.model.horizon < 8):
+                raise ValueError('diffusion requires an H8 action-conditioned residual Cosserat-FGN checkpoint')
+    policy_mpc = None
+    if use_mpc:
+        policy_mpc = load_routing_mpc(
+            args.routing_checkpoint, device, variant='data' if policy_mode == 'data_mpc' else 'full',
+        )
+    fixture_features = fixture_tensor(board_spec)
+    native_guard = None
+    if policy_mode != 'expert' or use_skill_safety:
+        fixture_meshes = tuple(row for row in archive.mesh_plan['entries'] if row['name'].startswith(('peg', 'bore')))
+        native_guard = NativeRightWristGuard(
+            right_meshes, fixture_meshes, tuple(slot.bore for slot in board_spec.bores), args.wire_radius_m,
+        )
+    density = float(bundle_meta['linear_density_kg_m'])
+    gravity_m_s2 = float(np.linalg.norm(parameter_fields['gravity_world_m_s2']['value']))
+    policy_lg = (args.wire_ei / (density * gravity_m_s2)) ** (1 / 3)
+    material_features = np.array([args.wire_radius_m, policy_lg, args.wire_ei, 0., density], dtype=np.float32)
+
     total_windows_executed = 0
     all_trial_summaries = []
+    all_policy_metrics = RoutingPolicyMetrics()
+    all_window_ms = []
+    skill_decisions = RoutingPolicyMetrics()
+    skill_stereo_artifacts = []
+    skill_sensor_times = []
+    skill_stage_counts = {}
+    skill_recovery_triggers = 0
+    skill_perturbation_windows = 0
+    skill_fgn_contact_normal_windows = 0
     saved_traj_sha = None
     reachability_report = None
+    stereo = None
+    perception = None
+    if _needs_routing_cameras(args):
+        stereo = _RoutingStereo(sim, env_origins_np, args, board_spec, run_uuid, output, cleanup)
 
     rng = np.random.default_rng(int(args.seed))
+    demonstrations = []
+    if args.collect_routing_data or use_mpc or policy_mode == 'diffusion':
+        pad_bodies = tuple(
+            [batch.sides[side].body_names.index(name) for name in
+             ('finger14_link', 'finger23_link', 'finger33_link', 'finger43_link', 'finger53_link', 'base_link')]
+            for side in ('left', 'right')
+        )
+    if args.collect_routing_data:
+        from dh116.rl.routing_data import RoutingEpisodeWriter
+
+        git_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=PROJECT_ROOT, text=True).strip()
+        solver_sha = file_sha256(profile.binary_path)
+        config_sha = digest({
+            'bundle': bundle_meta['seed_sha256'],
+            'routing': file_sha256(PROJECT_ROOT / 'configs/tasks/routing.json'),
+            'left_anchor_squeeze': args.left_anchor_squeeze,
+            'board_spec_sha256': digest(board_spec.to_support_scene_dict()),
+            'micro_seed': args.micro_seed,
+            'micro_fixtures': args.micro_fixtures,
+            'skill_disturbance_mm': args.skill_disturbance_mm,
+            'routing_policy': policy_mode,
+            'routing_checkpoint_sha256': (
+                None if args.routing_checkpoint is None else file_sha256(args.routing_checkpoint)
+            ),
+        })
+        gravity = np.linalg.norm(parameter_fields['gravity_world_m_s2']['value'])
+        lg = float((args.wire_ei / (bundle_meta['linear_density_kg_m'] * gravity)) ** (1 / 3))
+        fixture_slots = {f.slot for f in (*board_spec.pegs, *board_spec.bores)}
+        fixture_geometry = {
+            row['name']: [part.tolist() for part in map(np.asarray, row['static_pose'])]
+            for row in archive.mesh_plan['entries'] if row['name'] in fixture_slots
+        }
+        wire_spec_label = f'L={args.wire_length_m:g}/r={args.wire_radius_m:g}/EI={args.wire_ei:g}/N={node_count:d}'
     max_windows_per_trial = int(args.max_windows)
 
     for trial_idx in range(int(args.trials)):
@@ -3202,13 +4126,34 @@ def _exercise_routing_native(
                 origin_xyz=env_origins_np[i],
                 right_meshes=right_meshes,
                 segment_contact=segment_mesh_id is not None,
+                anchor_squeeze=args.left_anchor_squeeze,
                 bypass_fixtures=tuple(row for row in archive.mesh_plan['entries']
-                                      if (args.board == 'up30_single_bore' and row['name'] in ('pegboard', 'bore_0'))
-                                      or (args.board == 'one_peg_one_bore'
-                                          and row['name'] in ('pegboard', 'peg_0', 'bore_0'))),
+                                      if row['name'].startswith(('peg', 'bore_'))),
             )
             for i in range(num_envs)
         ]
+
+        for expert, material_s, initial_nodes, origin in zip(
+            experts, rest_material_s, rod_nodes_gpu.double().cpu().numpy(), env_origins_np, strict=True,
+        ):
+            expert.rest_material_s = material_s
+            expert.previous_sdk_nodes = initial_nodes - origin
+
+        writers = []
+        if args.collect_routing_data:
+            writers = [
+                RoutingEpisodeWriter(
+                    output / 'demonstrations', episode_id=f'{run_uuid}:{trial_idx}:{i}',
+                    seed=args.seed + trial_idx, env_id=i, git_sha=git_sha, config_sha=config_sha,
+                    solver_sha=solver_sha,
+                    board=(board_spec.name if args.micro_seed is None else
+                           f'{board_spec.name}@micro-{args.micro_fixtures}-{args.micro_seed}'),
+                    wire_spec=wire_spec_label, length=args.wire_length_m, radius=args.wire_radius_m,
+                    EI=args.wire_ei, Lg=lg,
+                    tilt=round(math.degrees(math.asin(float(board_spec.bores[0].bore.frame[2, 1]))), 6),
+                )
+                for i in range(num_envs)
+            ]
 
         # Bootstrap contact dictionary at window 0
         contacts_latest = [
@@ -3223,6 +4168,17 @@ def _exercise_routing_native(
         ]
 
         record_traj = (trial_idx == 0)
+        decisions = [RoutingPolicyMetrics() for _ in range(num_envs)]
+        stereo_rows = [[] for _ in range(num_envs)]
+        recovery_active = [False] * num_envs
+        disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
+        skill_generator = None
+        if policy_mode == 'diffusion':
+            skill_generator = torch.Generator(device=device).manual_seed(int(args.seed) + trial_idx)
+        anchor_refs = [None] * num_envs
+        previous_rot = [None] * num_envs
+        previous_contact_load = [None] * num_envs
+        previous_residual = np.zeros((num_envs, 3), dtype=np.float64)
         traj_time, traj_stage, traj_actions, traj_nodes, traj_wrists = [], [], [], [], []
         traj_loads, traj_right_pads, traj_right_meshes = [], [], []
         traj_right_q_measured, traj_right_q_target = [], []
@@ -3238,10 +4194,20 @@ def _exercise_routing_native(
         for win_idx in range(max_windows_per_trial):
             if sim.current_time_step_index + SUBSTEPS_PER_CTRL > max_sdk_step:
                 break
+            window_started = perf_counter()
             sim_t = win_idx * DT_CTRL
             link_wxyz_np = state['link_pose_wxyz'].double().cpu().numpy()
             nodes_w_np = rod_nodes_gpu.double().cpu().numpy()
             base_w_np = state['base_link_pose_w'].double().cpu().numpy()
+            visual_samples = None
+            skill_windows = any(not lane.done and lane.stage in skill_stages for lane in experts)
+            if stereo is not None and (
+                args.perception_mode != 'ground_truth' or win_idx == 0 or skill_windows
+            ):
+                sensor_started = perf_counter()
+                visual_samples = stereo.capture(trial_idx, win_idx, runtime, nodes_w_np, link_wxyz_np, experts)
+                if skill_windows:
+                    skill_sensor_times.append((perf_counter() - sensor_started) * 1000.)
             left_active_q = state['q'][:, 0, batch.sides['left'].active_ids].detach().cpu().numpy()
             right_active_q = state['q'][:, 1, batch.sides['right'].active_ids].detach().cpu().numpy()
 
@@ -3250,7 +4216,15 @@ def _exercise_routing_native(
             des_ang_all = np.zeros_like(cur_angles)
             actions_24d = np.zeros((num_envs, 24), dtype=np.float64)
 
+            if writers or (use_mpc and any(expert.stage == 'thread_send' for expert in experts)) or (
+                use_skill and policy_mode != 'stereo' and skill_windows
+            ):
+                nodes_vel = torch.as_tensor(runtime.solver.velocities(), device=device).double().cpu().numpy()
             for i in range(num_envs):
+                expert = experts[i]
+                was_active = not expert.done
+                data_stage = expert.stage
+                data_subgoal = expert._current_subgoal()
                 pads_i = compute_hand_pad_sites_world(link_wxyz_np[i], body_names)
                 pads_i['left']['active_q_rad'] = left_active_q[i]
                 pads_i['right']['active_q_rad'] = right_active_q[i]
@@ -3260,11 +4234,17 @@ def _exercise_routing_native(
                     ])
                 nodes_env_i = nodes_w_np[i] - env_origins_np[i][None, :]
                 right_mesh_poses = None
-                if experts[i].stage == 'thread_bypass' and experts[i].bypass_unclamped_s is None:
+                if experts[i].stage == 'thread_bypass' or (
+                    args.board == 'slalom_three_guided' and experts[i].stage == 'terminal_regrasp'
+                ):
                     right_mesh_poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
                     right_mesh_poses[:, :3] -= env_origins_np[i]
+                observed_nodes, observed_bores, observed_tip = (None, None, None)
+                if visual_samples is not None and not experts[i].done:
+                    observed_nodes, observed_bores, observed_tip = visual_samples[i]
                 c_pos, c_rot, c_q = experts[i].step(
-                    sim_t, nodes_env_i, pads_i, contacts_latest[i], right_mesh_poses=right_mesh_poses
+                    sim_t, nodes_env_i, pads_i, contacts_latest[i], right_mesh_poses=right_mesh_poses,
+                    observed_nodes=observed_nodes, observed_bores=observed_bores, observed_tip=observed_tip,
                 )
                 if record_traj and i == 0:
                     observed_right_meshes = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
@@ -3290,6 +4270,295 @@ def _exercise_routing_native(
                     des_q_all[i], des_pos_all[i], des_ang_all[i],
                     wrist_rate_m_s=wrist_rate,
                 )
+
+                expert_action_for_demo = actions_24d[i].copy() if writers else None
+                current = contacts_latest[i]
+                wrist_rotations = np.stack([pads_i[side]['base_rot'] for side in ('left', 'right')])
+                prev_rotation = previous_rot[i]
+                previous_rot[i] = wrist_rotations
+                contact_load = np.array([
+                    current['left_total_n'], current['right_thumb_n'], current['right_index_n'], current['table_n'],
+                ])
+                prior_load = previous_contact_load[i]
+                previous_contact_load[i] = contact_load
+                last_residual = previous_residual[i].copy()
+                previous_residual[i] = 0.0
+                if (use_mpc or policy_mode == 'diffusion') and anchor_refs[i] is None and (
+                    data_stage in ('dual_handoff_lift', 'terminal_regrasp', 'whole_wire_lift',
+                                   'route_peg', 'thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')
+                    and current['left_total_n'] >= 0.15
+                ):
+                    anchor_refs[i] = pocket_anchor(
+                        nodes_env_i, rest_material_s[i], base_w_np[i, 0, :3] - env_origins_np[i], base_w_np[i, 0, 3:],
+                    )
+
+                if (not use_skill_safety and was_active and data_stage == 'thread_send' and expert.stage == 'thread_send'
+                        and data_subgoal is not None and data_subgoal['fixture_id'] in expert.bores_by_id):
+                    decision_started = perf_counter()
+                    bore = expert.bores_by_id[data_subgoal['fixture_id']]
+                    bore_index = int(data_subgoal['fixture_id'].rsplit('_', 1)[-1])
+                    axis = bore.frame[:, 1]
+                    tip_offset = nodes_env_i[-1] - bore.center_m
+                    axial_tip = float(tip_offset @ axis)
+                    if -0.120 <= axial_tip <= 0.008:
+                        decisions[i].bore_error_mm.append(float(np.linalg.norm(tip_offset - axial_tip * axis) * 1000.0))
+                        nominal = actions_24d[i].copy()
+                        allowed = (
+                            expert.send_staged and routing_contact_stable(prior_load, contact_load)
+                            and expert.peak_bore_conservative_upper_m <= 0.00015
+                        )
+                        if policy_mode == 'expert' or not allowed:
+                            reason = 'expert' if policy_mode == 'expert' else 'contact_or_stage'
+                            choice = RoutingChoice(nominal, reason, (perf_counter() - decision_started) * 1000.)
+                        else:
+                            poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
+                            poses[:, :3] -= env_origins_np[i]
+                            angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
+                            guard = partial(
+                                native_guard.verify, nominal=nominal, nodes=nodes_env_i, right_mesh_poses=poses,
+                                q=cur_q_active[i], pos=cur_pos_env[i], angles=cur_angles[i],
+                                q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 1, :3],
+                                anchor_rot=expert.anchor_rot[1], mount_limit=mount_lim,
+                                wrist_rate=wrist_rate, angular_limit=angle_limit, bore_axis=axis,
+                            )
+                            if policy_mpc is None:
+                                choice = sag_routing_choice(
+                                    nodes_env_i, nominal, bore, policy_lg, guard, started_at=decision_started,
+                                )
+                            else:
+                                measured_wrist_pos = base_w_np[i, :, :3] - env_origins_np[i]
+                                pad_poses = np.stack(
+                                    [link_wxyz_np[i, side, ids].copy() for side, ids in enumerate(pad_bodies)],
+                                )
+                                pad_poses[..., :3] -= env_origins_np[i]
+                                angular_vel = Rotation.from_matrix(
+                                    wrist_rotations @ prev_rotation.transpose(0, 2, 1)
+                                ).as_rotvec() / DT_CTRL if prev_rotation is not None else np.zeros((2, 3))
+                                anchor_ref = anchor_refs[i]
+                                anchor_s, anchor_xyz, existing_drift = (-1., measured_wrist_pos[0], 0.)
+                                if anchor_ref is not None:
+                                    original_s, ref_local = anchor_ref
+                                    anchor_xyz = measured_wrist_pos[0] + wrist_rotations[0] @ ref_local
+                                    anchor_s, _ = project_material_station(
+                                        nodes_env_i, rest_material_s[i], anchor_xyz, around_s=original_s,
+                                    )
+                                    existing_drift = anchor_s - original_s
+                                values = {
+                                    'nodes_xyz': nodes_env_i, 'nodes_vel': nodes_vel[i], 'rest_material_s': rest_material_s[i],
+                                    'wrist_pos': measured_wrist_pos, 'wrist_rot': base_w_np[i, :, 3:],
+                                    'wrist_angular_vel': angular_vel,
+                                    'active_q': np.stack((left_active_q[i], right_active_q[i])), 'pad_poses': pad_poses,
+                                    'per_finger_n': [current['left_digit_loads_n'], current.get('right_digit_loads_n', (0.,) * 5)],
+                                    'palm_n': [current['left_palm_n'], current.get('right_palm_n', 0.0)],
+                                    'contact_normal': pack_contact_normals({
+                                        pad: detail['normal'] for pad, detail in current.get('contact_details', {}).items()
+                                    }),
+                                    'fixtures': fixture_features, 'material': material_features,
+                                    'anchor_s': anchor_s, 'anchor_xyz': anchor_xyz,
+                                }
+                                fgn_state = {
+                                    k: torch.as_tensor(v, dtype=torch.float32, device=device)[None]
+                                    for k, v in values.items()
+                                }
+                                choice = policy_mpc.choose(
+                                    fgn_state, nominal, bore_index=bore_index, guard=guard,
+                                    previous_residual=last_residual,
+                                    active_pegs=tuple(int(name.rsplit('_', 1)[-1]) for name in expert.completed_pegs),
+                                    expect_crossing=(-0.018 <= axial_tip and not expert.physical_bore_metrics
+                                                     [data_subgoal['fixture_id']]['threaded']),
+                                    existing_anchor_drift=existing_drift,
+                                    # Release residuals are supervised in bypass. In send, the
+                                    # calibrated slip head predicts a first crossing of the 8 mm bound.
+                                    failure_context=(False, False, False,
+                                                     anchor_s >= 0 and abs(existing_drift) <= 0.008, False),
+                                    started_at=decision_started,
+                                )
+                            actions_24d[i] = choice.action
+                            previous_residual[i] = choice.action[15:18] - nominal[15:18]
+                        decisions[i].accept(choice)
+
+                skill_bore_stage = (was_active and data_stage == expert.stage and data_stage in skill_stages
+                                    and data_subgoal is not None and data_subgoal['fixture_id'] in expert.bores_by_id)
+                if skill_bore_stage and (use_skill_safety or args.collect_stereo_skills):
+                    started = perf_counter()
+                    slot = data_subgoal['fixture_id']
+                    bore = expert.bores_by_id[slot]
+                    axis = bore.frame[:, 1]
+                    nominal = actions_24d[i].copy()
+                    wrist_pos = base_w_np[i, :, :3] - env_origins_np[i]
+                    wrist_rot = base_w_np[i, :, 3:7]
+                    active_q = np.stack((left_active_q[i], right_active_q[i]))
+                    finger_n = np.asarray([
+                        current['left_digit_loads_n'], current.get('right_digit_loads_n', (0.,) * 5),
+                    ])
+                    palm_n = np.array([current['left_palm_n'], current.get('right_palm_n', 0.)])
+                    obs, visual_frame = (None, None)
+                    if stereo is not None and visual_samples is not None and (
+                        policy_mode == 'stereo' or (args.collect_stereo_skills and win_idx % 2 == 0)
+                    ):
+                        obs, visual_frame = _skill_stereo_observation(
+                            stereo, i, data_stage, slot, wrist_pos, wrist_rot, active_q,
+                        )
+                        if obs is not None and args.collect_stereo_skills and win_idx % 2 == 0:
+                            stereo_rows[i].append({
+                                **{field: np.asarray(value).copy() for field, value in obs.items()},
+                                'expert_local_action': world_to_fixture_action(nominal, visual_frame).astype(np.float32),
+                                'contact_target': np.concatenate((finger_n, palm_n[:, None]), axis=1).reshape(12).astype(np.float32),
+                                'control_step': np.int64(win_idx),
+                            })
+                    if use_skill_safety:
+                        stage_counts = skill_stage_counts.setdefault(data_stage, {})
+                        angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
+                        poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
+                        poses[:, :3] -= env_origins_np[i]
+                        guard = partial(
+                            native_guard.verify, nominal=nominal, nodes=nodes_env_i, right_mesh_poses=poses,
+                            q=cur_q_active[i], pos=cur_pos_env[i], angles=cur_angles[i],
+                            q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 1, :3],
+                            anchor_rot=expert.anchor_rot[1], mount_limit=mount_lim, wrist_rate=wrist_rate,
+                            angular_limit=angle_limit, bore_axis=axis,
+                        )
+                        candidate = nominal.copy()
+                        infer_ms = 0.
+                        recovery = False
+                        reason = 'contact_or_stage'
+                        if not _skill_contact_gate(data_stage, expert, current):
+                            pass
+                        elif disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send':
+                            step_m = min(disturbance_left_m[i], .12 * DT_CTRL * wrist_rate)
+                            disturbed = nominal.copy()
+                            disturbed[15:18] += bore.frame[:, 0] * (step_m / (DT_CTRL * wrist_rate))
+                            candidate = _project_skill_action(disturbed, nominal, axis)
+                            offset = float(np.linalg.norm(candidate[15:18] - nominal[15:18]) * DT_CTRL * wrist_rate)
+                            rejected = guard(candidate, nodes_env_i)
+                            if rejected is None and offset > 1e-8:
+                                disturbance_left_m[i] = max(0., disturbance_left_m[i] - offset)
+                                skill_perturbation_windows += 1
+                                reason = 'controlled_perturbation'
+                            else:
+                                reason = rejected or 'perturbation_clipped'
+                        elif use_skill:
+                            if policy_mode == 'stereo' and obs is None:
+                                reason = 'invalid_visual_observation'
+                            elif policy_mode == 'stereo':
+                                start_infer = perf_counter()
+                                tensor_obs = {field: torch.as_tensor(value, device=device)[None]
+                                              for field, value in obs.items()}
+                                with torch.inference_mode():
+                                    local, _ = skill(tensor_obs)
+                                    predicted_action = fixture_to_world_action(local[0, 0], visual_frame).cpu().numpy()
+                                candidate = _project_skill_action(predicted_action, nominal, axis)
+                                infer_ms = (perf_counter() - start_infer) * 1000.
+                                reason = guard(candidate, nodes_env_i) or 'applied'
+                            else:
+                                frame = world_to_fixture_frame(bore.center_m, axis)
+                                angular_velocity = Rotation.from_matrix(
+                                    wrist_rotations @ prev_rotation.transpose(0, 2, 1)
+                                ).as_rotvec() / DT_CTRL if prev_rotation is not None else np.zeros((2, 3))
+                                values = {
+                                    'nodes_xyz': nodes_env_i, 'nodes_vel': nodes_vel[i],
+                                    'wrist_pos': wrist_pos, 'wrist_rot': wrist_rot, 'active_q': active_q,
+                                    'wrist_angular_vel': angular_velocity,
+                                    'per_finger_n': finger_n, 'palm_n': palm_n, 'material': material_features,
+                                }
+                                condition = torch.as_tensor(
+                                    skill_condition(values, center_m=bore.center_m, axis_xyz=axis, stage=data_stage),
+                                    device=device,
+                                )[None]
+                                if policy_mode == 'diffusion':
+                                    pads = np.stack([link_wxyz_np[i, side, ids].copy()
+                                                     for side, ids in enumerate(pad_bodies)])
+                                    pads[..., :3] -= env_origins_np[i]
+                                    station, anchor_xyz, drift = (-1., wrist_pos[0], 0.)
+                                    if anchor_refs[i] is not None:
+                                        ref_s, ref_local = anchor_refs[i]
+                                        anchor_xyz = wrist_pos[0] + wrist_rotations[0] @ ref_local
+                                        station, _ = project_material_station(nodes_env_i, rest_material_s[i],
+                                                                             anchor_xyz, around_s=ref_s)
+                                        drift = station - ref_s
+                                    contact_normal = pack_contact_normals({
+                                        pad: detail['normal'] for pad, detail in current.get('contact_details', {}).items()
+                                    })
+                                    skill_fgn_contact_normal_windows += int(np.any(contact_normal))
+                                    values.update(
+                                        rest_material_s=rest_material_s[i], pad_poses=pads,
+                                        contact_normal=contact_normal,
+                                        fixtures=fixture_features, anchor_s=station, anchor_xyz=anchor_xyz,
+                                    )
+                                    fgn_state = {key: torch.as_tensor(value, dtype=torch.float32, device=device)[None]
+                                                 for key, value in values.items()}
+                                    bore_id = int(slot.rsplit('_', 1)[-1])
+                                    decision = choose_diffusion(
+                                        skill, condition, frame, skill_fgn, fgn_state, nominal,
+                                        stage=data_stage, bore_index=bore_id, guard=guard,
+                                        project_chunk=lambda chunks: _project_skill_action(chunks, nominal, axis),
+                                        active_pegs=tuple(int(peg.rsplit('_', 1)[-1]) for peg in expert.completed_pegs),
+                                        expect_crossing=(data_stage == 'thread_send'
+                                            and not expert.physical_bore_metrics[slot]['threaded']),
+                                        existing_anchor_drift=drift, started_at=started, generator=skill_generator,
+                                    )
+                                    candidate, reason, infer_ms = decision.action, decision.reason, decision.inference_ms
+                                    recovery = reason in ('failure_risk', 'uncertainty')
+                                else:
+                                    start_infer = perf_counter()
+                                    with torch.inference_mode():
+                                        local, risk_logits = skill(condition)
+                                        proposed = fixture_to_world_action(local[0, 0], frame)
+                                        payload = torch.cat((proposed, risk_logits[0].flatten())).cpu().numpy()
+                                    candidate = _project_skill_action(payload[:24], nominal, axis)
+                                    infer_ms = (perf_counter() - start_infer) * 1000.
+                                    recovery = policy_mode == 'chunk' and float(payload[24:].max()) > math.log(.65 / .35)
+                                    reason = ('chunk_recovery_replan' if recovery else
+                                              guard(candidate, nodes_env_i) or 'applied')
+                        if recovery and not recovery_active[i]:
+                            skill_recovery_triggers += 1
+                        recovery_active[i] = recovery
+                        elapsed = (perf_counter() - started) * 1000.
+                        if infer_ms and elapsed >= 16.7:
+                            reason = 'deadline'
+                        if reason in ('applied', 'controlled_perturbation'):
+                            actions_24d[i] = candidate
+                        if reason == 'applied' and np.linalg.norm(candidate - nominal) < 1e-7:
+                            reason = 'nominal_unchanged'
+                        skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
+                        stage_counts[reason] = stage_counts.get(reason, 0) + 1
+
+                if writers and was_active:
+                    material_s = rest_material_s[i]
+                    gradient = np.gradient(nodes_env_i, material_s, axis=0)
+                    tangent = gradient / np.maximum(np.linalg.norm(gradient, axis=1, keepdims=True), 1e-12)
+                    curvature = np.linalg.norm(np.gradient(tangent, material_s, axis=0), axis=1)
+                    strain = np.linalg.norm(np.diff(nodes_env_i, axis=0), axis=1) / rest[i] - 1.0
+                    pad_poses = np.stack([link_wxyz_np[i, side, ids].copy()
+                                          for side, ids in enumerate(pad_bodies)])
+                    pad_poses[..., :3] -= env_origins_np[i]
+                    labels = current.get('contact_details', {})
+                    palm = current.get('right_palm_n', 0.0)
+                    contact_mode = ContactState.from_contacts(
+                        current, fixture_blocked=expert.failure_reason == 'bypass_no_clear_wrist_path',
+                    ).mode.value
+                    writers[i].append(
+                        sim_time=sim_t, control_step=win_idx, nodes_xyz=nodes_env_i, nodes_vel=nodes_vel[i],
+                        rest_material_s=material_s, tangent=tangent, curvature=curvature, strain=strain,
+                        wrist_pos=base_w_np[i, :, :3] - env_origins_np[i], wrist_rot=base_w_np[i, :, 3:7],
+                        active_q=np.stack((left_active_q[i], right_active_q[i])), pad_poses=pad_poses,
+                        action_24d=actions_24d[i], expert_action=expert_action_for_demo,
+                        per_finger_n=[current['left_digit_loads_n'], current.get('right_digit_loads_n', (0.,) * 5)],
+                        palm_n=[current['left_palm_n'], palm],
+                        contact_normal={pad: row['normal'] for pad, row in labels.items()},
+                        contact_link={pad: row['link'] for pad, row in labels.items()}, contact_mode=contact_mode,
+                        fixtures={
+                            'poses': fixture_geometry,
+                            'axes': {slot: bore.frame[:, 1] for slot, bore in expert.bores_by_id.items()},
+                            'peg_side': {peg.slot: peg.pass_side for peg in board_spec.pegs},
+                            'sdf_clearance': {slot: metrics['segment_sweep']['min_surface_clearance_m']
+                                              for slot, metrics in expert.physical_bore_metrics.items()},
+                            'crossing_events': expert.crossing_events,
+                            'compliance': expert.peg_compliance_latest,
+                        },
+                        stage=data_stage, subgoal=data_subgoal, failure=expert.failure_reason,
+                        recovery=[*expert.recovery_attempts, *expert.bypass_recovery_events] or None,
+                    )
 
             if record_traj:
                 traj_time.append(round(sim_t, 5))
@@ -3374,7 +4643,7 @@ def _exercise_routing_native(
                 capture_last = runtime.advance(physics_step=sim.current_time_step_index)
                 if average_pickup:
                     pickup_captures.append(capture_last)
-                if segment_mesh_id is not None:
+                if board_spec.bores:
                     sdk_nodes = torch.as_tensor(runtime.solver.positions(), device=device).double().cpu().numpy()
                     for i, expert in enumerate(experts):
                         if not expert.done:
@@ -3410,9 +4679,15 @@ def _exercise_routing_native(
             rod_nodes_gpu = torch.as_tensor(runtime.solver.positions(), device=device)
             contacts_latest = summarize_lane_contacts(
                 capture_last, mesh_names, num_envs, node_count, args.wire_length_m,
-                include_release_normal=args.board in ('up30_single_bore', 'one_peg_one_bore') and any(
+                include_release_normal=args.collect_routing_data or any(
                     not exp.done and exp.stage == 'thread_bypass' for exp in experts
                 ),
+                rest_material_s=rest_material_s,
+                include_contact_details=args.collect_routing_data or (
+                    use_mpc and any(expert.stage == 'thread_send' and not expert.done for expert in experts)
+                ) or (policy_mode == 'diffusion' and any(
+                    expert.stage in skill_stages and not expert.done for expert in experts
+                )),
             )
             if pickup_captures:
                 combined = {field: torch.cat([row[field] for row in pickup_captures])
@@ -3420,11 +4695,62 @@ def _exercise_routing_native(
                 combined['normal_force'] /= len(pickup_captures)
                 pickup_contacts = summarize_lane_contacts(
                     combined, mesh_names, num_envs, node_count, args.wire_length_m,
+                    rest_material_s=rest_material_s,
                 )
                 for i, exp in enumerate(experts):
                     if exp.stage in pickup_stages:
                         contacts_latest[i] = pickup_contacts[i]
 
+            if mechanics is not None and win_idx % 6 == 0:
+                capture_indices = capture_last['indices'].cpu().numpy()
+                capture_lanes = capture_last['env_ids'].cpu().numpy()
+                capture_normals = capture_last['vectors'][:, 3:6].cpu().numpy()
+                capture_forces = capture_last['normal_force'].cpu().numpy()
+                current_nodes = rod_nodes_gpu.double().cpu().numpy()
+                velocities = torch.as_tensor(solver.velocities(), device=device).double().cpu().numpy()
+                live_links = state['link_pose_wxyz'][:, 1].double().cpu().numpy()
+                for lane, expert in enumerate(experts):
+                    if expert.done:
+                        continue
+                    selected = capture_lanes == lane
+                    ids, forces = capture_indices[selected], capture_forces[selected]
+                    world = current_nodes[lane]
+                    local = world - env_origins_np[lane]
+                    complete = bool(capture_last['counts'][lane] == selected.sum())
+                    raw_gravity = identify_suspended_overhang(
+                        world, velocities[lane], rest[lane], ids, forces, mesh_names,
+                        gravity_world_m_s2=gravity, position_uncertainty_m=5e-6,
+                        rod_assumptions_verified=True, capture_complete=complete, substeps=ROD_SUBSTEPS,
+                        clearance_verified=bool(
+                            contacts_latest[lane].get('table_n', 0.) == 0.
+                            and np.min(local[:, 2]) > expert.table_top_z + 0.0062
+                            and not any(contacts_latest[lane]['fixture_loads_n'].values())
+                        ),
+                    )
+                    raw_diameter = identify_opposed_pad_diameter(
+                        world, ids, forces, capture_normals[selected], mesh_names,
+                        {name: (mesh, live_links[lane, index]) for name, (mesh, index) in pad_surfaces.items()},
+                        capture_complete=complete, substeps=ROD_SUBSTEPS,
+                    )
+                    record = {
+                        'trial': trial_idx, 'env': lane, 'sdk_step': sim.current_time_step_index,
+                        'elapsed_route_s': (win_idx + 1) * DT_CTRL, 'stage': expert.stage,
+                        'gravity_length': raw_gravity, 'diameter': raw_diameter,
+                    }
+                    identification_file.write(json.dumps(record, sort_keys=True, allow_nan=False) + '\n')
+                    for name, outcome in (('gravity_length', raw_gravity), ('diameter', raw_diameter)):
+                        counts = identification_counts[name]
+                        counts['attempted'] += 1
+                        counts['valid'] += int(outcome['valid'])
+                        if not outcome['valid']:
+                            reason = outcome['reason']
+                            counts['reasons'][reason] = counts['reasons'].get(reason, 0) + 1
+                        elif counts['first_valid'] is None:
+                            counts['first_valid'] = {
+                                'env': lane, 'elapsed_route_s': record['elapsed_route_s'], 'result': outcome,
+                            }
+
+            all_window_ms.append((perf_counter() - window_started) * 1000.0)
             if all(exp.done for exp in experts):
                 break
 
@@ -3433,8 +4759,33 @@ def _exercise_routing_native(
                 exp.failure_reason = f'episode_window_budget_exhausted:{exp.stage}'
                 exp.done = True
             s_row = exp.summary()
+            policy = decisions[exp.env_id]
+            s_row['routing_policy_metrics'] = policy.summary()
+            all_policy_metrics.eligible += policy.eligible
+            all_policy_metrics.sent += policy.sent
+            all_policy_metrics.latency_ms.extend(policy.latency_ms)
+            all_policy_metrics.inference_ms.extend(policy.inference_ms)
+            all_policy_metrics.model_decision_ms.extend(policy.model_decision_ms)
+            all_policy_metrics.bore_error_mm.extend(policy.bore_error_mm)
+            for reason, count in policy.reasons.items():
+                all_policy_metrics.reasons[reason] = all_policy_metrics.reasons.get(reason, 0) + count
             s_row['trial_index'] = trial_idx
             all_trial_summaries.append(s_row)
+            if writers:
+                demonstrations.append(writers[exp.env_id].finish(
+                    success=s_row['success'], failure=s_row['failure_reason'] or None,
+                    recovery=[*s_row['recovery_attempts'], *s_row['bypass_recovery_events']] or None,
+                ))
+            if args.collect_stereo_skills:
+                source = {
+                    'board': board_spec.name, 'board_spec_sha256': digest(board_spec.to_support_scene_dict()),
+                    'micro_seed': args.micro_seed, 'micro_fixtures': args.micro_fixtures,
+                    'seed': int(args.seed) + trial_idx, 'ei': args.wire_ei,
+                    'calibration_sha256': stereo.calibration.sha256,
+                }
+                artifact = _write_skill_stereo_batch(output, trial_idx, exp.env_id, stereo_rows[exp.env_id], source)
+                if artifact is not None:
+                    skill_stereo_artifacts.append(artifact)
 
         if record_traj and traj_wrists:
             wrists_arr = np.stack(traj_wrists, axis=0)  # [T, N, 2, 7]
@@ -3476,6 +4827,14 @@ def _exercise_routing_native(
                 )
             saved_traj_sha = file_sha256(traj_path)
 
+    if stereo is not None:
+        perception = stereo.summary()
+    if mechanics is not None:
+        identification_file.flush()
+        mechanics['identification'] = identification_counts
+        mechanics['identification_frames_sha256'] = file_sha256(identification_path)
+        mechanics['identification_protocol'] = 'passive samples every 6 windows; no dedicated hold or pad calibration'
+
     # Clear local tensor references before returning plain JSON-ready dictionary to lifecycle
     sdk_final = int(sim.current_time_step_index)
     peak_mem = int(torch.cuda.max_memory_allocated())
@@ -3494,6 +4853,10 @@ def _exercise_routing_native(
         'physics_rows': sdk_final - 2,
         'controls': total_windows_executed,
         'updates': 0,
+        'perception': perception,
+        'wire_mechanics': mechanics,
+        'demonstrations': demonstrations,
+        'rest_material_s': rest_material_s.tolist(),
         'environments': num_envs,
         'trials_per_env': int(args.trials),
         'total_episodes': n_total,
@@ -3517,6 +4880,27 @@ def _exercise_routing_native(
             'measured_rod_offsets_m': measured_rod_offsets,
         },
         'lane_episodes': all_trial_summaries,
+        'routing_control': {
+            'policy': policy_mode, 'eager': True, 'left_anchor_squeeze': bool(args.left_anchor_squeeze),
+            'decision_limit_ms': 16.7,
+            'scope': ('expert-supervised right-wrist radial residual in four bore skills' if use_skill_safety
+                      else 'bore send radial residual only'),
+            'native_window_ms': RoutingPolicyMetrics._percentiles(all_window_ms),
+            'stereo_skill_captures': skill_stereo_artifacts,
+            **(skill_decisions if use_skill_safety else all_policy_metrics).summary(),
+        },
+        'routing_skills': {
+            'stage_decisions': skill_stage_counts,
+            'active_decision_ms': RoutingPolicyMetrics._percentiles(skill_decisions.model_decision_ms),
+            'native_rgb_capture_and_geometry_ms': RoutingPolicyMetrics._percentiles(skill_sensor_times),
+            'recovery_triggers': skill_recovery_triggers,
+            'perturbation_windows': skill_perturbation_windows,
+            'fgn_measured_contact_normal_windows': skill_fgn_contact_normal_windows,
+            'stereo_samples': skill_stereo_artifacts,
+            'actor_uses_privileged_observations': use_skill and policy_mode != 'stereo',
+            'expert_stage_scheduler': True,
+            'expert_action_used_in_safety_projection': use_skill_safety,
+        },
         'code_config_sha256': bundle_meta['seed_sha256'],
         'physics_clock': {'dt_physx_s': DT_PHYSX, 'dt_ctrl_s': DT_CTRL, 'rod_substeps': ROD_SUBSTEPS},
         'physics_budget': {'max_sdk_step': max_sdk_step, 'completed_sdk_step': sdk_final},
@@ -3579,14 +4963,41 @@ def _routing_segment_candidate(path, *, baseline_sha, sdf_sha):
     }
 
 
+def _exercise_with_cleanup(*args, **kwargs):
+    with ExitStack() as cleanup:
+        try:
+            return _exercise_routing_native(*args, cleanup=cleanup, **kwargs)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            raise
+
+
+def _requested_routing_board(args):
+    if args.micro_seed is not None:
+        from dh116.env.routing import random_routing_micro_board
+
+        return random_routing_micro_board(args.micro_seed, fixture_count=args.micro_fixtures)
+    return preset_routing_boards()[args.board]
+
+
+def _needs_routing_cameras(args):
+    return (args.perception_mode != 'ground_truth' or args.routing_policy == 'stereo'
+            or args.collect_stereo_skills)
+
+
+def _skill_checkpoint_sha(args):
+    return None if args.skill_fgn_checkpoint is None else file_sha256(args.skill_fgn_checkpoint)
+
+
 def _worker_entry(args, max_sdk_step: int):
     from dh116.env.lifecycle import native_gpu_lock, run_native_session
     from dh116.hand.articulation import OWNED_NAMES
     from dh116.physics.solver import TensorBackendProfile
 
     with native_gpu_lock(args.gpu):
-        boards = preset_routing_boards()
-        board_spec = boards[args.board]
+        board_spec = _requested_routing_board(args)
         route_plan = plan_board_route(
             board_spec,
             wire_length_m=args.wire_length_m,
@@ -3602,10 +5013,18 @@ def _worker_entry(args, max_sdk_step: int):
             start_mode=args.start_mode,
         )
         profile = TensorBackendProfile.load()
+        attempt = json.loads((args.output.parent / 'attempt.json').read_text(encoding='utf-8'))
+        if args.routing_checkpoint is not None and (
+            attempt.get('routing_checkpoint_sha256') != file_sha256(args.routing_checkpoint)
+            or attempt.get('routing_policy') != args.routing_policy
+        ):
+            raise ValueError('routing checkpoint must match the frozen attempt')
+        if (attempt.get('skill_fgn_checkpoint_sha256') != _skill_checkpoint_sha(args)
+                or attempt.get('board_spec_sha256') != digest(board_spec.to_support_scene_dict())):
+            raise ValueError('routing board and ranking checkpoint must match the frozen attempt')
         if args.segment_contact_manifest is not None:
             candidate = _routing_segment_candidate(args.segment_contact_manifest, baseline_sha=profile.binary_sha256,
                                                    sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'])
-            attempt = json.loads((args.output.parent / 'attempt.json').read_text(encoding='utf-8'))
             if attempt.get('segment_contact_candidate') != candidate:
                 raise ValueError('worker candidate differs from the frozen attempt')
             profile = SimpleNamespace(binary_path=PROJECT_ROOT / candidate['binary_path'])
@@ -3617,7 +5036,7 @@ def _worker_entry(args, max_sdk_step: int):
             args.output,
             max_sdk_step=max_sdk_step,
             author_and_exercise=partial(
-                _exercise_routing_native,
+                _exercise_with_cleanup,
                 args=args,
                 reset=reset,
                 bundle_meta=bundle_meta,
@@ -3627,6 +5046,7 @@ def _worker_entry(args, max_sdk_step: int):
             ),
             owned_names=OWNED_NAMES,
             runtime_source_audit=True,
+            enable_cameras=_needs_routing_cameras(args),
         )
 
 
@@ -3652,20 +5072,61 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--outer-timeout-s', type=int, default=900)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--plan-only', action='store_true')
+    parser.add_argument('--collect-routing-data', action='store_true', help='Record per-control-window native routing demonstrations')
+    parser.add_argument('--identify-wire', action='store_true', help='Collect a native wire mechanics and identification audit')
+    parser.add_argument(
+        '--perception-mode', choices=('ground_truth', 'stereo_audit', 'stereo_closed_loop'),
+        default='ground_truth',
+        help='In stereo_closed_loop, simulation truth is the logged fallback for unusable RGB estimates.',
+    )
     parser.add_argument('--segment-contact-manifest', type=Path, help='SHA-bound segment contact solver for bore_0')
+    parser.add_argument('--left-anchor-squeeze', action='store_true', help='Controlled post-table Power reinforcement')
+    parser.add_argument(
+        '--routing-policy', choices=('expert', 'sag', 'data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES),
+        default='expert',
+    )
+    parser.add_argument('--micro-seed', type=int)
+    parser.add_argument('--micro-fixtures', choices=(1, 2), type=int)
+    parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Residual model for diffusion ranking')
+    parser.add_argument('--skill-disturbance-mm', type=float, default=0., help='Guarded radial test disturbance')
+    parser.add_argument('--collect-stereo-skills', action='store_true', help='Capture RGB and separate expert labels')
+    parser.add_argument('--routing-checkpoint', type=Path, help='Offline Cosserat-FGN variant checkpoint')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    learned_policies = ('data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES)
+    if (args.routing_policy in learned_policies) != (args.routing_checkpoint is not None) and not args.plan_only:
+        parser.error('--routing-checkpoint is required for a learned policy')
+    if (args.routing_policy == 'diffusion') != (args.skill_fgn_checkpoint is not None) and not args.plan_only:
+        parser.error('--skill-fgn-checkpoint is required exactly for diffusion')
+    if args.routing_policy != 'expert' and args.perception_mode != 'ground_truth':
+        parser.error('choose a single routing perception or learned policy mode')
+    if (args.micro_seed is None) != (args.micro_fixtures is None) or (
+        args.micro_seed is not None and args.micro_seed < 0
+    ):
+        parser.error('random fixtures require nonnegative --micro-seed and --micro-fixtures')
+    if not 0. <= args.skill_disturbance_mm <= 2.0:
+        parser.error('--skill-disturbance-mm must be in [0, 2]')
+    if args.skill_fgn_checkpoint is not None:
+        args.skill_fgn_checkpoint = args.skill_fgn_checkpoint.resolve(strict=True)
+    if args.routing_checkpoint is not None:
+        args.routing_checkpoint = args.routing_checkpoint.resolve(strict=True)
     if not math.isfinite(args.jitter_mm) or args.jitter_mm < 0.0:
         parser.error('jitter must be finite and nonnegative')
 
     validate_runtime_execution()
     if args.max_windows is None:
-        if args.start_mode == 'tabletop' and args.board == 'one_peg_one_bore':
+        if args.start_mode == 'tabletop' and args.board == 'slalom_three_guided':
+            args.max_windows = 3300
+        elif args.start_mode == 'tabletop' and args.board == 'one_peg_one_bore':
             args.max_windows = 2400
         else:
             args.max_windows = 720 if args.start_mode == 'airborne' else 1350
 
-    board_spec = boards[args.board]
+    board_spec = _requested_routing_board(args)
+    if board_spec.name != args.board:
+        parser.error('--board must match --micro-fixtures preset family')
+    if _needs_routing_cameras(args) and len(board_spec.bores) != 1:
+        parser.error('routing stereo currently requires exactly one bore')
     if args.segment_contact_manifest is not None and (
         tuple(bore.slot for bore in board_spec.bores) != ('bore_0',)
         or args.nodes not in (41, 81) or args.num_envs != 2 or args.trials != 1
@@ -3719,6 +5180,18 @@ def run_routing_main(argv=None) -> int:
         'trials': args.trials,
         'jitter_mm': args.jitter_mm,
         'seed': args.seed,
+        'perception_mode': args.perception_mode,
+        'identify_wire': args.identify_wire,
+        'collect_routing_data': args.collect_routing_data,
+        'left_anchor_squeeze': args.left_anchor_squeeze,
+        'routing_policy': args.routing_policy,
+        'routing_checkpoint_sha256': None if args.routing_checkpoint is None else file_sha256(args.routing_checkpoint),
+        'micro_seed': args.micro_seed,
+        'micro_fixtures': args.micro_fixtures,
+        'board_spec_sha256': digest(board_spec.to_support_scene_dict()),
+        'skill_fgn_checkpoint_sha256': _skill_checkpoint_sha(args),
+        'skill_disturbance_mm': args.skill_disturbance_mm,
+        'collect_stereo_skills': args.collect_stereo_skills,
         'max_windows': args.max_windows,
         'max_sdk_step': max_sdk_step,
         'ppo_updates': 0,
@@ -3808,6 +5281,12 @@ def run_routing_main(argv=None) -> int:
         sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'],
     ):
         raise ValueError('experimental candidate changed during native acquisition')
+    if args.routing_checkpoint is not None and (
+        file_sha256(args.routing_checkpoint) != attempt_payload['routing_checkpoint_sha256']
+    ):
+        raise ValueError('routing checkpoint changed during native acquisition')
+    if _skill_checkpoint_sha(args) != attempt_payload['skill_fgn_checkpoint_sha256']:
+        raise ValueError('FGN checkpoint changed during native acquisition')
     binary_identity = backend_cfg if candidate is None else candidate
     receipt = {
         'schema': ROUTING_RECEIPT_SCHEMA,
@@ -3823,6 +5302,10 @@ def run_routing_main(argv=None) -> int:
         'ppo_updates': 0,
         'board': args.board,
         'board_spec': board_spec.to_support_scene_dict(),
+        'board_spec_sha256': attempt_payload['board_spec_sha256'],
+        'micro_seed': args.micro_seed,
+        'micro_fixtures': args.micro_fixtures,
+        'skill_fgn_checkpoint_sha256': attempt_payload['skill_fgn_checkpoint_sha256'],
         'start_mode': args.start_mode,
         'node_count': args.nodes,
         'wire_spec': {
@@ -3834,6 +5317,7 @@ def run_routing_main(argv=None) -> int:
         'route_plan_sha256': file_sha256(out_dir / 'route_plan.json'),
         'acquisition': acq,
         'existing_three_grasp_qualification_modified': False,
+        'routing_checkpoint_sha256': attempt_payload['routing_checkpoint_sha256'],
     }
     if candidate is not None:
         receipt['segment_contact_candidate'] = candidate

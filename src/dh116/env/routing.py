@@ -1,7 +1,7 @@
 """Versioned routing scene contract, typed fixture slots, convex-sector USD authoring and reachability audit."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -23,6 +23,8 @@ from dh116.physics.bore import (
 ROUTING_SCENE_VERSION = 'dh116-routing-scene-v1'
 ROUTING_FIXTURES_VERSION = 'dh116-routing-fixtures-v1'
 ROUTING_NODE_COUNT = 81
+ROUTING_WIRE_RADIUS_M = 0.005
+ROUTING_WIRE_MATERIAL_DENSITY_KG_M3 = 700.0
 FIXTURE_SLOT_ORDER = ('pegboard', 'peg_0', 'peg_1', 'peg_2', 'bore_0', 'bore_1')
 
 # Exact translation mapping MuJoCo routing world (wire_x=-0.00262104, table_top_z=0.0)
@@ -215,6 +217,35 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
         'one_peg_one_bore': one_peg_one_bore,
         'slalom_three_guided': slalom_three_guided,
     }
+
+
+def random_routing_micro_board(seed: int, *, fixture_count: int) -> RoutingBoardSpec:
+    """Sample supported fixture poses around a tested tabletop setup.
+
+    The canonical name selects the expert's motion family. The seed and the
+    full serialized board geometry identify the individual arrangement.
+    """
+    if fixture_count not in (1, 2):
+        raise ValueError('routing micro boards require one bore, optionally with one peg')
+    generator = np.random.default_rng(seed)
+    family = ('horizontal_single_bore', 'one_peg_one_bore')[fixture_count - 1]
+    base = preset_routing_boards()[family]
+    slot = base.bores[0]
+    bore_position = np.asarray(slot.bore.center_m) + generator.uniform(
+        (-0.008, -0.012, -0.006), (0.008, 0.012, 0.006),
+    )
+    angle = np.deg2rad(generator.uniform(0.0, 25.0))
+    azimuth = generator.uniform(-0.4, 0.4)
+    bore_axis = (math.sin(angle) * math.sin(azimuth), math.cos(angle), math.sin(angle) * math.cos(azimuth))
+    bore = replace(slot.bore, center_m=tuple(map(float, bore_position)), axis_xyz=bore_axis)
+    pegs = base.pegs
+    if pegs:
+        peg = pegs[0]
+        delta = generator.uniform((-0.006, -0.012, -0.006), (0.006, 0.012, 0.006))
+        position = tuple(map(float, np.asarray(peg.center_m) + delta))
+        # Preserve the face of the peg that mates to the supporting plate.
+        pegs = (replace(peg, center_m=position, half_length_m=float(peg.half_length_m + delta[0])),)
+    return replace(base, pegs=pegs, bores=(replace(slot, bore=bore),))
 
 
 def author_routing_fixtures_usd(stage, env_prefix: str, fixtures_cfg: dict, origin, table_material_cfg: dict) -> list[str]:
@@ -460,19 +491,32 @@ def build_routing_task_bundle(
     *,
     root: Path = PROJECT_ROOT,
     wire_length_m: float = 1.0,
-    wire_radius_m: float = 0.005,
+    wire_radius_m: float = ROUTING_WIRE_RADIUS_M,
     wire_ei_n_m2: float = 0.009,
-    linear_density_kg_m: float = 0.05497787143782138,
+    linear_density_kg_m: float | None = None,
     node_count: int = ROUTING_NODE_COUNT,
     start_mode: str = 'airborne',
     routing_cfg: dict | None = None,
 ) -> tuple[SimpleNamespace, dict, dict]:
-    """Assemble versioned, support-free routing archive + reset + fixture metadata for Isaac."""
+    """Assemble a support-free routing bundle for Isaac.
+
+    Unless supplied explicitly, line density follows the cross-sectional area at
+    the nominal material density. The solver takes EA and EI independently.
+    """
     from dh116.env.contracts import expand
     from dh116.env.scene import BUILDER_OFFSET_M, load_task_scene, prepare_reset_state
 
     if start_mode not in ('airborne', 'tabletop'):
         raise ValueError('start_mode must be airborne or tabletop')
+    if any(not math.isfinite(value) or value <= 0.0 for value in (wire_length_m, wire_radius_m, wire_ei_n_m2)):
+        raise ValueError('wire length, radius and EI must be finite and positive')
+    if node_count < 3:
+        raise ValueError('at least three routing nodes are required')
+    cross_section_m2 = math.pi * wire_radius_m**2
+    if linear_density_kg_m is None:
+        linear_density_kg_m = ROUTING_WIRE_MATERIAL_DENSITY_KG_M3 * cross_section_m2
+    if not math.isfinite(linear_density_kg_m) or linear_density_kg_m <= 0.0:
+        raise ValueError('wire line density must be finite and positive')
     if routing_cfg is None:
         routing_cfg = json.loads((Path(root) / 'configs/tasks/routing.json').read_text(encoding='utf-8'))
 
@@ -693,6 +737,8 @@ def build_routing_task_bundle(
         scene_inputs['author_layout'],
         wire_points=rod_nodes.copy(),
         wire_center=rod_nodes[len(rod_nodes) // 2].copy(),
+        wire_length_m=float(wire_length_m),
+        wire_radius_m=float(wire_radius_m),
         hand_roots={'left': layout_left, 'right': layout_right},
         active_joints={
             'left': np.asarray(left_active, dtype=np.float64),
@@ -702,8 +748,11 @@ def build_routing_task_bundle(
     scene_inputs['authored_seed'] = seed
     scene_inputs['authored_rod_nodes'] = rod_nodes.copy()
 
+    solver_nodes = rod_nodes.astype(np.float32)
+    rest_lengths = np.linalg.norm(np.diff(solver_nodes.astype(np.float64), axis=0), axis=1)
+    initial_centerline_length_m = float(rest_lengths.sum())
     new_reset = {
-        'rod_reset': {'node_positions': rod_nodes[None, :, :].astype(np.float32)},
+        'rod_reset': {'node_positions': solver_nodes[None, :, :]},
         'pad_poses_xyzw': pad_poses,
         'seed': seed,
         'kind': f'routing_{start_mode}',
@@ -728,6 +777,12 @@ def build_routing_task_bundle(
         'wire_radius_m': float(wire_radius_m),
         'wire_ei_n_m2': float(wire_ei_n_m2),
         'linear_density_kg_m': float(linear_density_kg_m),
+        'material_density_kg_m3': float(linear_density_kg_m / cross_section_m2),
+        'nominal_segment_spacing_m': float(wire_length_m / (node_count - 1)),
+        'initial_centerline_length_m': initial_centerline_length_m,
+        'initial_segment_spacing_min_m': float(rest_lengths.min()),
+        'initial_segment_spacing_max_m': float(rest_lengths.max()),
+        'initial_rod_mass_kg': float(linear_density_kg_m * initial_centerline_length_m),
         'total_sdf_meshes': len(entries),
         'active_fixture_slots': list(board_spec.active_slots),
         'unused_fixture_slots': list(board_spec.unused_slots),

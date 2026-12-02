@@ -851,6 +851,94 @@ def test_routing_tabletop_accepts_measured_power_when_right_unloads(horizontal_r
     np.testing.assert_array_equal(targets[0, [0, 1, 3, 4, 5]], captured[[0, 1, 3, 4, 5]])
 
 
+def test_routing_left_anchor_squeeze_tracks_force_after_the_committed_grasp(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import CLOSED_POWER_RAD, DT_CTRL, SingleLaneRoutingExpert, plan_board_route
+
+    _, _, pads, contacts, _ = horizontal_routing_handoff
+    board = preset_routing_boards()['one_peg_one_bore']
+    positions = np.stack([pads[side]['base_pos'] for side in ('left', 'right')])
+    poses = np.column_stack((positions, np.tile([1.0, 0.0, 0.0, 0.0], (2, 1))))
+    locked_q = np.array([1.24, 0.97, 1.212, 1.20, 1.12, 0.95])
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='tabletop', wire_length_m=1.0,
+        wire_radius_m=0.005, anchor_poses_wxyz=poses,
+        initial_q_active=np.stack((locked_q, np.zeros(6))), origin_xyz=np.zeros(3),
+        anchor_squeeze=True,
+    )
+    expert.left_hold_rad = locked_q.copy()
+    expert.left_hold_limit_rad = np.minimum(locked_q[1:] + 0.12, CLOSED_POWER_RAD[1:])
+    expert.rest_material_s = np.linspace(0.0, 1.0, 81)
+    wire = np.column_stack((0.20 + expert.rest_material_s, np.full(81, -0.32), np.full(81, 0.43)))
+    contacts.update(left_palm_n=0.25, left_digit_loads_n=(0.20, 0.0, 0.0, 0.0, 0.0),
+                    left_total_n=0.45, right_thumb_n=1.2, right_index_n=1.2)
+    expert._enter('whole_wire_lift', 0.0, pads)
+
+    def left_target(window):
+        return expert.step(window * DT_CTRL, wire, pads, contacts)[2][0].copy()
+
+    np.testing.assert_array_equal(left_target(0), locked_q)
+    expert.ledger.set_initial_anchors(0.45, 0.90)
+    contacts['table_n'] = 0.10
+    np.testing.assert_array_equal(left_target(1), locked_q)
+
+    contacts.update(table_n=0.0, left_total_n=5.0)
+    np.testing.assert_array_equal(left_target(2), locked_q)
+
+    contacts['left_total_n'] = 4.90
+    first = left_target(3)
+    assert 0.0 < first[5] - locked_q[5] < 0.003
+    contacts['left_total_n'] = 0.45
+    goals = [first]
+    for window in range(4, 54):
+        if window == 12:
+            expert._enter('route_peg', window * DT_CTRL, pads)
+        elif window == 22:
+            expert.subgoal_idx += 1
+            expert._enter('thread_send', window * DT_CTRL, pads)
+        goals.append(left_target(window))
+    steps = np.diff(goals, axis=0)
+    assert np.all(steps >= 0.0)
+    assert np.max(steps) <= 0.003 + 1e-12
+    np.testing.assert_array_equal(goals[-1][:2], locked_q[:2])
+    np.testing.assert_array_equal(goals[-1][2:], expert.left_hold_limit_rad[1:])
+
+    squeeze = expert.summary()['left_anchor_squeeze']
+    assert squeeze['enabled']
+    assert squeeze['updates'] > 1
+    assert squeeze['first_update']['stage'] == 'whole_wire_lift'
+    assert squeeze['max_force_before_update_n'] == pytest.approx(4.90)
+    np.testing.assert_array_equal(squeeze['final_left_hold_rad'], goals[-1])
+
+
+def test_routing_left_anchor_audits_material_projection_independently_of_contact_centroid(
+    horizontal_routing_handoff,
+):
+    import numpy as np
+
+    from dh116.rl.routing import DT_CTRL
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.rest_material_s = np.linspace(0.0, 1.0, len(wire))
+    expert._enter('whole_wire_lift', 0.0, pads)
+    expert.step(0.0, wire, pads, contacts)
+    contacts['left_station_m'] = 0.48
+    expert.step(DT_CTRL, wire, pads, contacts)
+    assert expert.summary()['left_anchor_first_slip_exceedance'] is None
+
+    expert.step(2 * DT_CTRL, wire + 0.009 * bore.frame[:, 1], pads, contacts)
+    report = expert.summary()
+    slip = report['left_anchor_first_slip_exceedance']
+    assert report['left_anchor_slip_exceeded']
+    assert slip['stage'] == 'whole_wire_lift'
+    assert slip['slip_mm'] == pytest.approx(9.0 / 0.985)
+    assert slip['contact_centroid_station_m'] == pytest.approx(0.48)
+    assert slip['reference_station_m'] == pytest.approx(0.45)
+    assert slip['projected_material_station_m'] == pytest.approx(0.45 - 0.009 / 0.985)
+
+
 def test_routing_tabletop_lift_preserves_the_reacquired_pinch(horizontal_routing_handoff):
     import numpy as np
 
@@ -1385,12 +1473,12 @@ def test_routing_up30_delays_the_palm_relief_until_both_jaws_unload(horizontal_r
     }
     expert.bypass_fixtures = ({},)
     poses = np.zeros((0, 7))
-    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: -0.001)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda meshes, poses, fixtures, offset, table_z: -0.001)
     positions, _, _ = expert.step(0.94, wire, pads, contacts, right_mesh_poses=poses)
     np.testing.assert_allclose(positions[1], wrist, atol=1e-12)
     assert expert.bypass_normal_stroke is None
 
-    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda meshes, poses, fixtures, offset, table_z: 0.002)
     expert.step(0.96, wire, pads, contacts, right_mesh_poses=poses)
     positions, _, _ = expert.step(1.27, wire, pads, contacts, right_mesh_poses=poses)
     np.testing.assert_allclose(positions[1], wrist + [0.0, 0.0, 0.010], atol=1e-12)
@@ -1421,9 +1509,13 @@ def test_routing_peg_bypass_opens_thumb_before_total_unload(horizontal_routing_h
     wire = np.asarray(bore.center_m) + np.linspace(-0.955, 0.045, 81)[:, None] * bore.frame[:, 1]
     expert._enter('thread_bypass', 0.0, pads)
     contacts.update(right_thumb_n=0.20, right_index_n=0.0, right_other_n=0.20)
+    measured_q = np.array([0.45, 0.20, 0.19, 1.15, 1.15, 1.15])
+    pads['right']['active_q_rad'] = measured_q.copy()
+    expert.cmd_q[1] = measured_q
     _, _, q = expert.step(0.35, wire, pads, contacts)
-    assert q[1, 0] > routing.OPEN_PINCH_RAD[0]
-    assert q[1, 2] < 0.20
+    assert q[1, 0] == pytest.approx(measured_q[0] + 0.035)
+    assert q[1, 1] == pytest.approx(measured_q[1] - 0.035)
+    np.testing.assert_array_equal(q[1, 2:], measured_q[2:])
     assert expert.bypass_unclamped_s is None
 
     contacts['right_thumb_normal_on_wire_world'] = [-0.6, -0.8, 0.0]
@@ -1434,14 +1526,14 @@ def test_routing_peg_bypass_opens_thumb_before_total_unload(horizontal_routing_h
     expert.bypass_fixtures = ({},)
     poses = np.zeros((0, 7))
     pads['right']['active_q_rad'] = np.array([0.62, 0.015, 0.25, 1.15, 1.15, 1.15])
-    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda meshes, poses, fixtures, offset, table_z: 0.002)
     expert.step(0.60, wire, pads, contacts, right_mesh_poses=poses)
     assert expert.bypass_normal_stroke is None
     pads['right']['active_q_rad'][2] = 0.17
-    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: -0.001)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda meshes, poses, fixtures, offset, table_z: -0.001)
     expert.step(0.70, wire, pads, contacts, right_mesh_poses=poses)
     assert expert.bypass_normal_stroke is None
-    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda meshes, poses, fixtures, offset, table_z: 0.002)
     expert.step(0.75, wire, pads, contacts, right_mesh_poses=poses)
     offset = np.asarray(expert.bypass_normal_stroke['offset_m'])
     assert np.linalg.norm(offset) == pytest.approx(0.010)
@@ -1459,7 +1551,9 @@ def test_routing_peg_bypass_opens_thumb_before_total_unload(horizontal_routing_h
     assert len(followups) == 3
     assert followups[2]['clearance_m'] == pytest.approx(0.002)
     expert.step(2.20, wire, pads, contacts, right_mesh_poses=poses)
-    assert len(followups) == 3
+    assert len(followups) == 4
+    expert.step(2.55, wire, pads, contacts, right_mesh_poses=poses)
+    assert len(followups) == 4
     assert expert.bypass_unclamped_s is None
 
 
@@ -1605,3 +1699,198 @@ def test_routing_lowers_peg_transfer_without_retracting_the_right_grip(horizonta
     for k in range(448, 692):
         expert.step(10.0 + k / 60.0, wire, pads, contacts)
     assert expert.recovery_attempts[0]['sim_time_s'] == pytest.approx(21.5)
+
+
+
+def test_routing_stereo_control_leaves_truth_for_audit_and_rejects_incomplete_estimates():
+    from types import SimpleNamespace
+    import numpy as np
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing import _routing_control_source
+
+    truth = np.column_stack((np.zeros(81), np.linspace(-0.5, 0.5, 81), np.full(81, 0.4)))
+    observed = truth + np.array([0.002, 0.0, 0.01])
+    nominal_bores = {'bore_0': BoreSpec((0.5, 0.4, 0.6))}
+    measured_bores = {'bore_0': BoreSpec((0.5, 0.4, 0.603))}
+    candidate = SimpleNamespace(wire_nodes_m=observed, bores=measured_bores, tip_m=observed[-1])
+    args = (candidate, len(truth), nominal_bores)
+    assert _routing_control_source('stereo_audit', *args, stage='thread_send') == (None, None, None, 'ground_truth')
+    nodes, bores, tip, source = _routing_control_source('stereo_closed_loop', *args, stage='thread_send')
+    assert nodes is observed and bores is measured_bores and tip is None and source == 'stereo'
+
+    candidate.wire_nodes_m = observed[:-1]
+    nodes, bores, tip, source = _routing_control_source('stereo_closed_loop', *args, stage='thread_send')
+    assert nodes is None and bores is measured_bores and tip is candidate.tip_m and source == 'stereo_partial'
+    candidate.bores = {}
+    assert _routing_control_source('stereo_closed_loop', *args, stage='pickup_descend') == (
+        None, None, None, 'ground_truth_fallback',
+    )
+
+def test_bypass_release_freezes_motion_on_tip_rollback_and_cancels_for_lost_anchor():
+    from dh116.rl.routing_bypass import BypassReleaseController
+    from dh116.rl.routing_state import BypassPhase
+
+    controller = BypassReleaseController()
+    controller.reset(exposed_m=0.030)
+    inputs = dict(left_force_n=0.15, exposed_m=0.030, threaded=True, fingers_ready=False)
+    decision = controller.advance(age_s=0.10, **inputs)
+    assert decision.phase is BypassPhase.FINGER_UNLOAD
+    inputs['fingers_ready'] = True
+    decision = controller.advance(age_s=0.20, **inputs)
+    assert decision.phase is BypassPhase.PALM_RELEASE
+    inputs['exposed_m'] = 0.026
+    decision = controller.advance(age_s=0.30, **inputs)
+    assert decision.hold_motion and decision.motion_age_s == pytest.approx(0.20)
+    assert not controller.begin_retreat(clearance_m=0.001, right_load_n=0.0)
+    inputs['exposed_m'] = 0.029
+    decision = controller.advance(age_s=0.40, **inputs)
+    assert not decision.hold_motion and decision.motion_age_s == pytest.approx(0.20)
+    decision = controller.advance(age_s=0.50, **inputs)
+    assert decision.motion_age_s == pytest.approx(0.30)
+    inputs['left_force_n'] = 0.099
+    decision = controller.advance(age_s=0.51, **inputs)
+    assert decision.canceled and decision.hold_motion
+    inputs['left_force_n'] = 0.15
+    assert controller.advance(age_s=0.52, **inputs).phase is BypassPhase.CANCELED
+
+
+def test_bypass_release_retreat_requires_full_unload_and_positive_clearance():
+    from dh116.rl.routing_bypass import BypassReleaseController
+    from dh116.rl.routing_state import BypassPhase
+
+    controller = BypassReleaseController()
+    assert not controller.begin_retreat(clearance_m=0.001, right_load_n=0.0)
+    assert not controller.begin_regrasp()
+    controller.advance(age_s=0.20, left_force_n=0.15, exposed_m=0.030, threaded=True, fingers_ready=True)
+    assert not controller.begin_retreat(clearance_m=0.001, right_load_n=0.015)
+    assert not controller.begin_retreat(clearance_m=0.0, right_load_n=0.0149)
+    assert not controller.begin_retreat(clearance_m=float('nan'), right_load_n=0.0149)
+    assert controller.begin_retreat(clearance_m=0.001, right_load_n=0.0149)
+    assert controller.phase is BypassPhase.COLLISION_FREE_RETREAT
+    controller.advance(age_s=1.20, left_force_n=0.15, exposed_m=0.030, threaded=True, fingers_ready=True)
+    assert controller.begin_regrasp()
+    assert controller.phase is BypassPhase.REGRASP_READY
+    assert controller.snapshot()['phase_events_s'] == {
+        'finger_unload': 0.0, 'palm_release': 0.20, 'collision_free_retreat': 0.20, 'regrasp_ready': 1.20,
+    }
+
+
+def test_bypass_palm_release_preserves_measured_separation_with_loaded_thumb():
+    import numpy as np
+
+    from dh116.rl.routing_bypass import BypassReleaseController
+
+    controller = BypassReleaseController()
+    controller.advance(age_s=0.35, left_force_n=0.15, exposed_m=0.030, threaded=True, fingers_ready=True)
+    residual = dict(mesh='right.base_link', normal_on_wire_world=[0.0, 0.0, -1.0])
+    thumb = np.array([-0.6, -0.8, 0.0])
+    motion = controller.select_palm_motion(
+        residual=residual, thumb_normal=thumb, fingers_unloaded=False, clearance=lambda offset: 0.002,
+    )
+    offset = np.asarray(motion['offset_m'])
+    assert offset[2] > 0.009
+    assert offset @ thumb < 0.0
+    assert motion['clearance_m'] == pytest.approx(0.002)
+    assert controller.select_palm_motion(
+        residual=residual, thumb_normal=None, fingers_unloaded=True, clearance=lambda offset: 0.0,
+    ) is None
+
+
+def test_bypass_regrasp_requires_two_loaded_digits_at_the_same_material_anchor():
+    from dh116.rl.routing_bypass import new_contact_station
+
+    inputs = dict(thumb_force_n=0.08, index_force_n=0.08, thumb_station_m=0.90, index_station_m=0.92)
+    assert new_contact_station(**inputs) == pytest.approx(0.91)
+    assert new_contact_station(**dict(inputs, index_station_m=0.94)) is None
+    assert new_contact_station(**dict(inputs, index_force_n=0.079)) is None
+    assert new_contact_station(**dict(inputs, index_station_m=None)) is None
+
+
+def test_bypass_contact_modes_use_measured_fingers_palm_and_fixture_snag():
+    from dh116.rl.routing_state import ContactMode, ContactState
+
+    contacts = dict(
+        right_thumb_n=0.0, right_index_n=0.0, right_other_n=0.20,
+        right_palm_n=0.20, right_digit_loads_n=(0.0, 0.0, 0.0, 0.0, 0.0),
+        left_total_n=5.0,
+    )
+    state = ContactState.from_contacts(contacts)
+    assert state.mode is ContactMode.PALM_RESIDUAL
+    assert state.right_load_n == pytest.approx(0.20)
+    assert state.left_force_n == pytest.approx(5.0)
+    assert ContactState.from_contacts(contacts, fixture_blocked=True).mode is ContactMode.FIXTURE_SNAG
+    contacts.update(right_other_n=0.22, right_digit_loads_n=(0.0, 0.0, 0.02, 0.0, 0.0))
+    assert ContactState.from_contacts(contacts).mode is ContactMode.FINGER_RESIDUAL
+    contacts.update(right_other_n=0.014, right_palm_n=0.0, right_digit_loads_n=(0.0, 0.0, 0.014, 0.0, 0.0))
+    assert ContactState.from_contacts(contacts).mode is ContactMode.UNLOADED
+
+def test_routing_contact_separation_keeps_retreat_clearance_strict():
+    import numpy as np
+    from dh116.rl.routing import _bypass_wire_clearance
+
+    spacing = 0.001
+    axes = np.arange(-0.02, 0.0201, spacing)
+    xyz = np.stack(np.meshgrid(axes, axes, axes, indexing='ij'), axis=-1)
+    mesh = {'values': np.linalg.norm(xyz, axis=-1) - 0.006,
+            'origin': np.full(3, -0.02), 'spacing': spacing}
+    pose = np.array([0., 0., 0., 1., 0., 0., 0.])
+    nodes = np.array([[0.007, 0., -0.003], [0.007, 0., 0.003]])
+    offsets = np.array([[-0.006, 0., 0.], [0.004, 0., 0.]])
+    strict = _bypass_wire_clearance(nodes, 0.002, (mesh,), (pose,), offsets)
+    separating = _bypass_wire_clearance(nodes, 0.002, (mesh,), (pose,), offsets, separating=True)
+    assert (strict < 0.0).all()
+    assert separating[0] > 0.004
+    assert np.isneginf(separating[1])
+
+
+@pytest.mark.parametrize("fixture_count", [1, 2])
+def test_routing_micro_board_seed_controls_supported_fixture_poses(fixture_count):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards, random_routing_micro_board
+
+    boards = [random_routing_micro_board(seed, fixture_count=fixture_count) for seed in range(8)]
+    expected = preset_routing_boards()[boards[0].name]
+    assert boards[0] == random_routing_micro_board(0, fixture_count=fixture_count)
+    assert len(set(boards)) == len(boards)
+    for board in boards:
+        assert board.active_slots == expected.active_slots
+        assert len(board.pegs) + len(board.bores) == fixture_count
+        bore = board.bores[0].bore
+        baseline_bore = expected.bores[0].bore
+        assert np.linalg.norm(np.asarray(bore.center_m) - baseline_bore.center_m) <= 0.016
+        assert np.linalg.norm(bore.axis_xyz) == pytest.approx(1.)
+        assert bore.axis_xyz[1] >= np.cos(np.deg2rad(25.))
+        assert bore.inner_radius_m == baseline_bore.inner_radius_m
+        for peg in board.pegs:
+            assert peg.center_m[0] - peg.half_length_m == pytest.approx(bore.board_front_x_m)
+            assert peg.pass_side == "above"
+
+
+def test_kit_post_close_camera_diagnostics_do_not_grant_native_qualification(tmp_path):
+    from hashlib import sha256
+    import json
+
+    from scripts.evaluate_routing import read_evaluation_attempt
+
+    native = tmp_path / "native"
+    native.mkdir()
+    attempt = tmp_path / "attempt.json"
+    attempt.write_text(json.dumps({"routing_policy": "stereo"}))
+    (tmp_path / "process_exit.json").write_text(json.dumps({"returncode": -11}))
+    (native / "app_close_returned.json").write_text(json.dumps({"app_close_returned": True}))
+    (native / "source_freeze_audit.json").write_text(json.dumps({
+        "admissible": True, "drift": [], "attempt_sha256": sha256(attempt.read_bytes()).hexdigest(),
+    }))
+    (native / "result.json").write_text(json.dumps({
+        "failure": None, "close_mode": "normal", "lifetime_released_before_close": True, "ppo_updates": 0,
+        "acquisition": {
+            "lane_episodes": [{"physical_task_completed": True, "success": True, "final_stage": "thread_pull"}],
+            "routing_skills": {"learned_actions": 12},
+        },
+    }))
+    row = read_evaluation_attempt(tmp_path)
+    assert row["status"] == "process_failed"
+    assert row["provisional_observations"]["physical_completed"] == 1
+    assert row["provisional_observations"]["skills"]["learned_actions"] == 12
+    assert row["verified_episodes"] == row["strict_successes"] == row["physical_completed"] == 0

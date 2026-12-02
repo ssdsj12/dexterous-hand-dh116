@@ -439,6 +439,13 @@ class TensorRodOwner:
             self._failed = True
             raise ValueError('actual shared solver boundary changed or failed')
 
+    def snapshot_clock(self, *, physics_step):
+        """Read the owned rod clock at this SDK boundary without consuming reactions."""
+        self._healthy()
+        if physics_step != self.physics_step:
+            raise ValueError('SDK snapshot differs from the current rod boundary')
+        return self._time, self.ticks
+
     def advance(self, *, physics_step):
         try:
             self._healthy()

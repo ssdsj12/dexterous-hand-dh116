@@ -1,5 +1,13 @@
 # Changelog
 
+## Routing perception, material trials and skill learning — R16
+
+- Register stereo diagnostics, 14 naturally exiting specification trials, 14 controlled identification lanes, and the three-peg/two-bore failure boundary.
+- Record the segmented bypass, left-anchor material drift, and conservative 480 Hz space-time sweep. The earlier 28/30 peg-and-bore motions give 0/30 under the added 8 mm slip audit.
+- Train the constant-velocity residual Cosserat-FGN and benchmark causal action chunks. Cold training improves H5/H10 tip error with regressions in H1, whole-line geometry and finger residual risk. The validation-selected warm-start position gains are zero.
+- Evaluate local-frame BC, online DAgger, rolling H8 DAgger, DDIM with physical ranking and a stereo actor under native expert supervision. All 48 camera-free episodes exit naturally with zero qualifying completions. All six stereo sessions produce diagnostic observations and exit with Kit SIGSEGV after app close.
+- Pass 391 CPU/CUDA tests. The original horizontal tabletop expert passes 2/2 on 81 nodes with natural exit 0.
+
 ## Native flexible-wire routing
 
 - Anchor the 81-node tabletop pinch to measured material and register the continuous palm target to the initial wire. Allow one additional clearance-checked release stroke while retaining the 0.015 N full-hand unload gate.

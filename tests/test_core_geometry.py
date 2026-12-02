@@ -482,3 +482,85 @@ def test_board_sdf_does_not_load_default_native_backend(monkeypatch):
     monkeypatch.setattr(routing, 'load_verified_ropesim', forbidden, raising=False)
     grid = routing._bake_board_sdf((0.02, 0.02, 0.02))
     assert grid['values'].ndim == 3 and np.isfinite(grid['values']).all()
+
+
+
+@pytest.mark.parametrize(('length', 'radius', 'ei'), [
+    (1.00, 0.0050, 0.009),
+    (0.90, 0.0050, 0.009),
+    (1.15, 0.0050, 0.009),
+    (1.00, 0.0045, 0.009),
+    (1.00, 0.0055, 0.009),
+    (1.00, 0.0050, 0.005),
+    (1.00, 0.0050, 0.015),
+])
+def test_tabletop_routing_cable_spec_reaches_physics_and_fixture_clearance(length, radius, ei):
+    from dh116.env.routing import build_routing_task_bundle, preset_routing_boards
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    archive, reset, meta = build_routing_task_bundle(
+        board, start_mode='tabletop',
+        wire_length_m=length, wire_radius_m=radius, wire_ei_n_m2=ei,
+    )
+    rod = archive.mesh_plan['cfg']['rod']
+    nodes = reset['rod_reset']['node_positions'][0].astype(np.float64)
+    spacing = np.linalg.norm(np.diff(nodes, axis=0), axis=1)
+    density = 700.0 * np.pi * radius**2
+    assert nodes.shape == (81, 3)
+    np.testing.assert_allclose(spacing, length / 80, rtol=0.0, atol=1e-7)
+    np.testing.assert_allclose(nodes[:, 2] - radius, 0.3005, rtol=0.0, atol=1e-7)
+    assert rod['linear_density_kg_m'] == pytest.approx(density)
+    assert rod['radius_m'] == radius
+    assert rod['bend_stiffness_n_m2'] == ei
+    assert meta['nominal_segment_spacing_m'] == pytest.approx(length / 80)
+    assert meta['initial_centerline_length_m'] == pytest.approx(length, abs=1e-7)
+    assert meta['initial_rod_mass_kg'] == pytest.approx(density * length)
+    assert meta['material_density_kg_m3'] == pytest.approx(700.0)
+    assert archive.scene_inputs['author_layout']['wire_radius_m'] == radius
+
+    clearance = meta['bore_clearance_audits']['bore_0']
+    assert clearance['wire_radius_m'] == radius
+    assert clearance['single_side_radial_clearance_mm'] == pytest.approx(1000 * (0.008 - radius), abs=0.001)
+    assert meta['fixture_sdf_sha256']['bore_0'] == '44b3700609c9655b50eb0c2006ca20ff24914a25ddea4a17396c507dca90d61a'
+
+
+def test_bore_continuous_segment_detects_penetration_between_uniform_samples():
+    from dh116.physics.bore import BoreSpec, sweep_segments_against_bore
+
+    bore = BoreSpec(center_m=(0.0, 0.0, 0.0))
+    nodes = np.array([[0.003155, -0.1015625, 0.0], [0.003155, 0.0984375, 0.0]])
+    result = sweep_segments_against_bore(nodes, bore)
+
+    assert result['node_only_max_penetration_m'] == 0.0
+    assert result['segment_sweep_max_penetration_m'] < 0.00015
+    # At y=0 the nearest wall is the 8 mm throat.
+    assert result['segment_sweep_max_penetration_upper_bound_m'] >= 0.000155 - 1e-15
+
+
+def test_bore_continuous_sweep_certifies_clear_segment_near_chamfer():
+    from dh116.physics.bore import BoreSpec, certify_bore_sweep
+
+    bore = BoreSpec(center_m=(0.0, 0.0, 0.0))
+    nodes = np.array([[0.0032, -0.0019, -0.0002], [0.0032, -0.0019, 0.0002]])
+    result = certify_bore_sweep(nodes, bore)
+
+    # The radial throat bound alone is above the 0.15 mm limit here.
+    assert 0.0 < result['sampled_max_penetration_m'] <= result['max_penetration_upper_bound_m'] <= 0.00015
+
+
+def test_bore_swept_time_detects_interior_collision_between_sdk_frames():
+    from dh116.physics.bore import BoreSpec, certify_bore_sweep
+
+    bore = BoreSpec(center_m=(0.13, -0.17, 0.43), axis_xyz=(1.0, -1.0, 2.0))
+    local_previous = np.array([[0.004, -0.020, -0.025], [0.004, -0.020, 0.025]])
+    local_current = local_previous + np.array([[0.0, 0.080, 0.002], [0.0, 0.060, -0.002]])
+    previous = local_previous @ bore.frame.T + bore.center_m
+    current = local_current @ bore.frame.T + bore.center_m
+
+    for clear in (previous, (previous + current) / 2, current):
+        assert certify_bore_sweep(clear, bore)['max_penetration_upper_bound_m'] == 0.0
+
+    swept = certify_bore_sweep(current, bore, previous_nodes_world=previous)
+    assert 0.00015 < swept['sampled_max_penetration_m'] <= 0.007 + 1e-15
+    # The segment passes through the solid shell at the half-thickness plane.
+    assert swept['max_penetration_upper_bound_m'] == pytest.approx(0.007, abs=1e-9)

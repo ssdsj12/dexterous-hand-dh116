@@ -591,3 +591,132 @@ def test_colour_anchor_fallback_keeps_baseline_and_requires_both_rgb_views():
     assert fused['depth_m'][0, 1, 8] == pytest.approx(0.8)
     assert not fused['valid'][0, 1, 9]
     assert torch.equal(fused['candidate_mask'], roi)
+
+
+def _routing_stereo_calibration():
+    import numpy as np
+
+    from dh116.physics.vision import StereoCalibration
+
+    k = [[500.0, 0.0, 240.0], [0.0, 500.0, 160.0], [0.0, 0.0, 1.0]]
+    right = np.eye(4)
+    right[0, 3] = 0.08
+    return StereoCalibration(k, k, np.eye(4), right, 480, 320, 0.08)
+
+
+def _routing_rgb(calibration, *, wire=None, markers=None):
+    import cv2
+    import numpy as np
+
+    images = []
+    for transform in (calibration.T_world_left, calibration.T_world_right):
+        image = np.full((calibration.height, calibration.width, 3), 0.12, dtype=np.float32)
+
+        def project(points):
+            pose = transform.numpy()
+            optical = (np.asarray(points) - pose[:3, 3]) @ pose[:3, :3]
+            pixels = (optical / optical[:, 2:]) @ calibration.K_left.numpy().T
+            return np.round(16 * (pixels[:, :2] - 0.5)).astype(np.int32)
+
+        if wire is not None:
+            cv2.polylines(image, [project(wire)], False, (0.80, 0.35, 0.07), 5, shift=4)
+        if markers is not None:
+            for position, color in zip(project([point for point, _ in markers]), [color for _, color in markers]):
+                coverage = np.zeros(image.shape[:2], dtype=np.uint8)
+                cv2.circle(coverage, position, 22, 255, -1, lineType=cv2.LINE_AA, shift=4)
+                coverage = coverage[:, :, None] / 255.0
+                image[:] += coverage * (np.asarray(color) - image)
+        images.append(torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0))
+    return images
+
+
+def test_routing_stereo_matches_curved_wire_and_rejects_unilateral_evidence():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator, audit_routing_stereo
+
+    calibration = _routing_stereo_calibration()
+    x = np.linspace(-0.29, 0.29, 160)
+    truth = np.column_stack((x, 0.44 * x + 0.23 * x**2, 1.06 + 0.21 * x))
+    left, right = _routing_rgb(calibration, wire=truth)
+    estimator = RoutedStereoEstimator(calibration)
+    estimate, = estimator.estimate(left, right)
+    audit = audit_routing_stereo(estimate, wire_truth_m=truth)
+    assert estimate.wire.valid and estimate.wire.tip_valid
+    assert estimate.wire.visible_length_m == pytest.approx(np.linalg.norm(np.diff(truth, axis=0), axis=1).sum(), abs=0.04)
+    assert audit['wire']['tip_error_mm'] < 15
+    assert audit['wire']['tangent_error_deg'] < 12
+    assert audit['wire']['centerline_median_error_mm'] < 10
+    assert np.all(np.diff(estimate.wire.points_m[:, 0]) > 0)
+    missing, = estimator.estimate(left, torch.full_like(right, 0.12))
+    assert not missing.wire.valid and missing.wire.occluded and not missing.wire.tip_valid
+    assert not missing.wire.points_m.size
+
+
+def test_routing_stereo_flags_cropped_tip_and_retains_visible_centerline():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator
+
+    x = np.linspace(-0.23, 0.68, 180)
+    wire = np.column_stack((x, 0.37 * x, 1.1 + 0.05 * x))
+    calibration = _routing_stereo_calibration()
+    estimate, = RoutedStereoEstimator(calibration).estimate(*_routing_rgb(calibration, wire=wire))
+    assert estimate.wire.valid and estimate.wire.fov_clipped
+    assert not estimate.wire.tip_valid
+    assert estimate.wire.tip_m is None and estimate.wire.tip_tangent_xyz is None
+
+
+def test_routing_stereo_fits_bore_pose_and_distinguishes_adjacent_grid_cells():
+    import numpy as np
+
+    from dh116.physics.bore import BoreSpec
+    from dh116.physics.routing_perception import (
+        BORE_MARKER_COLORS,
+        BoreFitPrior,
+        RoutedStereoEstimator,
+        audit_routing_stereo,
+        bore_marker_centers,
+    )
+
+    calibration = _routing_stereo_calibration()
+    prior = BoreFitPrior(
+        'bore_0', grid_origin_m=(0.12, 0.0, 0.77),
+        grid_axes_xyz=((1, 0, 0), (0, 1, 0)), forward_hint_xyz=(0, 0, 1),
+    )
+    estimator = RoutedStereoEstimator(calibration, bore_priors=(prior,))
+    for cell, x in enumerate((0.1225, 0.1725)):
+        truth = BoreSpec((x, -0.004, 0.77), (0.2, -0.13, 1.0))
+        markers = list(zip(bore_marker_centers(truth), BORE_MARKER_COLORS))
+        estimate, = estimator.estimate(*_routing_rgb(calibration, markers=markers))
+        bore, = estimate.bores
+        audit = audit_routing_stereo(estimate, bore_truth_by_slot={'bore_0': truth})
+        assert bore.valid and bore.grid_cell == (cell, 0)
+        assert bore.confidence > 0
+        assert audit['bores']['bore_0']['center_error_mm'] < 7
+        assert audit['bores']['bore_0']['axis_error_deg'] < 7
+        assert abs(bore.center_m[0] - (prior.grid_origin_m[0] + cell * 0.05)) > 0.0005
+    hidden, = estimator.estimate(*_routing_rgb(calibration, markers=markers[:-1]))
+    assert not hidden.bores[0].valid and hidden.bores[0].center_m is None
+
+def test_routing_stereo_ignores_a_neighbor_outside_the_calibrated_work_volume():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator
+
+    calibration = _routing_stereo_calibration()
+    x = np.linspace(-0.29, 0.29, 160)
+    wire = np.column_stack((x, 0.44 * x + 0.23 * x**2, 1.06 + 0.21 * x))
+    neighbor = np.column_stack((x + 0.69, 0.78 + 0.45 * x, 2.2 + 0.10 * x))
+    images = _routing_rgb(calibration, wire=wire)
+    peer = _routing_rgb(calibration, wire=neighbor)
+    both = [torch.where(other[:, :1] > 0.50, other, image)
+            for image, other in zip(images, peer, strict=True)]
+    estimator = RoutedStereoEstimator(calibration, workspace_bounds_m=(
+        (-0.34, -0.20, 0.82), (0.34, 0.20, 1.28),
+    ))
+    isolated, = estimator.estimate(*images)
+    repeated, = estimator.estimate(*both)
+    assert isolated.wire.valid and isolated.wire.tip_valid
+    assert repeated.wire.reason == isolated.wire.reason
+    np.testing.assert_array_equal(repeated.wire.points_m, isolated.wire.points_m)

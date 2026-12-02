@@ -133,6 +133,9 @@ def test_read_once_selected_reset_preserves_peer_and_rebinds_only_selected_sourc
     peer = solver.p[1].clone()
     time = solver.time
     rod.reset_lanes((0,), episode_uids=('new-a',))
+    assert rod.snapshot_clock(physics_step=3) == (time, (0, 12))
+    with pytest.raises(ValueError, match='current rod boundary'):
+        rod.snapshot_clock(physics_step=2)
     packet = rod.consume(physics_step=4)
     assert solver.reads == 1 and solver.time == time and torch.equal(solver.p[1], peer)
     assert packet['source_solver_id'] == id(solver) and (packet['source_physics_step'], packet['applied_physics_step']) == (3, 4)
@@ -510,3 +513,193 @@ def test_power_finger_loops_require_wire_inside_the_closed_hand_on_its_own_side(
     bones[2, 0, :, :, 0] = bones[2, 0, :, :, 0].abs()
     hits = GraspContactReadout.power_finger_loops(nodes, bones, tips)
     assert hits.sum(-1).tolist() == [[2, 2], [0, 0], [0, 2]]
+
+
+
+def _self_weight_cantilever(*, length_m=0.32, gravity_length_m=0.17):
+    """Integrate the nonlinear tangent boundary-value problem in material arc."""
+    from scipy.integrate import cumulative_trapezoid, solve_bvp
+
+    arc = np.linspace(0.0, length_m, 61)
+
+    def equilibrium(s, state):
+        return np.vstack((state[1], -(length_m - s) * np.cos(state[0]) / gravity_length_m**3))
+
+    solution = solve_bvp(equilibrium, lambda a, b: np.array([a[0] + 0.12, b[1]]),
+                         arc, np.zeros((2, len(arc))), tol=1e-9)
+    assert solution.success
+    dense_arc = np.linspace(0.0, length_m, 1201)
+    angle = solution.sol(dense_arc)[0]
+    x = cumulative_trapezoid(np.cos(angle), dense_arc, initial=0.0)[::20]
+    down = cumulative_trapezoid(np.sin(angle), dense_arc, initial=0.0)[::20]
+    # World gravity points along -Y, and the bend plane is XY.
+    return np.column_stack((x + 0.35, 0.7 - down, np.full_like(x, 0.45)))
+
+
+def test_suspended_cantilever_identifies_gravity_length_and_rejects_unmodelled_loads():
+    from dh116.physics.routing_perception import estimate_gravity_length
+
+    nodes = _self_weight_cantilever()
+    speeds = np.zeros_like(nodes)
+    known = dict(gravity_world_m_s2=[0, -9.81, 0], rest_span_m=0.32,
+                 position_uncertainty_m=1e-5, boundary_verified=True)
+    fit = estimate_gravity_length(nodes, speeds, **known)
+    assert fit['valid'], fit
+    assert fit['gravity_length_m'] == pytest.approx(0.17, abs=0.0005)
+    assert abs(fit['gravity_length_m'] - 0.17) < fit['uncertainty_m'] < 0.01
+
+    speeds[30, 0] = 0.1
+    moving = estimate_gravity_length(nodes, speeds, **known)
+    assert moving['reason'] == 'not_quasi_static' and moving['gravity_length_m'] is None
+    speeds[:] = 0.0
+
+    warped = nodes.copy()
+    warped[22:40, 1] += 0.004 * np.sin(np.linspace(0.0, 2 * np.pi, 18))
+    bad = estimate_gravity_length(warped, speeds, **known)
+    assert not bad['valid'] and bad['gravity_length_m'] is None
+    unknown = estimate_gravity_length(nodes, speeds, **dict(known, boundary_verified=False))
+    assert unknown['reason'] == 'unverified_cantilever_boundary'
+    invalid = estimate_gravity_length(nodes * np.nan, speeds, **known)
+    assert not invalid['valid'] and invalid['uncertainty_m'] is None
+    overstretched = estimate_gravity_length(nodes, speeds, **dict(known, rest_span_m=0.3))
+    assert overstretched['reason'] == 'unsupported_axial_strain'
+
+
+def test_routing_overhang_requires_current_persistent_grasp_and_complete_clearance():
+    from dh116.physics.routing_perception import identify_suspended_overhang
+
+    overhang = _self_weight_cantilever()
+    last = overhang[:1] - [[0.32 / 60, 0.0, 0.0]]
+    nodes = np.concatenate((overhang[::-1], last))
+    velocities = np.zeros_like(nodes)
+    rest = np.full(len(nodes) - 1, 0.32 / 60)
+    rows = np.array([[step, 60, pad] for step in range(4) for pad in range(2)])
+    loads = np.full(len(rows), 0.1)
+    names = ('left.finger14_link', 'left.finger23_link', 'table')
+    known = dict(gravity_world_m_s2=[0, -9.81, 0], position_uncertainty_m=1e-5,
+                 rod_assumptions_verified=True, capture_complete=True, substeps=4,
+                 clearance_verified=True)
+    fit = identify_suspended_overhang(nodes, velocities, rest, rows, loads, names, **known)
+    assert fit['valid'], fit
+    assert fit['gravity_length_m'] == pytest.approx(0.17, abs=0.001)
+    assert fit['node_indices'][1] == 0
+    assert fit['support_meshes'] == list(names[:2])
+
+    with_table = np.vstack([rows, [3, 35, 2]])
+    invalid = identify_suspended_overhang(nodes, velocities, rest, with_table, np.r_[loads, 0.01], names, **known)
+    assert invalid['reason'] == 'no_verified_free_overhang'
+    incomplete = identify_suspended_overhang(nodes, velocities, rest, rows[:-2], loads[:-2], names, **known)
+    assert incomplete['reason'] == 'no_verified_free_overhang'
+    no_clearance = identify_suspended_overhang(nodes, velocities, rest, rows, loads, names,
+                                              **dict(known, clearance_verified=False))
+    assert no_clearance['reason'] == 'unverified_overhang_clearance'
+
+
+
+def test_diameter_identification_corrects_gap_bias_and_bounded_compression():
+    from dh116.physics.routing_perception import estimate_wire_diameter
+
+    # Independent light-load fixture: 13 mm cylinder, +0.4 mm gap offset,
+    # and 0.4 mm/N elastic compression of the complete fixture.
+    forces = np.array([[0.03, 0.03], [0.075, 0.075], [0.12, 0.12]])
+    points = np.array([[[0.24, 0.45, 0.65], [0.253388, 0.45, 0.65]],
+                       [[0.24, 0.45, 0.65], [0.253370, 0.45, 0.65]],
+                       [[0.24, 0.45, 0.65], [0.253352, 0.45, 0.65]]])
+    normals = np.repeat([[[1, 0, 0], [-1, 0, 0]]], len(points), axis=0)
+    tangents = np.repeat([[0, 1, 0]], len(points), axis=0)
+    known = dict(wire_tangents_world=tangents, max_light_force_n=0.15,
+                 gap_bias_m=0.0004, gap_bias_uncertainty_m=0.00002,
+                 surface_position_uncertainty_m=0.00001,
+                 max_compliance_m_per_n=0.00045, force_uncertainty_n=0.002)
+    fit = estimate_wire_diameter(points, normals, forces, **known)
+    assert fit['valid'], fit
+    assert abs(fit['diameter_m'] - 0.013) < fit['uncertainty_m'] < 0.00008
+
+    unloaded = forces.copy()
+    unloaded[0, 1] = 0.0
+    assert estimate_wire_diameter(points, normals, unloaded, **known)['reason'] == 'outside_light_force_band'
+    heavy = forces.copy()
+    heavy[1] = 0.3
+    assert estimate_wire_diameter(points, normals, heavy, **known)['reason'] == 'outside_light_force_band'
+    nonopposing = normals.copy()
+    nonopposing[1, 1] = [0, 0, 1]
+    assert estimate_wire_diameter(points, nonopposing, forces, **known)['reason'] == 'unsupported_pad_geometry'
+    inconsistent = points.copy()
+    inconsistent[1, 1, 0] += 0.001
+    fit = estimate_wire_diameter(inconsistent, normals, forces, **known)
+    assert fit['reason'] == 'inconsistent_calibrated_gaps' and fit['diameter_m'] is None
+    missing = estimate_wire_diameter(points, normals, forces,
+                                     **dict(known, max_compliance_m_per_n=None))
+    assert missing['reason'] == 'missing_or_invalid_pad_calibration'
+
+
+
+def test_native_pad_sampler_uses_surface_zero_sets_and_same_node_true_loads():
+    from dh116.physics.routing_perception import identify_opposed_pad_diameter
+
+    # Opposing planar SDFs with the zero set in the moving link frame.
+    # The wire solver radius and its reported contact point are absent.
+    axis = np.linspace(-0.01, 0.01, 21)
+    plane = np.broadcast_to(axis[:, None, None], (21, 5, 5)).copy()
+    names = ('right.finger14_link', 'right.finger23_link', 'table')
+    surfaces = {
+        name: (dict(origin=[-0.01, -0.002, -0.002], spacing=0.001, values=sign * plane),
+               [x, 0.45, 0.60, 1.0, 0.0, 0.0, 0.0])
+        for name, sign, x in zip(names[:2], (1.0, -1.0), (0.24, 0.25337))
+    }
+    nodes = np.array([[0.246, 0.44, 0.60], [0.246, 0.45, 0.60], [0.246, 0.46, 0.60]])
+    rows = np.array([[step, 1, i] for step in range(4) for i in range(2)])
+    normals = np.tile([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], (4, 1))
+    forces = np.full(len(rows), 0.075)
+    known = dict(capture_complete=True, substeps=4)
+    uncalibrated = identify_opposed_pad_diameter(nodes, rows, forces, normals, names, surfaces, **known)
+    assert uncalibrated['reason'] == 'missing_or_invalid_pad_calibration'
+    assert uncalibrated['surface_gap_m'] == pytest.approx(0.01337)
+    assert uncalibrated['diameter_m'] is None
+
+    calibration = dict(max_light_force_n=0.15, gap_bias_m=0.0004,
+                       gap_bias_uncertainty_m=0.00002, surface_position_uncertainty_m=0.00001,
+                       max_compliance_m_per_n=0.00045, force_uncertainty_n=0.002)
+    fit = identify_opposed_pad_diameter(nodes, rows, forces, normals, names, surfaces,
+                                       calibration=calibration, **known)
+    assert fit['valid'], fit
+    assert abs(fit['diameter_m'] - 0.013) < fit['uncertainty_m']
+    assert fit['node_index'] == 1 and fit['sdk_substep'] == 3
+    assert fit['normal_forces_n'] == [0.075, 0.075]
+
+    early_heavy_load = forces.copy()
+    early_heavy_load[0] = 0.3
+    overloaded = identify_opposed_pad_diameter(nodes, rows, early_heavy_load, normals, names, surfaces,
+                                               calibration=calibration, **known)
+    assert overloaded['reason'] == 'outside_light_force_band'
+
+    tilt = np.deg2rad(17)
+    tilted_normals = np.tile([[np.cos(tilt), np.sin(tilt), 0.0],
+                              [-np.cos(tilt), -np.sin(tilt), 0.0]], (4, 1))
+    mismatched_normals = identify_opposed_pad_diameter(nodes, rows, forces, tilted_normals, names, surfaces,
+                                                       calibration=calibration, **known)
+    assert mismatched_normals['reason'] == 'pad_surface_contact_normal_mismatch'
+
+    rows[-1, 1] = 2
+    mismatch = identify_opposed_pad_diameter(nodes, rows, forces, normals, names, surfaces,
+                                            calibration=calibration, **known)
+    assert mismatch['reason'] == 'no_persistent_same_station_pad_contact'
+
+
+def test_routing_anchor_distinguishes_rigid_motion_from_material_slip():
+    import numpy as np
+    from dh116.rl.routing import RoutingAnchorLedger
+
+    s = np.array([0., 0.012, 0.026, 0.041, 0.060])
+    nodes = np.column_stack((s, np.zeros((len(s), 2))))
+    ledger = RoutingAnchorLedger(env_id=0)
+    ledger.set_initial_anchors(0.026, 0.041)
+    p = np.array([0.026, 0., 0.])
+    rot = np.eye(3)
+    ledger.observe_left_material(nodes, s, p, rot, load_n=1.0)
+    translation = np.array([0.01, 0.02, 0.09])
+    ledger.observe_left_material(nodes + translation, s, p + translation, rot, load_n=1.0)
+    assert ledger.max_left_anchor_slip_m < 1e-12
+    ledger.observe_left_material(nodes + translation + [0.009, 0., 0.], s, p + translation, rot, load_n=1.0)
+    assert ledger.max_left_anchor_slip_m == pytest.approx(0.009)
+    assert ledger.left_anchor_slip_exceeded

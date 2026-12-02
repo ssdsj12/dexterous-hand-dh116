@@ -23,7 +23,11 @@ bash scripts/python.sh -B -m pytest -q tests
 | scripts/train_teacher.py | 无相机 Teacher PPO、控制窗验证、冻结 Actor 的原生双目回放 |
 | scripts/train_student.py | 封存数据的状态监督/BC，保留独立初态持出与准入 |
 | scripts/run_student.py | Actor-only双RGB部署推理 |
-| scripts/run_routing.py | 柔性线缆布线原生闭环专家运行与批量评测入口 |
+| scripts/run_routing.py | 柔性线缆布线原生运行、专家示教与策略执行 |
+| scripts/collect_routing_demos.py | 按完整条件分组封存原生控制窗与数据集 SHA-256 |
+| scripts/train_cosserat_fgn.py | 训练残差图模型并复核几何、风险与拓扑消融 |
+| scripts/train_routing_skills.py | 训练分技能 BC、DAgger、动作块、DDIM 和双目 Student |
+| scripts/evaluate_routing.py | 配对种子的技能原生评测与回执汇总 |
 
 构建使用vendor/ropesim和当前源码；build/scene_bundle保存真实SDF、完整凸包与独立的计划初态/实测Reset，不上传原始数据。新克隆需配置经过SHA核验的本地输入，不会自动伪造几何或监督。
 
@@ -197,6 +201,156 @@ git diff --check
 - **P4 感知与规格扩展**：对照真值与双目估计的孔心、孔轴和线缆中心线，逐项验证线长、直径与 EI 的变化，以及更复杂固定板的复现范围。
 - **P5 学习评测**：在线比较闭环专家和 Fixture-Aware PIGNN 修正，用已核验轨迹对照 Student 的 BC 与 BC＋DAgger，并分别在留出的治具和线材上评测。
 
+## P4 扩展与 P0/P1 原生安全验证
+
+### 双目、线材规格与标定
+
+双目链路在校准后的两个固定视角重建线缆中心线、可见线尖和治具局部坐标。孔盘候选通过平面与 50 mm 格位约束筛选。视场内中心线重建与能否可靠控制穿孔分别计量。
+
+| P4-A 运行 | 线中心线误差中位数 | 线尖误差中位数 | 孔心误差中位数 | 有效线尖帧 |
+| --- | ---: | ---: | ---: | ---: |
+| 水平单孔双目审计 | 2.77 mm | 12.68 mm | 5.03 mm | 52.1% |
+| 一柱一孔双目审计 | 2.29 mm | 13.58 mm | 4.32 mm | 44.8% |
+
+表中数据来自 R13 工作视场原生采集。两份审计在写出结果后均以 `SIGSEGV` 退出，登记为中间测量。双目闭环曾使用真值回退，其结果属于感知调试。独立的真值对照均自然退出且物理完成 2/2。
+
+P4-B 的 14 个原生控制组完成自然退场，夹持和穿孔成功率随规格变化。两路均为无支撑桌面起手。
+
+| 规格 | 水平单孔完成 | 一柱一孔完成 |
+| --- | ---: | ---: |
+| 标称 10 mm，1.00 m，EI=0.009 | 2/2 | 2/2 |
+| 直径 9 mm | 0/2 | 0/2 |
+| 直径 11 mm | 0/2 | 0/2 |
+| EI=0.005 N·m² | 2/2 | 0/2 |
+| EI=0.015 N·m² | 0/2 | 0/2 |
+| 长度 0.90 m | 1/2 | 0/2 |
+| 长度 1.15 m | 0/2 | 0/2 |
+
+受控标定治具在 14/14 路取得线径和重力特征长度 \(L_g\) 的估计。首个有效 \(L_g\) 候选最长等待 2.1 s，3 s 观测内最终估计最大误差 0.551%，线径误差最大 0.022%。完整布线试验的被动观测缺乏满足门槛的估计。受控标定成绩单独登记。
+
+### 多治具与原生安全
+
+| 工况 | 物理完成 | 加入 8 mm 左锚点审计后的严格通过 | 主要边界 |
+| --- | ---: | ---: | --- |
+| R14 一柱一孔同种子 ±2 mm | 28/30 | 0/30 | 滑移最大 26.589 mm，平均 10.448 mm |
+| R15 水平单孔默认夹持 | 2/2 | 2/2 | 滑移峰值 2.284 mm |
+| P4-C 三柱两孔桌面 | 0/2 | 0/2 | 代表性回执停在 `terminal_regrasp`，五件治具均为 0/2 |
+
+分层绕孔控制依次进行逐指卸载、掌面退离、净空撤离与出口重抓。R14 一柱一孔 28/30 物理完成的 Wilson 95% 区间为 78.68%–98.15%。480 Hz 时空扫掠的保守穿透上界为 0.149999980 mm。固定材料坐标支持区分左手内线缆滑移与接触力重心漂移，物理动作计数和严格资格分别登记。
+
+## P5 图预测与分技能学习
+
+### Cosserat-FGN 残差预测
+
+图模型以线缆静止材料坐标建立链边，连接左右手的接触观测和治具的距离场。共享的三层异构消息传递骨干输出四个集成头，预测线形、切向、滑移、露线、接触模式、拓扑事件和失败分布。位置预测用匀速外推叠加零初始化的三维残差。训练用线形、三维曲率、段长、弯曲和重力能量及净空约束监督残差。扭转标签缺失时屏蔽对应损失。
+
+模型接受当前单步命令和连续动作块。动作块第 \(h\) 步的预测只依赖已覆盖的命令前缀。真实留出帧上的 K8/H8 检查确认八条共享前四步命令的预测在 H4 前一致，此后线尖和失败概率随候选变化。双刚度留出检查点的前向 P50/P95 为 4.40/4.69 ms，计时从已上传输入开始。
+
+同一留出集的预测误差按 H1/H5/H10 依次列出。B/C 是 R15 的数据和材料特征消融，D 的冷启动和热启动为 R16 的两次训练。
+
+| 预测组 | 线尖 MAE，mm | 全线 MAE，mm |
+| --- | ---: | ---: |
+| A 匀速 | 0.065 / 0.730 / 2.115 | 0.037 / 0.448 / 1.339 |
+| B 数据 3D GNN | 0.125 / 1.175 / 2.754 | 0.087 / 0.683 / 1.648 |
+| C 去静止材料坐标 | 0.506 / 1.348 / 2.939 | 0.359 / 0.768 / 1.665 |
+| D R15 完整模型 | 0.447 / 1.387 / 2.852 | 0.323 / 0.801 / 1.733 |
+| D R16 残差，冷启动 | 0.628 / 1.152 / 2.555 | 0.557 / 0.984 / 1.856 |
+| D R16 残差，热启动 | 0.065 / 0.730 / 2.115 | 0.037 / 0.448 / 1.339 |
+
+| 完整模型 H10 | 指部残余力 AUROC / Brier | 锚点滑移 AUROC / Brier | 穿孔事件 F1 |
+| --- | ---: | ---: | ---: |
+| R15 | 0.992 / 0.0301 | 0.988 / 0.0153 | 0.346 |
+| R16 冷启动 | 0.727 / 0.2338 | 0.991 / 0.0105 | 0.031 |
+| R16 热启动 | 0.992 / 0.0301 | 0.988 / 0.0153 | 0.346 |
+
+冷启动的 H5/H10 线尖误差下降，H1、全线误差和部分风险指标退化。热启动保留了原风险头性能，验证集在所有单命令预测步长上选择零位置增益。单命令集成位置方差同时归零。闭环 DDIM 使用具备非零位置不确定度、训练排除 EI=0.005 和 0.015 的冷启动权重。
+
+### 局部技能与视觉 Student
+
+高层专家调度 `thread_send`、`thread_bypass`、`thread_receive` 和 `thread_pull`。活跃治具的中心和孔轴定义局部原点及 +Y，重力确定竖直参考。控制接口保持 24D。腕部平移按局部坐标旋回世界系，关节及腕座内部坐标保持原有含义。原生评测只允许学习策略提交安全门控后的右腕径向修正，由专家保持其他控制分量。
+
+| 组别 | 学习与执行方式 |
+| --- | --- |
+| BC | 用局部状态监督单窗动作 |
+| BC+DAgger | 在 BC 的实际在线访问状态上重算专家标签，再与示教合并 |
+| Recovery-Aware Action-Chunked DAgger | 学习 H8 动作块，在线滚动执行，遇到风险触发重新规划或专家恢复 |
+| DDIM + Cosserat-FGN | 四步去噪并行采样 8 条 H8 局部动作，按预测形态、净空、失败风险和方差打分，首步再经原生几何守卫 |
+| Stereo Student | 输入同拍双目 RGB、标定、本体状态、子目标和从图像得到的线缆特征。仿真接触只用于训练标签与独立的原生监督 |
+
+随机微场景以独立种子采样一孔或一柱一孔的位置及 0°–25° 的孔轴倾角。训练板种子 17011、17012，留出板 17701、17702。按完整工况拆分训练与测试。材料留出使用 EI=0.005 和 0.015 N·m²。恢复组在送线阶段满足接触条件后注入有界腕部扰动，实际执行扰动的控制窗数随回执记录。
+
+
+### R16 配对试验与失败边界
+
+81 节点，双手已夹持的空中起始，六个工况各两路，物理 GPU 0、2。每格依次报告物理完成和严格通过。严格资格要求实际穿拉、连续保持、原生时空扫掠、左锚点滑移及自然退出全部通过。双目退出异常列在诊断计数。
+
+| 条件 | BC | BC+DAgger | H8 Recovery DAgger | DDIM + FGN | 双目 Student |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 分布内水平孔 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+| 未见单孔 18.48° | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+| 未见一柱一孔 16.41° | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+| 未见 EI=0.005 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+| 未见 EI=0.015 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+| 2 mm 扰动 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 · 0/2 | 0/2 诊断 · — |
+
+四组无相机策略合计 48 路自然退出，全部未完成。分布内和扰动组的物理与严格 Wilson 95% 区间均为 0–65.76%，随机板和刚度分组均为 0–48.99%。41 路因重抓恢复超时失败，7 路耗尽送线、绕孔或接收的窗口预算。名义专家在同空中起始和种子下也是 0/2，均停在重抓恢复。两块随机板的视觉诊断和四个无相机策略均没有进入模型实际决策。
+
+| 策略 | 训练预测窗口／图像对 | GPU 拟合用时 | 实际修正／决策 | 风险重规划 | 决策 P50 / P95，ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BC | 8,718 | 5.25 s | 459/1922 | 0 | 1.61–1.79 / 2.38–3.22 |
+| BC+DAgger | 9,069 | 4.59 s | 501/1808 | 0 | 1.57–1.73 / 2.39–3.19 |
+| H8 Recovery DAgger | 9,495 | 4.77 s | 471/1911 | 7 | 1.62–2.34 / 2.30–4.84 |
+| DDIM + FGN | 8,718 | 4.28 s | 47/1871 | 55 | 9.50–13.97 / 10.63–16.11 |
+| 双目 Student | 127 | 5.26 s | 143/483 | 0 | 8.18–8.73¹ / 10.50–11.21¹ |
+
+¹ 双目三组有 105–252 次决策。未见 EI=0.015 的唯一一次模型决策为 708.31 ms，超时回退。相机采集和几何估计另计，P95 为 128.70–148.57 ms。六个双目进程均在正常应用关闭返回后退出 −11。原生封存显示真实图像驱动了部分修正，这些回合单列为 12 个诊断样本，无原生资格。训练用了 127 对同拍原生 RGB 和一个训练条件组，无独立双目验证组。原生阶段由专家监督。
+
+单步 DAgger 加入 351 个在线预测起点，留出首动作 MAE 从 0.04117 降至 0.03745。H8 的 777 个在线起点来自两种实际在线策略，合计有 223 次非名义执行。H8 留出块 MAE 为 0.03755，风险头检出 0/232 个留出恢复标签。这里把风险头触发的当窗回退重规划与专家实际恢复单独计数。扰动组各策略存在 8 个实际注入窗。DDIM 的 1,871 个候选决策均读到了实测手线接触法向，实际应用 47 次修正，62 次在超时后回退。
+
+本次全量 CPU/CUDA 回归 **391 passed**。当前 11 个入口文件和 20 个核心测试文件。水平桌面原生专家复跑 2/2 严格通过并自然退出。新增证据位于 `routing_p4_p5_r16`，与历史三抓法及 P1–P3 独立登记。[回执和 SHA-256](configs/runtime/readiness.json)
+
+### P5 复现命令
+
+示例依赖本地已封存的 `dataset_v1` 和段接触构建。每次训练、采集和评测使用新的 `runs/` 输出路径。
+
+~~~bash
+run=runs/routing-p5-learning
+manifest=runs/routing-p5-data/dataset_v1/manifest.json
+segment=build/bore-segment-contact-r19/routing_manifest.json
+export CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
+
+bash scripts/python.sh -B scripts/train_cosserat_fgn.py \
+  --manifest "$manifest" --output "$run/repro-fgn" \
+  --variant full --position-model cv_residual --action-chunk \
+  --device cuda:0 --epochs 16 --patience 5
+bash scripts/python.sh -B scripts/train_cosserat_fgn.py \
+  --manifest "$manifest" --output "$run/repro-fgn-holdout" \
+  --variant full --position-model cv_residual --action-chunk --exclude-train-ei 0.005 \
+  --device cuda:0 --epochs 16 --patience 5
+
+bash scripts/python.sh -B scripts/run_routing.py \
+  --board horizontal_single_bore --start-mode airborne --nodes 81 --num-envs 2 \
+  --gpu 2 --seed 17111 --micro-seed 17011 --micro-fixtures 1 --max-windows 1000 \
+  --segment-contact-manifest "$segment" --collect-routing-data --output "$run/repro-micro-one"
+
+bash scripts/python.sh -B scripts/train_routing_skills.py \
+  --manifest "$manifest" --output "$run/repro-skilled" --variant offline --device cuda:0 \
+  --holdout-board-seed 17701 --holdout-board-seed 17702 \
+  --native-demo "$run/repro-micro-one/routing_receipt.json"
+~~~
+
+生成一柱一孔训练组时，将上述采集设置为 `--board one_peg_one_bore --seed 17112 --micro-seed 17012 --micro-fixtures 2`。在线重标从同一原生入口加载 BC 或 H8 检查点并保留 `--collect-routing-data`。重标完成后以 `--dagger-demo` 指定回执，以 `--warm-start` 或 `--dagger-source-checkpoint` 绑定实际访问状态的策略。采集双目样本使用 `--collect-stereo-skills`。训练 Student 使用 `--variant stereo --stereo-demo` 绑定已核验回执。单独的 `--stereo-unqualified-demo` 接收带原生时钟和 SHA 的关停异常数据，训练登记保留退出失败。
+
+详见本地登记的 `evaluation_plan.json`。计划定义 `cases` 和 `policies`，前者逐项记录 split、board、start_mode、seed、EI、微场景及扰动，后者映射五个检查点。段接触 build manifest 和 FGN 权重由 `segment_contact_manifest`、`fgn_checkpoint` 绑定。发布登记保留计划和评估汇总的 SHA-256。
+
+~~~bash
+bash scripts/python.sh -B scripts/evaluate_routing.py \
+  --plan runs/routing-p5-learning/evaluation_plan.json \
+  --output runs/routing-p5-learning/repro-matrix --gpus 0 2
+bash scripts/python.sh -B -m pytest -q tests
+~~~
+
+
 ## 源码树
 
 ~~~text
@@ -220,17 +374,24 @@ src/dh116/physics/__init__.py
 src/dh116/physics/bore.py
 src/dh116/physics/diagnostics.py
 src/dh116/physics/geometry.py
+src/dh116/physics/routing_perception.py
 src/dh116/physics/runtime.py
 src/dh116/physics/solver.py
 src/dh116/physics/stereo_match.py
 src/dh116/physics/vision.py
 src/dh116/physics/wire.py
 src/dh116/rl/__init__.py
+src/dh116/rl/cosserat_fgn.py
 src/dh116/rl/device.py
 src/dh116/rl/ppo.py
 src/dh116/rl/qualification.py
 src/dh116/rl/reward.py
 src/dh116/rl/routing.py
+src/dh116/rl/routing_bypass.py
+src/dh116/rl/routing_data.py
+src/dh116/rl/routing_mpc.py
+src/dh116/rl/routing_skills.py
+src/dh116/rl/routing_state.py
 src/dh116/rl/student_data.py
 src/dh116/rl/student_model.py
 src/dh116/rl/teacher.py

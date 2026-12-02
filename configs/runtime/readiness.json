@@ -2878,5 +2878,1415 @@
         }
       ]
     }
+  },
+  "routing_p4_p5_r16": {
+    "schema": "dh116-routing-p4-p5-r16-v1",
+    "p4_a_stereo_audit_and_ground_truth": [
+      {
+        "path": "runs/routing-p4-perception/r13-horizontal-ground-truth-work-volume/native/result.json",
+        "sha256": "6437a42a7b2410e5e8e1f75c027dbea9285a9722429971517e84545667c16572",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-horizontal-ground-truth-work-volume/process_exit.json",
+          "sha256": "03c38145875af3e00a9e089974c720113e43fd7ef4451007a06b4586bbd51afe"
+        },
+        "process_exit": 0,
+        "ground_truth_fallback": null,
+        "qualified_native_exit": true,
+        "provisional_physical_successes": 2,
+        "total": 2,
+        "valid_tip_fraction": null,
+        "fallback_fraction": null,
+        "visual_metrics": null
+      },
+      {
+        "path": "runs/routing-p4-perception/r13-horizontal-stereo-audit-work-volume/native/result.json",
+        "sha256": "e10afabf10da953e64ab6bc2df2a25b59aa2b5262428ab7675269bc1408d4ec7",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-horizontal-stereo-audit-work-volume/process_exit.json",
+          "sha256": "51c567723fa6b389446b586b11180caa7cab21da525d87ab21d972016a63457a"
+        },
+        "process_exit": -11,
+        "ground_truth_fallback": "simulation_ground_truth",
+        "qualified_native_exit": false,
+        "provisional_physical_successes": 2,
+        "total": 2,
+        "valid_tip_fraction": 0.5210144927536232,
+        "fallback_fraction": 0.0,
+        "visual_metrics": {
+          "bore_0/axis_error_deg": {
+            "count": 1138,
+            "median": 1.8497936082352782,
+            "p95": 5.380198582028563
+          },
+          "bore_0/center_error_mm": {
+            "count": 1138,
+            "median": 5.03075606202734,
+            "p95": 7.945399721500309
+          },
+          "bore_0/entry_error_mm": {
+            "count": 1138,
+            "median": 5.064548182747172,
+            "p95": 7.9786156229784035
+          },
+          "wire/centerline_median_error_mm": {
+            "count": 2760,
+            "median": 2.7660508106281854,
+            "p95": 5.046959015200462
+          },
+          "wire/centerline_p95_error_mm": {
+            "count": 2760,
+            "median": 14.166513495161867,
+            "p95": 32.21653935586139
+          },
+          "wire/tangent_error_deg": {
+            "count": 1438,
+            "median": 7.730579064763742,
+            "p95": 38.93164911877561
+          },
+          "wire/tip_error_mm": {
+            "count": 1438,
+            "median": 12.676868803963483,
+            "p95": 86.09273342284772
+          },
+          "wire/truth_length_m": {
+            "count": 2760,
+            "median": 1.00008583776224,
+            "p95": 1.000955439291711
+          },
+          "wire/visible_length_error_mm": {
+            "count": 2760,
+            "median": -164.93045918535486,
+            "p95": -3.740736658082779
+          }
+        }
+      },
+      {
+        "path": "runs/routing-p4-perception/r13-horizontal-stereo-closed-loop-work-volume/native/result.json",
+        "sha256": "da86067791b5c26c98dfc508af1c7ea6d2e98f6ae294891dbd13f3e80253ce4f",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-horizontal-stereo-closed-loop-work-volume/process_exit.json",
+          "sha256": "b06757b07f89abba492c318de8d5e308544cc471ca716e5ef20f3b60f5ba0d73"
+        },
+        "process_exit": -11,
+        "ground_truth_fallback": "simulation_ground_truth",
+        "qualified_native_exit": false,
+        "provisional_physical_successes": 1,
+        "total": 2,
+        "valid_tip_fraction": 0.4668534080298786,
+        "fallback_fraction": 1.0,
+        "visual_metrics": {
+          "bore_0/axis_error_deg": {
+            "count": 1043,
+            "median": 1.7700550679546714,
+            "p95": 2.6229007228785415
+          },
+          "bore_0/center_error_mm": {
+            "count": 1043,
+            "median": 5.009853343193861,
+            "p95": 7.831146828606276
+          },
+          "bore_0/entry_error_mm": {
+            "count": 1043,
+            "median": 5.046220559472599,
+            "p95": 7.8750468122363495
+          },
+          "wire/centerline_median_error_mm": {
+            "count": 3213,
+            "median": 2.649613900889608,
+            "p95": 4.937057301462653
+          },
+          "wire/centerline_p95_error_mm": {
+            "count": 3213,
+            "median": 13.659519298989856,
+            "p95": 33.76979970387046
+          },
+          "wire/tangent_error_deg": {
+            "count": 1500,
+            "median": 8.205803820036458,
+            "p95": 49.369171379854116
+          },
+          "wire/tip_error_mm": {
+            "count": 1500,
+            "median": 12.817981720605857,
+            "p95": 82.70282757969761
+          },
+          "wire/truth_length_m": {
+            "count": 3213,
+            "median": 1.0000950266161825,
+            "p95": 1.0007758763054442
+          },
+          "wire/visible_length_error_mm": {
+            "count": 3213,
+            "median": -176.26328898555778,
+            "p95": -14.754517378367114
+          }
+        }
+      },
+      {
+        "path": "runs/routing-p4-perception/r13-peg-ground-truth-work-volume/native/result.json",
+        "sha256": "9095d89109265e011411c2ea51b36cd9c280e70290f8e571ec611163b0dff565",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-peg-ground-truth-work-volume/process_exit.json",
+          "sha256": "f06b59ad1a8e7a081cbdcdc2e164de4edfdda4de628e415d11fe2015ddb5e45c"
+        },
+        "process_exit": 0,
+        "ground_truth_fallback": null,
+        "qualified_native_exit": true,
+        "provisional_physical_successes": 2,
+        "total": 2,
+        "valid_tip_fraction": null,
+        "fallback_fraction": null,
+        "visual_metrics": null
+      },
+      {
+        "path": "runs/routing-p4-perception/r13-peg-stereo-audit-work-volume/native/result.json",
+        "sha256": "bad6fc04c83dd798db139ac97b67a41041e73008874f19973a2df10fdc6f68a3",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-peg-stereo-audit-work-volume/process_exit.json",
+          "sha256": "58e14ab98b09e0a410bc78043e00cc604d32fafa54a291dfac7dea3541ed1705"
+        },
+        "process_exit": -11,
+        "ground_truth_fallback": "simulation_ground_truth",
+        "qualified_native_exit": false,
+        "provisional_physical_successes": 2,
+        "total": 2,
+        "valid_tip_fraction": 0.448316737790422,
+        "fallback_fraction": 0.0,
+        "visual_metrics": {
+          "bore_0/axis_error_deg": {
+            "count": 1842,
+            "median": 1.592832055933842,
+            "p95": 4.784351607427348
+          },
+          "bore_0/center_error_mm": {
+            "count": 1842,
+            "median": 4.319802276622226,
+            "p95": 10.269951557305472
+          },
+          "bore_0/entry_error_mm": {
+            "count": 1842,
+            "median": 4.344685528546826,
+            "p95": 10.29135979981623
+          },
+          "wire/centerline_median_error_mm": {
+            "count": 4218,
+            "median": 2.289593584500518,
+            "p95": 4.517837246394701
+          },
+          "wire/centerline_p95_error_mm": {
+            "count": 4218,
+            "median": 12.63007265674673,
+            "p95": 25.34309043204191
+          },
+          "wire/tangent_error_deg": {
+            "count": 1891,
+            "median": 9.68678345296439,
+            "p95": 87.6034158627979
+          },
+          "wire/tip_error_mm": {
+            "count": 1891,
+            "median": 13.577918819029131,
+            "p95": 53.164830291207664
+          },
+          "wire/truth_length_m": {
+            "count": 4218,
+            "median": 0.9999553701109635,
+            "p95": 1.0006671511782435
+          },
+          "wire/visible_length_error_mm": {
+            "count": 4218,
+            "median": -177.3366930743661,
+            "p95": -31.350459278466122
+          }
+        }
+      },
+      {
+        "path": "runs/routing-p4-perception/r13-peg-stereo-closed-loop-work-volume/native/result.json",
+        "sha256": "34ab774c76f036cc0fcd165b46b3671ece43e76768b00267755c5e4e3312c89c",
+        "process": {
+          "path": "runs/routing-p4-perception/r13-peg-stereo-closed-loop-work-volume/process_exit.json",
+          "sha256": "6bcbc37ccf8011b35a8315d1e6240b7fcfc71311c108c8d87f3003315814369d"
+        },
+        "process_exit": -11,
+        "ground_truth_fallback": "simulation_ground_truth",
+        "qualified_native_exit": false,
+        "provisional_physical_successes": 1,
+        "total": 2,
+        "valid_tip_fraction": 0.42642499403768186,
+        "fallback_fraction": 1.0,
+        "visual_metrics": {
+          "bore_0/axis_error_deg": {
+            "count": 1679,
+            "median": 1.5251186795364435,
+            "p95": 3.1523998178617294
+          },
+          "bore_0/center_error_mm": {
+            "count": 1679,
+            "median": 4.540993707646468,
+            "p95": 10.29978545829403
+          },
+          "bore_0/entry_error_mm": {
+            "count": 1679,
+            "median": 4.579517416580307,
+            "p95": 10.33884549420709
+          },
+          "wire/centerline_median_error_mm": {
+            "count": 4193,
+            "median": 2.2283079868130673,
+            "p95": 4.462774144460474
+          },
+          "wire/centerline_p95_error_mm": {
+            "count": 4193,
+            "median": 12.652822203107487,
+            "p95": 25.553904624191528
+          },
+          "wire/tangent_error_deg": {
+            "count": 1788,
+            "median": 9.46155835062967,
+            "p95": 88.36631974437631
+          },
+          "wire/tip_error_mm": {
+            "count": 1788,
+            "median": 13.029446039171606,
+            "p95": 51.87137264726435
+          },
+          "wire/truth_length_m": {
+            "count": 4193,
+            "median": 0.99998161184291,
+            "p95": 1.0006768995960644
+          },
+          "wire/visible_length_error_mm": {
+            "count": 4193,
+            "median": -175.10344825653468,
+            "p95": -30.55724550362945
+          }
+        }
+      }
+    ],
+    "p4_b_spec_scan_and_identification": {
+      "native_spec_sweep": [
+        {
+          "path": "runs/routing-p4-specs/r13-ground-truth-horizontal-nominal/routing_receipt.json",
+          "sha256": "3b5adf7940edeb693c71350a549159bd192e0200d12d2d440f0dad7ace057e9d",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 2,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-ground-truth-peg-nominal/routing_receipt.json",
+          "sha256": "2d77e5bf293606c6716640ba3a4ce1272c70ab60da452aa333ea5f1d447eaeee",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 2,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-d09/routing_receipt.json",
+          "sha256": "89a550baff8c40491f5c8b1c58d1fe3266c23210b08293d9bb23ad391b7fbd46",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.0045
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-d11/routing_receipt.json",
+          "sha256": "3df1fc7a4b157aada822d825f18a61543187acb5cb0d3908782aca27e90825c8",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.0055
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-ei005/routing_receipt.json",
+          "sha256": "9dba9dc091f720e254a889b4f62436b4c4f6bb140a70c3f28442f0245ea2e6ec",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 2,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.005,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-ei015/routing_receipt.json",
+          "sha256": "4a4ff886aa833d77376bf0916112aa9f6ebb3393485ea72004a22ba0cac37b6a",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.015,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-l090/routing_receipt.json",
+          "sha256": "e993f02909a6c6aa4a9ad4afdadf68de0915e37da4c43602a7f066cc71f7e09e",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 1,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 0.9,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-horizontal-l115/routing_receipt.json",
+          "sha256": "bfaa26169359a03ca57090d41ce31a6ab670ed40f4a8c4eaa56f5794d4163d51",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.15,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-d09/routing_receipt.json",
+          "sha256": "0087aa5227d585c285389bebeeb03953cebe7e190910fd5c8d31ab06fb92d8e9",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.0045
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-d11/routing_receipt.json",
+          "sha256": "a044413e4e4cec7cd6c660cac286b5ebec7003e3a15e73889a2abe1e35b37e2d",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.0055
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-ei005/routing_receipt.json",
+          "sha256": "86ed55dc71fc2c4f462d662ec834f89615d20497fba2bdf43166ad4cb6899f45",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.005,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-ei015/routing_receipt.json",
+          "sha256": "8a95c67adf14f8ef1d63d4c0ff2de5a5cab69b495c976cf36b93ad46f59880c7",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.015,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-l090/routing_receipt.json",
+          "sha256": "4fa292ebebb21133861d1443ae8fe80633babd92dc799a91ad124be1b8a8de65",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 0.9,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        {
+          "path": "runs/routing-p4-specs/r13-peg-l115/routing_receipt.json",
+          "sha256": "751e1b3fd2c1e3f3c797bc849eacdca8bb14175d502911e5f35605a43b1e6d6c",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.15,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        }
+      ],
+      "controlled_fixture_identification": {
+        "receipts": [
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/d09.json",
+            "sha256": "f0776dbf611d0f57e8d32191bdbd7b51a604b2f22812c3560d0adbf00e834bf9"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/d11.json",
+            "sha256": "f6016adc64acf7274b3d178e1e700baf82df6dfb59f0541695f73988e6e9b8db"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/ei005.json",
+            "sha256": "28dd449fef0bdd6f9fa7e472600e31d14abd258cdc5929f4d8de73f75db909b6"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/ei015.json",
+            "sha256": "5addfdfaf0f1c425d2313017186bb75f94744d08337d592701f844c85be26aab"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/l090.json",
+            "sha256": "5c2732951abf162a22cff37b5a676e0afd2e7368a66fcc5249f493768b5ce715"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/l115.json",
+            "sha256": "11e2becb174975c03fd36de34e14bfa0300676e14370ccb29f5cd2df1764b897"
+          },
+          {
+            "path": "runs/routing-p4-specs/r13-native-identification-fixtures/nominal.json",
+            "sha256": "9bc1dc36f19c29c2ace5d10d64d13b84f5707ce38040ff74a2ea09f9e154cda9"
+          }
+        ],
+        "process": {
+          "path": "runs/routing-p4-specs/r13-native-identification-fixtures/probe_exit.json",
+          "sha256": "92b5b4daa0d18dad26e4099cf020825a8fee8af95f836c972d8c2d8ae14e3a86"
+        },
+        "valid_lanes": 14,
+        "gravity_length_max_abs_percent_error": 0.5506509809985143,
+        "max_simulated_observation_s": 3.0,
+        "max_time_to_first_valid_candidate_s": 2.1,
+        "diameter_max_abs_percent_error": 0.02138264575706545,
+        "hardware_qualified": false
+      }
+    },
+    "p4_c_multi_fixture": [
+      {
+        "path": "runs/routing-p4-multifixture/agy-r14-slalom/routing_receipt.json",
+        "sha256": "28226fbc4fe4c927019e3c8d4116e74f67bd166d1fb8dfb830aa303b1cb1fad9",
+        "process_exit": 0,
+        "exit_verified": true,
+        "strict_successes": 0,
+        "total": 2,
+        "wire_spec": {
+          "bend_stiffness_n_m2": 0.009,
+          "length_m": 1.0,
+          "radius_m": 0.005
+        },
+        "solver_sha256": "8e3e8102ae9915f93776d76ebd6e7805f53c90f0c6df2d4b2a6657b2f60def73",
+        "plan": {
+          "path": "runs/routing-p4-multifixture/agy-r14-slalom/route_plan.json",
+          "sha256": "3f95c11f0464542905d2f619631310d56c12f727917d46bc42197db72648858f"
+        },
+        "lane_final_stages": [
+          "terminal_regrasp",
+          "terminal_regrasp"
+        ],
+        "failure_counts": {
+          "terminal_airborne_clearance_unavailable": 2
+        },
+        "fixture_completion_counts": {
+          "peg_0": 0,
+          "bore_0": 0,
+          "peg_1": 0,
+          "peg_2": 0,
+          "bore_1": 0
+        }
+      },
+      {
+        "path": "runs/routing-p4-multifixture/agy-r14-slalom-final/routing_receipt.json",
+        "sha256": "cb1b1618978acbcd0e41b7cb974eb547b35b5cc1a17878058ee5b1186862fe13",
+        "process_exit": 0,
+        "exit_verified": true,
+        "strict_successes": 0,
+        "total": 2,
+        "wire_spec": {
+          "bend_stiffness_n_m2": 0.009,
+          "length_m": 1.0,
+          "radius_m": 0.005
+        },
+        "solver_sha256": "8e3e8102ae9915f93776d76ebd6e7805f53c90f0c6df2d4b2a6657b2f60def73",
+        "plan": {
+          "path": "runs/routing-p4-multifixture/agy-r14-slalom-final/route_plan.json",
+          "sha256": "3f95c11f0464542905d2f619631310d56c12f727917d46bc42197db72648858f"
+        },
+        "lane_final_stages": [
+          "terminal_regrasp",
+          "terminal_regrasp"
+        ],
+        "failure_counts": {
+          "slalom_terminal_departure_fixture_clearance": 2
+        },
+        "fixture_completion_counts": {
+          "peg_0": 0,
+          "bore_0": 0,
+          "peg_1": 0,
+          "peg_2": 0,
+          "bore_1": 0
+        }
+      },
+      {
+        "path": "runs/routing-p4-multifixture/agy-r14-slalom-safe-departure/routing_receipt.json",
+        "sha256": "8a0d35fd0e4c6211073a0d6dcc44293c33194b703c700ade2f15c5e9f9232a4b",
+        "process_exit": 0,
+        "exit_verified": true,
+        "strict_successes": 0,
+        "total": 2,
+        "wire_spec": {
+          "bend_stiffness_n_m2": 0.009,
+          "length_m": 1.0,
+          "radius_m": 0.005
+        },
+        "solver_sha256": "8e3e8102ae9915f93776d76ebd6e7805f53c90f0c6df2d4b2a6657b2f60def73",
+        "plan": {
+          "path": "runs/routing-p4-multifixture/agy-r14-slalom-safe-departure/route_plan.json",
+          "sha256": "3f95c11f0464542905d2f619631310d56c12f727917d46bc42197db72648858f"
+        },
+        "lane_final_stages": [
+          "airborne_power_wrap",
+          "airborne_power_wrap"
+        ],
+        "failure_counts": {
+          "tabletop_right_pinch_lost_during_power_entry": 2
+        },
+        "fixture_completion_counts": {
+          "peg_0": 0,
+          "bore_0": 0,
+          "peg_1": 0,
+          "peg_2": 0,
+          "bore_1": 0
+        }
+      }
+    ],
+    "p0_p1_bypass_anchor_and_sweep": {
+      "formal_receipt": {
+        "path": "runs/routing-p3-eval/agy-r14-bypass-30trial/verified/result.json",
+        "sha256": "3e5ff84f9494e65dd5518de1da12b5157905b4b0b6667ed254aef24c3ea4c94e"
+      },
+      "physical_completed": 28,
+      "strictly_qualified": 0,
+      "total": 30,
+      "physical_wilson_95_ci": [
+        0.7867654163738308,
+        0.9815229762087295
+      ],
+      "max_left_anchor_slip_mm": 26.58925945823254,
+      "mean_left_anchor_slip_mm": 10.448273519453684,
+      "max_bore_conservative_upper_mm": 0.14999997970864745,
+      "horizontal_anchor_regression": {
+        "path": "runs/routing-p5-cosserat-fgn/anchor_probe/horizontal-default/routing_receipt.json",
+        "sha256": "743a90b9320ba7bdd5900feb36ac3ad35455b5d5d858ad720da531a0e61011fa",
+        "process_exit": 0,
+        "exit_verified": true,
+        "strict_successes": 2,
+        "total": 2,
+        "wire_spec": {
+          "bend_stiffness_n_m2": 0.009,
+          "length_m": 1.0,
+          "radius_m": 0.005
+        },
+        "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+      }
+    },
+    "demonstration_manifest": {
+      "path": "runs/routing-p5-data/dataset_v1/manifest.json",
+      "sha256": "559ac6447c02c6a3ee1f86a888233eef7c5a03381c86fbe97c014e42cf57e254"
+    },
+    "p5_a_r15_reference": {
+      "offline": {
+        "path": "runs/routing-p5-cosserat-fgn/offline_verified/metrics.json",
+        "sha256": "d94c953e31a7189055aab5d324d926c37695f7220388f861979da7a30c8fe945"
+      },
+      "latency": {
+        "path": "runs/routing-p5-cosserat-fgn/offline_verified/latency_context_aware.json",
+        "sha256": "499e084f3d3a8191ab8c6040e31105a4447509818749c85fde7f3a61814d7831"
+      },
+      "closed_loop": {
+        "path": "runs/routing-p5-cosserat-fgn/closed_loop/result.json",
+        "sha256": "d4b97d1a61799f71e5c1d3d6bef9d06e7762103778547d74111fbcfb01c5078e"
+      }
+    },
+    "p5_a_residual_predictor": {
+      "parameterization": "constant_velocity_plus_3d_residual",
+      "same_reserved_dataset_summary": {
+        "path": "runs/routing-p5-learning/fgn-residual/comparison.json",
+        "sha256": "ea1db00c9b2a5c04894a5caf19fcbaad9ffd461df1c155944586549965319080"
+      },
+      "warm_start_causal_ablation": {
+        "path": "runs/routing-p5-learning/fgn-residual-warm/comparison.json",
+        "sha256": "82760b4f9e7d224f995ec9a361a7447a59cf22beb97b8746932de20a2ff1ffdd"
+      },
+      "raw_k32_and_k8_latency": {
+        "path": "runs/routing-p5-learning/fgn-residual/latency.json",
+        "sha256": "a0f0bbc06d35176187d984add11137dd0c815fc4e6bbb76dccb8e2d39ab63c60"
+      },
+      "primary_checkpoint": {
+        "path": "runs/routing-p5-learning/fgn-residual/full.pt",
+        "sha256": "d68c2af71dd9d9ad52c205be1b7a39d4992ce2e0d922be9269fb263f58140ae0"
+      },
+      "paired_skill_heldout_ei_checkpoint": {
+        "path": "runs/routing-p5-learning/fgn-residual-heldout-ei/full.pt",
+        "sha256": "6798f8072f8c4bf576f9a08d60bc9985c37b772d97df986b1dc79b57085fabef"
+      },
+      "paired_skill_heldout_ei_metrics": {
+        "path": "runs/routing-p5-learning/fgn-residual-heldout-ei/metrics.json",
+        "sha256": "31020143e0e168a226aab7de4b76b164b2eb4083610f7309e6286f19323cc40d"
+      },
+      "warm_start_metrics": {
+        "path": "runs/routing-p5-learning/fgn-residual-warm/metrics.json",
+        "sha256": "32ae072f3e17b42655b6eeff96291c2d1ee534432795e2af04e351852e2c4502"
+      }
+    },
+    "p5_b_skill_native_evaluation": {
+      "evaluation_plan": {
+        "path": "runs/routing-p5-learning/evaluation_plan.json",
+        "sha256": "d75131d9144b304180b18a4b482006ed865a38d4d40b6becaa10d5adb036eb54"
+      },
+      "complete_metrics": {
+        "path": "runs/routing-p5-learning/result.json",
+        "sha256": "87097842414780c67d425dd83e2cd86fdd317e2880eb3d8312c02b4ea87ce8e9"
+      },
+      "paired_attempts": [
+        {
+          "case": "id-horizontal",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/id-horizontal/bc/process_exit.json",
+            "sha256": "a4d01d68eab43568e40579bc53a36277389899d287b3347f9f438d1d8fb2055c"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/id-horizontal/bc/routing_receipt.json",
+            "sha256": "09d5592e53eebc62f38ec2e40c914991a61703e09823c6cb3c68a4b8043663cb"
+          }
+        },
+        {
+          "case": "id-horizontal",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/id-horizontal/dagger/process_exit.json",
+            "sha256": "e983a9bc483dd13aecd9d826bb61b0ee4c7a7a92f9fa2c6db0663769f5bf5947"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/id-horizontal/dagger/routing_receipt.json",
+            "sha256": "26a1dd9b5f34fa3980454879a149e28c113402b0726b99e7e593b205d28f321d"
+          }
+        },
+        {
+          "case": "id-horizontal",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/id-horizontal/chunk/process_exit.json",
+            "sha256": "55945199be79a08bb60113b0f262b8fd49c2b583443c5a07720bea63b8b47ef3"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/id-horizontal/chunk/routing_receipt.json",
+            "sha256": "1bca6e17709d2449b65fc8c3b31b22f3eebdbd8c74f0a4597938db3f22663550"
+          }
+        },
+        {
+          "case": "id-horizontal",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/id-horizontal/diffusion/process_exit.json",
+            "sha256": "0fea7fe3f7f862f62cf5e261e3d7255614b08940a469d75fba53b65785ee5963"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/id-horizontal/diffusion/routing_receipt.json",
+            "sha256": "813be620e279b7c76e4a19edba83253415d4aea13754c47296d7c0e42f61bc88"
+          }
+        },
+        {
+          "case": "id-horizontal",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/id-horizontal/stereo/process_exit.json",
+            "sha256": "cfd08e5a3890cdcbf5eb6b29eecfe71edfca27ef0d9f7fcb713619e5b24662a9"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/id-horizontal/stereo/native/result.json",
+            "sha256": "b539b35f4a744d7e4564ff2cc6998cfb7ab05bc2dd1d50ddf03edc854253a7fd"
+          }
+        },
+        {
+          "case": "unseen-micro-one",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/bc/process_exit.json",
+            "sha256": "31d51d60e9c7506dec5191fc73eff6b34dad2c5b03eee394ab9eccb6a84401ac"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/bc/routing_receipt.json",
+            "sha256": "fed8d6faef88ac20b53baca5d8e3df1226c554f80084191bb94b456013128fba"
+          }
+        },
+        {
+          "case": "unseen-micro-one",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/dagger/process_exit.json",
+            "sha256": "b26c21b692ae4790fe5a99f15e9532a17a9b2c717d4111cb6f534526456becd5"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/dagger/routing_receipt.json",
+            "sha256": "6ce5e60d5dd6fb14707b85333b5b7f43d5329845d23b07528e7a7a8d35fc7611"
+          }
+        },
+        {
+          "case": "unseen-micro-one",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/chunk/process_exit.json",
+            "sha256": "8cc2b281da26f51f553a3349819186042f5a2b92f124d8eb853433d2fb34bf01"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/chunk/routing_receipt.json",
+            "sha256": "2d50de747303516a95d5c13b6212e334236e9caa0efb7b42e84fa49686716fc9"
+          }
+        },
+        {
+          "case": "unseen-micro-one",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/diffusion/process_exit.json",
+            "sha256": "d9c0baadf05e02b651e5c74f5f582b8cfc4694bdc9c40509c3776c85eb407920"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/diffusion/routing_receipt.json",
+            "sha256": "de82e5dba476348eed8acbb4efb59806d9b1ffd6f059d9f6170366359693abbe"
+          }
+        },
+        {
+          "case": "unseen-micro-one",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/stereo/process_exit.json",
+            "sha256": "64d4466439b7e5d148852418f9872e13c0d0d97e47cd0ca234ac69b2ff8d4ea6"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/unseen-micro-one/stereo/native/result.json",
+            "sha256": "468ce9902c6d7d78d038aeef37025af639c9df96fce8fd0d55e3bde2cdaa0c2d"
+          }
+        },
+        {
+          "case": "unseen-micro-two",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/bc/process_exit.json",
+            "sha256": "5494bc6784d714f1907edfabd782fb3455be986b91c8a7897ee7552a3caf83ff"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/bc/routing_receipt.json",
+            "sha256": "40f56f64283738e884387f2aac0a18158437eba23df0275701275be3c5f70784"
+          }
+        },
+        {
+          "case": "unseen-micro-two",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/dagger/process_exit.json",
+            "sha256": "52e36ee42cf4e5ae40edcf5485c7aa19386a546d32856dbac2bac5923edb7c01"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/dagger/routing_receipt.json",
+            "sha256": "103a5a8195e3d5cd63942ddc4e29f6fda401e5170bfdec0baf46f668af1cadc8"
+          }
+        },
+        {
+          "case": "unseen-micro-two",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/chunk/process_exit.json",
+            "sha256": "72d3868a13ff7fe38a1e538a1c2a207799143418065e33420031700f1da2c79a"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/chunk/routing_receipt.json",
+            "sha256": "d83d38c238b3099ac7279288629c93d8fa461f6c4fc4b6baf8b117e5af8e6ec4"
+          }
+        },
+        {
+          "case": "unseen-micro-two",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/diffusion/process_exit.json",
+            "sha256": "ca69d860c30ef05968e5d3bee22acca19212ec8ad9a45cf425174d59361f6c40"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/diffusion/routing_receipt.json",
+            "sha256": "6327dfb88cd6f7d14a183bd823b41d084f44f5497fdfd902b959871e8a658ec0"
+          }
+        },
+        {
+          "case": "unseen-micro-two",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/stereo/process_exit.json",
+            "sha256": "0b294d75ecd02f8ddf3443bc667163ff4d6f7fafd7a2712c7c76f30b598c9d5a"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/unseen-micro-two/stereo/native/result.json",
+            "sha256": "51a5aeb855c34a12a8d619f68212db287e17fb962900a354b178bff2b1b9f944"
+          }
+        },
+        {
+          "case": "unseen-ei005",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei005/bc/process_exit.json",
+            "sha256": "adbfa80090c9e871b8c0ac291ef841e4dbba20fd2c21a46bbecf4f7954151945"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei005/bc/routing_receipt.json",
+            "sha256": "9544ef5cc77304328ca46efff06475d72f0e29a494d6225d530da56b51d5aa69"
+          }
+        },
+        {
+          "case": "unseen-ei005",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei005/dagger/process_exit.json",
+            "sha256": "1692c75f63dab137253bb272ef998b7eb1d8aaad803750e6961aa19a89af976e"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei005/dagger/routing_receipt.json",
+            "sha256": "9a557248bd486e6de90ee8a791ad1e5e0caeed35a5266c464cceff51b724ba49"
+          }
+        },
+        {
+          "case": "unseen-ei005",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei005/chunk/process_exit.json",
+            "sha256": "0028df0f02833215a52b3fa53f37315185e8162b99c9f5056618b057cf35d5d3"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei005/chunk/routing_receipt.json",
+            "sha256": "3667c9c78366bfb6313faa734ab3103d557641c6721305f02e37fd3a886d4ed5"
+          }
+        },
+        {
+          "case": "unseen-ei005",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei005/diffusion/process_exit.json",
+            "sha256": "08d0769591f5b65c0e3ee065ffda3601bc87698650684b2bd91331807128882d"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei005/diffusion/routing_receipt.json",
+            "sha256": "5ceda39dd077a51db302589891a010a5df09a391d70f9b40fb1e3a685b30eade"
+          }
+        },
+        {
+          "case": "unseen-ei005",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei005/stereo/process_exit.json",
+            "sha256": "5094eb7fc8090a2899fa614e190058f9b07cb705ba6808a7bfa474d0b3cf15d6"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/unseen-ei005/stereo/native/result.json",
+            "sha256": "5f0dd56d01f1ddf16bd95bde2b62898fa3ac64d204b99231d07252cef47b7477"
+          }
+        },
+        {
+          "case": "unseen-ei015",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei015/bc/process_exit.json",
+            "sha256": "9110d380a1518adfc5e616f14baf632bec56262f11b56eb6be80ac64093a33d3"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei015/bc/routing_receipt.json",
+            "sha256": "ec780fdeb6611ba139bb61475dbb4ed479e10df50ba6654ded3d2eaf987cbd36"
+          }
+        },
+        {
+          "case": "unseen-ei015",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei015/dagger/process_exit.json",
+            "sha256": "92c8f922dcd45be8894b88ae2493c4bfe002b8432b9b83e8d8caa25d7eca10bd"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei015/dagger/routing_receipt.json",
+            "sha256": "eeeb6bba4bf69f6266e585ee81a57daee01b8b82797d37bc2fbd89cb3c73d10b"
+          }
+        },
+        {
+          "case": "unseen-ei015",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei015/chunk/process_exit.json",
+            "sha256": "18ccbf18ff1331aceb368c90fda128109986f1b7f4d517a3d66f0938461459f0"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei015/chunk/routing_receipt.json",
+            "sha256": "fffbf9d1a3e7547e2dccd9350d3d71cca18ea1efab0cbaaed51a01147de53c97"
+          }
+        },
+        {
+          "case": "unseen-ei015",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei015/diffusion/process_exit.json",
+            "sha256": "4105ff6865676ed8f1c9f8ac6902973ca2cd7a9a92ccd6de531121face335564"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/unseen-ei015/diffusion/routing_receipt.json",
+            "sha256": "e3e8534831f2dec6e9d0c93905714d1fc5267e6b3ca271f8559b2edcc562a10c"
+          }
+        },
+        {
+          "case": "unseen-ei015",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/unseen-ei015/stereo/process_exit.json",
+            "sha256": "e57b29f7883d559c84b352a7163cb722df7debe8578ee3a9df18e8bf17d3106e"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/unseen-ei015/stereo/native/result.json",
+            "sha256": "8009ed30f331c4af94ebc66af312af652409462e0d8eb034051539a0a5df45f4"
+          }
+        },
+        {
+          "case": "recovery-2mm",
+          "policy": "bc",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/recovery-2mm/bc/process_exit.json",
+            "sha256": "1e78f34076ea85bfca4950bc2cbb228013bd4c2af4bfa5441885df7e4523994e"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/recovery-2mm/bc/routing_receipt.json",
+            "sha256": "9a677ccf49b308ccff3b306611c5dc6fca29a828153cf067745103a7473b3125"
+          }
+        },
+        {
+          "case": "recovery-2mm",
+          "policy": "dagger",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/recovery-2mm/dagger/process_exit.json",
+            "sha256": "9f054428686041dd5d46ca7150c10a9819c4cb4e29f59a10371e902c8dace724"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/recovery-2mm/dagger/routing_receipt.json",
+            "sha256": "44e7a62993bbc78c293b6ca50b73d128a7c4b110741d00fb96a4af26bf52b449"
+          }
+        },
+        {
+          "case": "recovery-2mm",
+          "policy": "chunk",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/recovery-2mm/chunk/process_exit.json",
+            "sha256": "987fabf2caf7dca218bb301e4166faa77778265f6c3ea9235e3bbcc710314e16"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/recovery-2mm/chunk/routing_receipt.json",
+            "sha256": "63fcaffc0b3130a8bbdc6bd23b6882c1da5464129f55e1cc4153b5020e60fa92"
+          }
+        },
+        {
+          "case": "recovery-2mm",
+          "policy": "diffusion",
+          "evidence_state": "verified",
+          "process": {
+            "path": "runs/routing-p5-learning/recovery-2mm/diffusion/process_exit.json",
+            "sha256": "43db52dbc09714e06db6018b86def72d36cd5f11733bf06d01101011b33b5fae"
+          },
+          "process_returncode": 0,
+          "verified_native_receipt": {
+            "path": "runs/routing-p5-learning/recovery-2mm/diffusion/routing_receipt.json",
+            "sha256": "d55ca5f103b4113cebd0c835ec85ea62269fb01c0181b0abb10c9e98ee298978"
+          }
+        },
+        {
+          "case": "recovery-2mm",
+          "policy": "stereo",
+          "evidence_state": "process_failed",
+          "process": {
+            "path": "runs/routing-p5-learning/recovery-2mm/stereo/process_exit.json",
+            "sha256": "53d4636bf75b94f778aa858e6af0b6e7643d7a1c8603e148f99255a548bd46bd"
+          },
+          "process_returncode": -11,
+          "provisional_native_measurements": {
+            "path": "runs/routing-p5-learning/recovery-2mm/stereo/native/result.json",
+            "sha256": "52565e2dbab12957ffc2f6d596ec92153e42ac12566f042276f2da131a3ef051"
+          }
+        }
+      ],
+      "protocol": "81 nodes, airborne start, two lanes per policy and case, rotating trained skill residuals under expert supervision",
+      "counts_by_policy": {
+        "bc": {
+          "train_origins": 8718,
+          "fit_s": 5.245334989856929,
+          "train_online_origins": 0,
+          "actor_applied": 459,
+          "active_decisions": 1922,
+          "decision_p50_ms": [
+            1.6132290475070477,
+            1.7879512161016464
+          ],
+          "decision_p95_ms": [
+            2.3825705051422115,
+            3.2240664586424828
+          ],
+          "camera_p95_ms": null,
+          "recoveries": 0,
+          "expert_recoveries": 12,
+          "disturbance_windows": 8,
+          "measured_contact_normal_windows": 0,
+          "decisions": {
+            "applied": 459,
+            "contact_or_stage": 3304,
+            "deadline": 4,
+            "native_fixture_sdf": 1459,
+            "controlled_perturbation": 8
+          },
+          "verified_count": 12,
+          "physical_count": 0,
+          "strict_count": 0,
+          "camera_diagnostic_count": 0,
+          "camera_diagnostic_physical": 0
+        },
+        "dagger": {
+          "train_origins": 9069,
+          "fit_s": 4.587244747206569,
+          "train_online_origins": 351,
+          "actor_applied": 501,
+          "active_decisions": 1808,
+          "decision_p50_ms": [
+            1.57199427485466,
+            1.7292140983045101
+          ],
+          "decision_p95_ms": [
+            2.389332395978272,
+            3.191609727218747
+          ],
+          "camera_p95_ms": null,
+          "recoveries": 0,
+          "expert_recoveries": 12,
+          "disturbance_windows": 8,
+          "measured_contact_normal_windows": 0,
+          "decisions": {
+            "applied": 501,
+            "contact_or_stage": 3147,
+            "deadline": 4,
+            "native_fixture_sdf": 1303,
+            "controlled_perturbation": 8
+          },
+          "verified_count": 12,
+          "physical_count": 0,
+          "strict_count": 0,
+          "camera_diagnostic_count": 0,
+          "camera_diagnostic_physical": 0
+        },
+        "chunk": {
+          "train_origins": 9495,
+          "fit_s": 4.7743198638781905,
+          "train_online_origins": 777,
+          "actor_applied": 471,
+          "active_decisions": 1911,
+          "decision_p50_ms": [
+            1.6195380594581366,
+            2.340632025152445
+          ],
+          "decision_p95_ms": [
+            2.3033990524709216,
+            4.8389434814453125
+          ],
+          "camera_p95_ms": null,
+          "recoveries": 7,
+          "expert_recoveries": 13,
+          "disturbance_windows": 8,
+          "measured_contact_normal_windows": 0,
+          "decisions": {
+            "applied": 471,
+            "chunk_recovery_replan": 120,
+            "contact_or_stage": 2834,
+            "deadline": 4,
+            "native_fixture_sdf": 1316,
+            "controlled_perturbation": 8
+          },
+          "verified_count": 12,
+          "physical_count": 0,
+          "strict_count": 0,
+          "camera_diagnostic_count": 0,
+          "camera_diagnostic_physical": 0
+        },
+        "diffusion": {
+          "train_origins": 8718,
+          "fit_s": 4.276662149000913,
+          "train_online_origins": 0,
+          "actor_applied": 47,
+          "active_decisions": 1871,
+          "decision_p50_ms": [
+            9.495567064732313,
+            13.965369202196598
+          ],
+          "decision_p95_ms": [
+            10.631548473611474,
+            16.113863792270422
+          ],
+          "camera_p95_ms": null,
+          "recoveries": 55,
+          "expert_recoveries": 12,
+          "disturbance_windows": 8,
+          "measured_contact_normal_windows": 1871,
+          "decisions": {
+            "contact_or_stage": 2863,
+            "deadline": 62,
+            "native_fixture_sdf": 24,
+            "predicted_bore_horizon": 948,
+            "uncertainty": 790,
+            "applied": 47,
+            "controlled_perturbation": 8
+          },
+          "verified_count": 12,
+          "physical_count": 0,
+          "strict_count": 0,
+          "camera_diagnostic_count": 0,
+          "camera_diagnostic_physical": 0
+        },
+        "stereo": {
+          "train_origins": 127,
+          "fit_s": 5.262269387021661,
+          "train_online_origins": 0,
+          "actor_applied": 143,
+          "active_decisions": 483,
+          "decision_p50_ms": [
+            8.180990349501371,
+            708.3147130906582
+          ],
+          "decision_p95_ms": [
+            10.502476524561642,
+            708.3147130906582
+          ],
+          "camera_p95_ms": [
+            128.70135800912973,
+            148.56920186430216
+          ],
+          "recoveries": 0,
+          "expert_recoveries": 0,
+          "disturbance_windows": 8,
+          "measured_contact_normal_windows": 0,
+          "decisions": {
+            "applied": 143,
+            "contact_or_stage": 2789,
+            "invalid_visual_observation": 1450,
+            "native_fixture_sdf": 336,
+            "deadline": 4,
+            "controlled_perturbation": 8
+          },
+          "verified_count": 0,
+          "physical_count": 0,
+          "strict_count": 0,
+          "camera_diagnostic_count": 12,
+          "camera_diagnostic_physical": 0
+        }
+      },
+      "verified_episodes": 48,
+      "two_lane_stereo_teardown_failures": 6,
+      "training": {
+        "bc": {
+          "receipt": {
+            "path": "runs/routing-p5-learning/skills-paired/result.json",
+            "sha256": "b77de04d73226466f3f0e70fed23e8abef2851fce33d688bda5fccafc9882de9"
+          },
+          "checkpoint_sha256": "ed92039ba67d8b2b48812ee3438f009b5a4067ab9609cb6ca51ad1cc468f7516"
+        },
+        "chunk": {
+          "receipt": {
+            "path": "runs/routing-p5-learning/skills-chunk-final/result.json",
+            "sha256": "31d9fe3b4413bce8f6196377ef7d54853f729e5d3675410eca7f7d4ef2f1d9b8"
+          },
+          "checkpoint_sha256": "0b394055c54019eacda0d4d8cee19001f5ad253cc248561d893842ea2be3e6c9"
+        },
+        "dagger": {
+          "receipt": {
+            "path": "runs/routing-p5-learning/skills-dagger/result.json",
+            "sha256": "982ac0b70d14bcb32730a2dc892fc81811d7dee5cee7b85bb8ce536a22e1ea33"
+          },
+          "checkpoint_sha256": "0608a4353b30b50462891587945fa0a2a9970ab8be6e85fa2a0ab7f3e1589dd7"
+        },
+        "diffusion": {
+          "receipt": {
+            "path": "runs/routing-p5-learning/skills-paired/result.json",
+            "sha256": "b77de04d73226466f3f0e70fed23e8abef2851fce33d688bda5fccafc9882de9"
+          },
+          "checkpoint_sha256": "8595c9ac25a3ef45c6a51fc830492c92d37a3143e0368b99393b51237c0aea3a"
+        },
+        "stereo": {
+          "receipt": {
+            "path": "runs/routing-p5-learning/skills-stereo-verified/result.json",
+            "sha256": "5e004e9bed360723ffd4cd8b61e609a4fcc5dd4f26c47c4e3612cca9955d8237"
+          },
+          "checkpoint_sha256": "03cd084086ee489e59dbe2522282e6c4da9b2b2b23e0b53e30eb58957710faa8"
+        }
+      },
+      "reference_expert": {
+        "id-horizontal": {
+          "path": "runs/routing-p5-learning/reference-expert/id-horizontal/routing_receipt.json",
+          "sha256": "6ae80986708c550dbca2f9e9902de93fefe424e51f6f7340d75a590d946e09be",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 0,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        },
+        "tabletop-horizontal": {
+          "path": "runs/routing-p5-learning/reference-expert/tabletop-horizontal/routing_receipt.json",
+          "sha256": "ce59daa3af7b32a837d7a018442e8be94fdfd39624a967056cf7873a251391f0",
+          "process_exit": 0,
+          "exit_verified": true,
+          "strict_successes": 2,
+          "total": 2,
+          "wire_spec": {
+            "bend_stiffness_n_m2": 0.009,
+            "length_m": 1.0,
+            "radius_m": 0.005
+          },
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5"
+        }
+      }
+    },
+    "stereo_training_provenance": {
+      "admission": "127 checked native stereo pairs for training only, post-close Kit SIGSEGV",
+      "process": {
+        "path": "runs/routing-p5-learning/collection/stereo-native-train/process_exit.json",
+        "sha256": "afdc6c079a7681af6f4cd348a583170c7b553eb2e9f1045cf7c935e1327ee01a"
+      },
+      "native_result": {
+        "path": "runs/routing-p5-learning/collection/stereo-native-train/native/result.json",
+        "sha256": "9bc64c4a374f6fdb776770d15e7198d542f91d691a8dc8b9519b5e17c3322659"
+      },
+      "calibration_bound_images": {
+        "path": "runs/routing-p5-learning/collection/stereo-native-train/native/stereo_skill_lane0.npz",
+        "sha256": "359f8afda4ae0b0b89a3c1261689034aae6cca347dc7a9f3796f2999263ec7c9"
+      },
+      "source_freeze": {
+        "path": "runs/routing-p5-learning/collection/stereo-native-train/native/source_freeze_audit.json",
+        "sha256": "f488b8204fb7effe408da6213f2dd12671e6663d5d529a9a8bb8299bf13c4c9c"
+      },
+      "kit_minimal_backtrace": {
+        "path": "runs/routing-p5-learning/stereo_diagnostics/launcher_gdb_object.log",
+        "sha256": "a9d281db8e52a8d38d0f60460198efc0ea72b7ad58106b05acc7ccb1c79d2f75"
+      },
+      "qualified_camera_evaluation": false
+    },
+    "verification": {
+      "cpu_cuda_pytest_passed": 391,
+      "elapsed_s": 52.06,
+      "pytest_log": {
+        "path": "runs/routing-p5-learning/pytest-final.log",
+        "sha256": "2ff94fe957a9c555ab50558a8bdeb0d9baeaf72a18a2946b50045a3273cb7f19"
+      },
+      "source_freeze_sha256": "a88bb5b3ff81b68a282b88615b7a6b66c5ce374f8758ca0cb56285c0b8deb576",
+      "entry_files": 11,
+      "test_files": 20
+    }
   }
 }

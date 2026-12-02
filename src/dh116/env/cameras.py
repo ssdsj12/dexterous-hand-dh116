@@ -1200,15 +1200,16 @@ class SequentialNativeStereoReader:
                 if self.device.type != 'cuda':
                     raise ValueError('native tiled preview requires CUDA')
                 origin = tiled_stere_nativ__torch.as_tensor(origins, dtype=tiled_stere_nativ__torch.float64).cpu()
-                if origin.shape != (1, 3) or not tiled_stere_nativ__torch.isfinite(origin).all():
-                    raise ValueError('this independent native preview requires one finite environment origin')
+                if (origin.ndim != 2 or origin.shape[1] != 3 or not len(origin)
+                        or not tiled_stere_nativ__torch.isfinite(origin).all()):
+                    raise ValueError('finite native camera origins [N,3] required')
                 if type(max_readback_bytes) is not int or max_readback_bytes < 1:
                     raise ValueError('positive RGB readback budget required')
-                estimate = 2 * calibration.width * calibration.height * 16
+                estimate = 2 * len(origin) * calibration.width * calibration.height * 16
                 if estimate > max_readback_bytes:
                     raise ValueError('native RGB readback exceeds resource budget')
                 self.origins = origin
-                self.n = 1
+                self.n = len(origin)
                 root = tiled_stere_nativ__Path(__file__).resolve().parents[3]
                 sources = tiled_stere_nativ__verify_tiled_sources(root)
                 import omni.replicator.core as rep
@@ -1223,19 +1224,24 @@ class SequentialNativeStereoReader:
                     raise ValueError('imported TiledCamera differs from audited installation')
                 self.stage = omni.usd.get_context().get_stage()
                 self.resources.define_rig(self.stage, UsdGeom.Xform.Define)
-                UsdGeom.Xform.Define(self.stage, rig_path + '/env_0')
-                path = rig_path + '/env_0/Camera'
-                self.path = path
-                camera = UsdGeom.Camera.Define(self.stage, path)
-                author_standard_camera_ops(camera, UsdGeom, Gf)
                 c = calibration
                 focal = 24.0
-                camera.CreateProjectionAttr('perspective')
-                camera.CreateFocalLengthAttr(focal)
-                camera.CreateHorizontalApertureAttr(c.width * focal / float(c.K_left[0, 0]))
-                camera.CreateVerticalApertureAttr(c.height * focal / float(c.K_left[1, 1]))
-                camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10.0))
-                cfg = TiledCameraCfg(prim_path=path, spawn=None, width=c.width, height=c.height, data_types=['rgb'], update_period=0.0, update_latest_camera_pose=True, debug_vis=False)
+                authored_paths = {}
+                for i in range(self.n):
+                    parent = f'{rig_path}/env_{i}'
+                    UsdGeom.Xform.Define(self.stage, parent)
+                    path = f'{parent}/Camera'
+                    authored_paths[path] = i
+                    camera = UsdGeom.Camera.Define(self.stage, path)
+                    author_standard_camera_ops(camera, UsdGeom, Gf)
+                    camera.CreateProjectionAttr('perspective')
+                    camera.CreateFocalLengthAttr(focal)
+                    camera.CreateHorizontalApertureAttr(c.width * focal / float(c.K_left[0, 0]))
+                    camera.CreateVerticalApertureAttr(c.height * focal / float(c.K_left[1, 1]))
+                    camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10.0))
+                path_expr = path if self.n == 1 else rig_path + '/env_.*/Camera'
+                cfg = TiledCameraCfg(prim_path=path_expr, spawn=None, width=c.width, height=c.height,
+                                     data_types=['rgb'], update_period=0.0, update_latest_camera_pose=True, debug_vis=False)
 
                 class ExplicitTiledCamera(TiledCamera):
 
@@ -1261,6 +1267,12 @@ class SequentialNativeStereoReader:
                 if tiled_stere_nativ__Path(tiled_stere_nativ__inspect.getfile(type(sensor._view))).resolve() != tiled_stere_nativ__Path(sources['xform_view']['path']).resolve():
                     raise ValueError('imported camera view differs from audited installation')
                 prepare_renderer_view(sensor._view)
+                self.camera_paths = [str(prim.GetPath()) for prim in sensor._sensor_prims]
+                if len(self.camera_paths) != self.n or set(self.camera_paths) != authored_paths.keys():
+                    raise ValueError('tiled camera rows differ from the authored environment IDs')
+                rows = [authored_paths[path] for path in self.camera_paths]
+                self.authored_from_view = tiled_stere_nativ__torch.tensor(rows, device=self.device)
+                self.view_from_authored = self.authored_from_view.argsort()
                 paths = sensor.render_product_paths
                 if paths != [self.resources.product.path]:
                     raise ValueError('tiled render product identity differs')
@@ -1289,10 +1301,10 @@ class SequentialNativeStereoReader:
         from isaaclab.utils.math import quat_from_matrix
         transform = getattr(self.calibration, 'T_world_' + side).to(device=self.device, dtype=tiled_stere_nativ__torch.float32)
         position = transform[:3, 3][None] + self.origins.to(device=self.device, dtype=tiled_stere_nativ__torch.float32)
-        rotation = quat_from_matrix(transform[:3, :3])[None]
+        rotation = quat_from_matrix(transform[:3, :3])[None].repeat(self.n, 1)
         k = getattr(self.calibration, 'K_' + side)[None].to(device=self.device, dtype=tiled_stere_nativ__torch.float32)
-        self.sensor.set_intrinsic_matrices(k, focal_length=24.0)
-        self.sensor.set_world_poses(positions=position, orientations=rotation, convention='ros')
+        self.sensor.set_intrinsic_matrices(k.repeat(self.n, 1, 1), focal_length=24.0)
+        self.sensor.set_world_poses(positions=position[self.authored_from_view], orientations=rotation, convention='ros')
         self.side = side
 
     def read_clock(self):
@@ -1308,8 +1320,9 @@ class SequentialNativeStereoReader:
         transform[:, :3, 3] = data.pos_w.to(tiled_stere_nativ__torch.float64)
         from pxr import Usd
         from pxr import UsdGeom
-        validate_usd_camera_pose(self.stage, self.path, transform, Usd, UsdGeom)
-        return (data.intrinsic_matrices.clone(), transform)
+        for index, path in enumerate(self.camera_paths):
+            validate_usd_camera_pose(self.stage, path, transform[index:index + 1], Usd, UsdGeom)
+        return data.intrinsic_matrices[self.view_from_authored], transform[self.view_from_authored]
 
     def read(self):
         if self._closed:
@@ -1326,7 +1339,7 @@ class SequentialNativeStereoReader:
                 raise ValueError('unexpected native RGB shape')
             if image.dtype != tiled_stere_nativ__torch.uint8:
                 raise ValueError('native RGB must retain audited uint8 source')
-            rgb = image.permute(0, 3, 1, 2).contiguous().float() / 255.0
+            rgb = image[self.view_from_authored].permute(0, 3, 1, 2).contiguous().float() / 255.0
             (k, transform) = self._readback()
         after = self.read_clock()
         if before != after:
@@ -1627,11 +1640,11 @@ class TiledStereoCapture:
 
 
 def rod_preview_mesh(nodes, radius):
-    """Return a capped display tube centered on all 41 measured material nodes."""
+    """Return a capped display tube centered on the measured material nodes."""
     np = depth_hand_point__np
     nodes = np.asarray(nodes, dtype=np.float64)
-    if nodes.shape != (41, 3) or not np.isfinite(nodes).all() or not np.isfinite(radius) or radius <= 0:
-        raise ValueError('preview requires 41 finite rod nodes and the positive contact radius')
+    if nodes.ndim != 2 or nodes.shape[1] != 3 or len(nodes) < 2 or not np.isfinite(nodes).all() or not np.isfinite(radius) or radius <= 0:
+        raise ValueError('preview requires at least two finite xyz nodes and a positive contact radius')
     segments = np.diff(nodes, axis=0)
     lengths = np.linalg.norm(segments, axis=1)
     if (lengths <= 1e-12).any():

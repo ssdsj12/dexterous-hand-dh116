@@ -1,0 +1,1103 @@
+"""Calibrated stereo measurements for the routing task."""
+
+from dataclasses import dataclass
+from itertools import product
+
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.signal import savgol_filter
+
+from dh116.physics.bore import BoreSpec
+from dh116.physics.stereo_match import wire_colour_mask
+from dh116.physics.vision import StereoCalibration, rectify_rgb
+
+
+# Order on the bore entry plane: +across, -across, +up, -up.
+BORE_MARKER_COLORS = (
+    (0.06, 0.95, 0.06),
+    (0.06, 0.10, 0.95),
+    (0.95, 0.06, 0.95),
+    (0.06, 0.95, 0.95),
+)
+BORE_MARKER_RADIUS_M = 0.019
+_MARKER_OFFSETS = np.array([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]])
+
+
+def bore_marker_centers(bore: BoreSpec, *, radius_m: float = BORE_MARKER_RADIUS_M) -> np.ndarray:
+    """Place appearance-only markers around the upstream bore face."""
+    across, forward, up = bore.frame.T
+    entry = np.asarray(bore.center_m) - 0.5 * bore.axial_thickness_m * forward
+    return entry + radius_m * (_MARKER_OFFSETS @ np.stack((across, up)))
+
+
+@dataclass(frozen=True)
+class BoreFitPrior:
+    """Fixed board lattice, marker layout and the bore forward hemisphere."""
+
+    slot: str
+    grid_origin_m: tuple[float, float, float]
+    grid_spacing_m: float = 0.05
+    axial_thickness_m: float = 0.004
+    forward_hint_xyz: tuple[float, float, float] = (0., 1., 0.)
+    markers_radius_m: float = BORE_MARKER_RADIUS_M
+    board_normal_xyz: tuple[float, float, float] = (1., 0., 0.)
+    grid_axes_xyz: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+        (0., 1., 0.), (0., 0., 1.),
+    )
+
+    def __post_init__(self):
+        origin = np.asarray(self.grid_origin_m, dtype=float)
+        axes = np.asarray(self.grid_axes_xyz, dtype=float)
+        hint = np.asarray(self.forward_hint_xyz, dtype=float)
+        normal = np.asarray(self.board_normal_xyz, dtype=float)
+        scales = np.asarray((self.grid_spacing_m, self.axial_thickness_m, self.markers_radius_m))
+        if (
+            not self.slot or origin.shape != (3,) or axes.shape != (2, 3) or hint.shape != (3,)
+            or normal.shape != (3,) or not np.isfinite(normal).all()
+            or not np.isfinite(origin).all() or not np.isfinite(hint).all()
+            or not np.isfinite(scales).all() or np.any(scales <= 0)
+            or not np.allclose(axes @ axes.T, np.eye(2)) or np.linalg.norm(hint) < 1e-9
+            or np.linalg.norm(np.cross(normal, hint)) < 1e-9
+        ):
+            raise ValueError('invalid routing bore fit prior')
+
+
+@dataclass(frozen=True)
+class RoutingWireEstimate:
+    """Ordered centerline fragments and extension supported by both tip silhouettes."""
+
+    points_m: np.ndarray
+    segment_ids: np.ndarray
+    visible_length_m: float
+    tip_m: np.ndarray | None
+    tip_tangent_xyz: np.ndarray | None
+    valid: bool
+    tip_valid: bool
+    confidence: float
+    occluded: bool
+    fov_clipped: bool
+    reason: str
+    matched_fraction: float
+
+    def as_dict(self):
+        return dict(
+            points_m=self.points_m.tolist(), segment_ids=self.segment_ids.tolist(),
+            visible_length_m=self.visible_length_m,
+            tip_m=None if self.tip_m is None else self.tip_m.tolist(),
+            tip_tangent_xyz=None if self.tip_tangent_xyz is None else self.tip_tangent_xyz.tolist(),
+            valid=self.valid, tip_valid=self.tip_valid, confidence=self.confidence,
+            occluded=self.occluded, fov_clipped=self.fov_clipped, reason=self.reason,
+            matched_fraction=self.matched_fraction,
+            source='bilateral_orange_silhouette_epipolar_matching',
+        )
+
+
+@dataclass(frozen=True)
+class RoutingBoreEstimate:
+    """Raw continuous marker fit, with a separately classified board cell."""
+
+    slot: str
+    center_m: np.ndarray | None = None
+    axis_xyz: np.ndarray | None = None
+    entry_m: np.ndarray | None = None
+    valid: bool = False
+    confidence: float = 0.
+    grid_cell: tuple[int, int] | None = None
+    grid_residual_m: float | None = None
+    reprojection_rms_px: float | None = None
+    reason: str = 'markers_not_observed'
+    fov_clipped: bool = False
+    occluded: bool = False
+
+    def as_dict(self):
+        return dict(
+            slot=self.slot,
+            center_m=None if self.center_m is None else self.center_m.tolist(),
+            axis_xyz=None if self.axis_xyz is None else self.axis_xyz.tolist(),
+            entry_m=None if self.entry_m is None else self.entry_m.tolist(),
+            valid=self.valid, confidence=self.confidence, grid_cell=self.grid_cell,
+            grid_residual_m=self.grid_residual_m, reprojection_rms_px=self.reprojection_rms_px,
+            reason=self.reason, fov_clipped=self.fov_clipped, occluded=self.occluded,
+            source='bilateral_colored_bore_face_marker_reprojection',
+        )
+
+
+@dataclass(frozen=True)
+class RoutingStereoEstimate:
+    wire: RoutingWireEstimate
+    bores: tuple[RoutingBoreEstimate, ...]
+    calibration_sha256: str
+
+    def as_dict(self):
+        return dict(wire=self.wire.as_dict(), bores=[bore.as_dict() for bore in self.bores],
+                    calibration_sha256=self.calibration_sha256)
+
+
+class _RectifiedPair:
+    def __init__(self, calibration, workspace_bounds=None):
+        self.k = calibration.K_left.numpy()
+        self.inverse_k = np.linalg.inv(self.k)
+        self.poses = (calibration.T_world_left.numpy(), calibration.T_world_right.numpy())
+        self.focal_baseline = self.k[0, 0] * calibration.baseline_m
+        self.workspace_bounds = workspace_bounds
+
+    def in_workspace(self, points):
+        if self.workspace_bounds is None:
+            return np.ones(len(points), dtype=bool)
+        lower, upper = self.workspace_bounds
+        return np.all((points >= lower) & (points <= upper), axis=1)
+
+    def workspace_masks(self, height, width):
+        if self.workspace_bounds is None:
+            return None
+        corners = np.asarray(list(product(*zip(*self.workspace_bounds, strict=True))))
+        if any(np.any((corners - pose[:3, 3]) @ pose[:3, 2] <= 0.) for pose in self.poses):
+            raise ValueError('routing work volume must be in front of the calibrated cameras')
+        masks = []
+        for projected in self.project(corners):
+            pixels = np.rint(projected).astype(np.int32)
+            mask = np.zeros((height, width), dtype=np.uint8)
+            cv2.fillConvexPoly(mask, cv2.convexHull(pixels), 1)
+            masks.append(mask.astype(bool))
+        return tuple(masks)
+
+    def triangulate(self, left, right):
+        depth = self.focal_baseline / (left[:, 0] - right[:, 0])
+        uv = (left + right) * 0.5
+        uv[:, 0] = left[:, 0]
+        optical = np.column_stack((uv, np.ones(len(uv)))) @ self.inverse_k.T
+        pose = self.poses[0]
+        return (optical * depth[:, None]) @ pose[:3, :3].T + pose[:3, 3]
+
+    def project(self, points):
+        pixels = []
+        for pose in self.poses:
+            optical = (points - pose[:3, 3]) @ pose[:3, :3]
+            pixels.append((optical @ self.k.T)[:, :2] / optical[:, 2:])
+        return np.stack(pixels)
+
+
+def _components(mask):
+    """Label only the foreground bounding rectangle and return its image offset."""
+    binary = mask.astype(np.uint8)
+    x, y, width, height = cv2.boundingRect(binary)
+    if width == 0:
+        return (x, y), np.empty((0, 0), dtype=np.int32), np.empty((0, 5), dtype=np.int32)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary[y:y + height, x:x + width], connectivity=8,
+    )
+    return (x, y), labels, stats
+
+
+def _marker_pixels(image, supported):
+    """Read one connected component per marker color; refuse competing blobs."""
+    red, green, blue = np.moveaxis(image, -1, 0)
+    chroma = (
+        green - np.maximum(red, blue),
+        blue - np.maximum(red, green),
+        np.minimum(red, blue) - green,
+        np.minimum(green, blue) - red,
+    )
+    points = []
+    clipped = False
+    for score in chroma:
+        (x0, y0), _, stats = _components((score > 0.14) & supported)
+        ids = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 2) + 1
+        if len(ids) != 1:
+            return None, clipped, 'ambiguous_markers' if len(ids) else 'markers_not_observed'
+        marker_id = ids[0]
+        x, y, width, height, area = stats[marker_id]
+        x, y = x + x0, y + y0
+        x_start, y_start = max(x - 1, 0), max(y - 1, 0)
+        xs, ys = slice(x_start, x + width + 1), slice(y_start, y + height + 1)
+        clipped |= (
+            x == 0 or y == 0 or x + width == score.shape[1] or y + height == score.shape[0]
+            or not supported[ys, xs].all()
+        )
+        # Reject larger colored scene surfaces as marker evidence.
+        if width > 24 or height > 24 or area > 250:
+            return None, clipped, 'ambiguous_markers'
+        # Chroma in an antialiased fringe gives subpixel information discarded by the mask.
+        weights = np.maximum(score[ys, xs] - 0.025, 0.0)
+        rr, cc = np.indices(weights.shape)
+        points.append((
+            x_start + 0.5 + np.average(cc, weights=weights),
+            y_start + 0.5 + np.average(rr, weights=weights),
+        ))
+    return np.asarray(points), clipped, 'observed'
+
+
+def _fit_bore(images, masks, pair, prior, near_m, far_m):
+    observed = [_marker_pixels(image, mask) for image, mask in zip(images, masks)]
+    clipped = any(row[1] for row in observed)
+    if clipped or any(row[0] is None for row in observed):
+        reason = 'markers_fov_clipped' if clipped else next(row[2] for row in observed if row[0] is None)
+        return RoutingBoreEstimate(prior.slot, reason=reason, fov_clipped=clipped,
+                                   occluded=reason == 'markers_not_observed')
+    pixels = np.stack([row[0] for row in observed])
+    left, right = pixels
+    disparity = left[:, 0] - right[:, 0]
+    if (
+        np.any(np.abs(left[:, 1] - right[:, 1]) > 2.0)
+        or np.any(disparity < pair.focal_baseline / far_m)
+        or np.any(disparity > pair.focal_baseline / near_m)
+    ):
+        return RoutingBoreEstimate(prior.slot, reason='invalid_marker_correspondences')
+
+    xyz = pair.triangulate(left, right)
+    initial_center = xyz.mean(axis=0)
+    hint = np.asarray(prior.forward_hint_xyz, dtype=float)
+    hint /= np.linalg.norm(hint)
+    normal = np.asarray(prior.board_normal_xyz, dtype=float)
+    normal /= np.linalg.norm(normal)
+    tilt_first = np.cross(normal, hint)
+    tilt_first /= np.linalg.norm(tilt_first)
+    basis = np.stack((tilt_first, np.cross(hint, tilt_first)))
+    guess = np.cross(xyz[2] - xyz[3], xyz[0] - xyz[1])
+    guess /= np.linalg.norm(guess).clip(1e-9)
+    tilt = basis @ guess / max(0.2, float(hint @ guess))
+
+    def direction(tilt):
+        forward = hint + tilt @ basis
+        return forward / np.linalg.norm(forward)
+
+    def residual(x):
+        axis = direction(x[3:])
+        across = normal - (normal @ axis) * axis
+        across /= np.linalg.norm(across)
+        up = np.cross(across, axis)
+        positions = x[:3] + prior.markers_radius_m * (_MARKER_OFFSETS @ np.stack((across, up)))
+        return (pair.project(positions) - pixels).ravel()
+
+    fit = least_squares(
+        residual, np.r_[initial_center, tilt],
+        loss='soft_l1', f_scale=0.6, max_nfev=60,
+    )
+    axis = direction(fit.x[3:])
+    reprojection = float(np.sqrt(np.mean(fit.fun**2)))
+    max_error = float(np.linalg.norm(fit.fun.reshape(2, 4, 2), axis=-1).max())
+    if not fit.success or reprojection > 1.0 or max_error > 2.0 or axis @ hint < 0.35:
+        return RoutingBoreEstimate(prior.slot, reason='inconsistent_bore_pose',
+                                   reprojection_rms_px=reprojection)
+
+    entry = fit.x[:3]
+    center = entry + 0.5 * prior.axial_thickness_m * axis
+    if not pair.in_workspace(center[None])[0]:
+        return RoutingBoreEstimate(prior.slot, reason='bore_outside_work_volume')
+    grid_m = np.asarray(prior.grid_axes_xyz) @ (center - prior.grid_origin_m)
+    spacing = prior.grid_spacing_m
+    cell = np.round(grid_m / spacing).astype(int)
+    offsets = np.abs(grid_m - cell * spacing)
+    grid_clear = bool(np.all(offsets < 0.4 * spacing))
+    confidence = float(np.clip(1 - reprojection, 0., 1.))
+    return RoutingBoreEstimate(
+        prior.slot, center_m=center, axis_xyz=axis, entry_m=entry, valid=True,
+        confidence=confidence, grid_cell=tuple(map(int, cell)) if grid_clear else None,
+        grid_residual_m=float(np.linalg.norm(offsets)), reprojection_rms_px=reprojection,
+        reason='ok' if grid_clear else 'ambiguous_grid_cell',
+    )
+
+
+@dataclass(frozen=True)
+class _WireTrace:
+    points_px: np.ndarray
+    fov_clipped: bool
+    end_clipped: bool
+
+
+def _wire_traces(mask, supported, max_width_px):
+    """Extract one medial sample per column of each visible, unbranched ribbon."""
+    (x0, y0), labels, stats = _components(mask & supported)
+    traces = []
+    for index, (x, y, width, height, area) in enumerate(stats[1:], start=1):
+        if width < 6 or area < 12:
+            continue
+        rows, columns = np.nonzero(labels[y:y + height, x:x + width] == index)
+        counts = np.bincount(columns, minlength=width)
+        low = np.full(width, height)
+        high = np.full(width, -1)
+        np.minimum.at(low, columns, rows)
+        np.maximum.at(high, columns, rows)
+        thickness = high - low + 1
+        clean = np.flatnonzero((counts == thickness) & (thickness <= max_width_px))
+        for run in np.split(clean, np.flatnonzero(np.diff(clean) > 1) + 1):
+            if len(run) < 6:
+                continue
+            u = x0 + x + run
+            lo, hi = y0 + y + low[run], y0 + y + high[run]
+            # Camera pixel-coordinate convention places pixel centers at index + 0.5.
+            v = 0.5 * (lo + hi) + 0.5
+            window = min(19, len(v) if len(v) % 2 else len(v) - 1)
+            v = savgol_filter(v, window, 2)
+            left = np.maximum(u - 1, 0)
+            right = np.minimum(u + 1, mask.shape[1] - 1)
+            top = np.maximum(lo - 1, 0)
+            bottom = np.minimum(hi + 1, mask.shape[0] - 1)
+            clipped = (
+                (u == 0) | (u == mask.shape[1] - 1) | (lo == 0) | (hi == mask.shape[0] - 1)
+                | ~supported[top, u] | ~supported[bottom, u]
+                | ~supported[np.floor(v).astype(int).clip(0, mask.shape[0] - 1), left]
+                | ~supported[np.floor(v).astype(int).clip(0, mask.shape[0] - 1), right]
+            )
+            traces.append(_WireTrace(
+                np.column_stack((u + 0.5, v)), bool(clipped.any()), bool(clipped[-3:].any()),
+            ))
+    return sorted(traces, key=lambda trace: trace.points_px[0, 0])
+
+
+def _unique_crossings(query, sources, sign, disparity_bounds):
+    """Return unique compatible subpixel intersections with each query epipolar row."""
+    query_x, query_y, query_slope = query.T
+    crossings = []
+    for trace in sources:
+        x, y = trace.points_px.T
+        # Cross each row using the same half-open interval rule on both eyes.
+        intersects = (y[:-1] <= query_y[:, None]) != (y[1:] <= query_y[:, None])
+        row, edge = np.nonzero(intersects)
+        slope = y[edge + 1] - y[edge]
+        target_x = x[edge] + (query_y[row] - y[edge]) / slope
+        disparity = sign * (query_x[row] - target_x)
+        plausible = (
+            (np.abs(slope) >= 0.07) & (slope * query_slope[row] > 0.)
+            & (disparity >= disparity_bounds[0]) & (disparity <= disparity_bounds[1])
+        )
+        crossings.append(np.column_stack((row[plausible], target_x[plausible], slope[plausible])))
+    candidates = np.concatenate(crossings)
+    matched = np.full((len(query), 2), np.nan)
+    for row in np.unique(candidates[:, 0]).astype(int):
+        options = candidates[candidates[:, 0] == row, 1:]
+        if np.ptp(options[:, 0]) <= 1.5:
+            matched[row] = options.mean(axis=0)
+    return matched
+
+
+def _matched_wire_fragments(traces, pair, bounds):
+    fragments = []
+    total_samples = 0
+    for trace in traces[0]:
+        pixels = trace.points_px
+        if len(pixels) < 8:
+            continue
+        # A genuine cap does not have to provide a stable silhouette slope.
+        sample = np.arange(2, len(pixels) - 2, 3)
+        total_samples += len(sample)
+        slope = np.gradient(pixels[:, 1])[sample]
+        query = np.column_stack((pixels[sample], slope))
+        right = _unique_crossings(query, traces[1], 1, bounds)
+        found = np.isfinite(right[:, 0]) & (np.abs(slope) >= 0.07)
+        indices = sample[found]
+        if len(indices) < 4:
+            continue
+        left_px = pixels[indices]
+        right_px = np.column_stack((right[found, 0], left_px[:, 1]))
+        reverse = _unique_crossings(np.column_stack((right_px, right[found, 1])), traces[0], -1, bounds)
+        reciprocal = np.abs(reverse[:, 0] - left_px[:, 0]) <= 1.5
+        left_px, right_px = left_px[reciprocal], right_px[reciprocal]
+        if len(left_px) < 4:
+            continue
+        points = pair.triangulate(left_px, right_px)
+        inside = pair.in_workspace(points)
+        left_px, right_px, points = left_px[inside], right_px[inside], points[inside]
+        disparity = left_px[:, 0] - right_px[:, 0]
+        bad_step = (
+            (np.diff(left_px[:, 0]) > 10.)
+            | (np.diff(right_px[:, 0]) <= 0.)
+            | (np.abs(np.diff(disparity)) > 3.)
+            | (np.linalg.norm(np.diff(points, axis=0), axis=1) > 0.065)
+        )
+        for block in np.split(np.arange(len(points)), np.flatnonzero(bad_step) + 1):
+            if len(block) < 4:
+                continue
+            window = min(11, len(block) if len(block) % 2 else len(block) - 1)
+            smooth = savgol_filter(points[block], window, 2, axis=0)
+            if pair.in_workspace(smooth).all():
+                fragments.append((left_px[block], smooth))
+    return fragments, total_samples
+
+
+def _measure_tip(traces, fragments, pair, bounds, radius_m):
+    left_end, right_end = (max(eye, key=lambda trace: trace.points_px[-1, 0]) for eye in traces)
+    if left_end.end_clipped or right_end.end_clipped:
+        return None, None
+    last_px, points = fragments[-1]
+    if left_end.points_px[-1, 0] - last_px[-1, 0] > 9.:
+        return None, None
+    lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    back_m = np.r_[np.cumsum(lengths[::-1])[::-1], 0.]
+    useful = back_m <= 0.075
+    if useful.sum() < 4 or np.ptp(back_m[useful]) < 0.019:
+        return None, None
+    tangent = -np.polynomial.polynomial.polyfit(back_m[useful], points[useful], 1)[1]
+    tangent /= np.linalg.norm(tangent)
+    image_ends = np.stack((left_end.points_px[-1], right_end.points_px[-1]))
+    disparity = image_ends[0, 0] - image_ends[1, 0]
+    if not bounds[0] <= disparity <= bounds[1]:
+        return None, None
+    # Match both silhouette cap extremities along the independently reconstructed tangent.
+    projected = pair.project(np.stack((points[-1], points[-1] + 0.015 * tangent)))
+    px_per_m = (projected[:, 1] - projected[:, 0]) / 0.015
+    if np.any(px_per_m[:, 0] <= 0):
+        return None, None
+    delta = image_ends[:, 0] - projected[:, 0, 0]
+    extension = float(delta @ px_per_m[:, 0] / np.sum(px_per_m[:, 0]**2))
+    if not -0.012 <= extension <= 0.035 or np.max(np.abs(delta - extension * px_per_m[:, 0])) > 2.2:
+        return None, None
+    cap = points[-1] + extension * tangent
+    residual = pair.project(cap[None])[:, 0, 1] - image_ends[:, 1]
+    if np.max(np.abs(residual)) > 2.2:
+        return None, None
+    tip = cap - 0.6 * radius_m * tangent
+    return (tip, tangent) if pair.in_workspace(tip[None])[0] else (None, None)
+
+
+def _fit_wire(masks, supported, pair, near_m, far_m, radius_m):
+    max_width_px = max(8, 3.5 * pair.k[0, 0] * radius_m / near_m)
+    traces = [_wire_traces(mask, region, max_width_px) for mask, region in zip(masks, supported)]
+    clipped = any(trace.fov_clipped for eye in traces for trace in eye)
+    bilateral = all(traces)
+    occluded = bool(traces[0]) != bool(traces[1]) or any(len(eye) > 1 for eye in traces)
+    bounds = (pair.focal_baseline / far_m, pair.focal_baseline / near_m)
+    fragments, sample_count = _matched_wire_fragments(traces, pair, bounds) if bilateral else ([], 0)
+    if not fragments:
+        reason = 'wire_stereo_ambiguous' if bilateral else 'wire_not_observed_in_both_views'
+        return RoutingWireEstimate(
+            np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None, False, False, 0.,
+            occluded, clipped, reason, 0.,
+        )
+    points = np.concatenate([block for _, block in fragments])
+    segments = np.repeat(np.arange(len(fragments)), [len(block) for _, block in fragments])
+    length = float(sum(np.linalg.norm(np.diff(block, axis=0), axis=1).sum() for _, block in fragments))
+    matched_fraction = len(points) / sample_count
+    tip, tangent = _measure_tip(traces, fragments, pair, bounds, radius_m)
+    valid_tip = tip is not None
+    if clipped:
+        reason = 'wire_fov_clipped'
+    elif occluded or len(fragments) > 1 or matched_fraction < 0.72:
+        reason = 'wire_partial_stereo'
+    else:
+        reason = 'ok' if valid_tip else 'tip_not_observed'
+    return RoutingWireEstimate(
+        points, segments, length, tip, tangent, True, valid_tip, float(matched_fraction),
+        occluded, clipped, reason, float(matched_fraction),
+    )
+
+
+class RoutedStereoEstimator:
+    """Estimate from stereo RGB with the routing tip at the positive image-column end."""
+
+    def __init__(
+        self, calibration: StereoCalibration, *, near_m: float = 0.45, far_m: float = 2.5,
+        wire_radius_m: float = 0.005, bore_priors: tuple[BoreFitPrior, ...] = (),
+        workspace_bounds_m=None,
+    ):
+        if not isinstance(calibration, StereoCalibration):
+            raise TypeError('StereoCalibration required')
+        if not 0 < near_m < far_m or not np.isfinite(far_m) or not 0 < wire_radius_m < near_m:
+            raise ValueError('invalid routing stereo depth bounds or wire radius')
+        if len(bore_priors) > 1:
+            raise ValueError('routing marker arrangement identifies a single bore per camera pair')
+        self.calibration = calibration
+        self.near_m = near_m
+        self.far_m = far_m
+        self.wire_radius_m = wire_radius_m
+        self.bore_priors = tuple(bore_priors)
+        self.workspace_bounds = None
+        if workspace_bounds_m is not None:
+            workspace = np.array(workspace_bounds_m, dtype=np.float64, copy=True)
+            if workspace.shape != (2, 3) or not np.isfinite(workspace).all() or np.any(workspace[1] <= workspace[0]):
+                raise ValueError('ordered finite XYZ routing work volume required')
+            self.workspace_bounds = workspace
+        self._workspace_masks = None
+        self._workspace_calibration_sha256 = None
+
+    def estimate(self, left_rgb, right_rgb) -> tuple[RoutingStereoEstimate, ...]:
+        """Return independent measurements for each BCHW frame pair."""
+        left, right, calibration, left_valid, right_valid = rectify_rgb(
+            left_rgb, right_rgb, self.calibration, return_masks=True,
+        )
+        images = [image.detach().cpu() for image in (left, right)]
+        supported = [mask.detach().cpu().numpy() for mask in (left_valid, right_valid)]
+        wire = [wire_colour_mask(image).numpy() for image in images]
+        colors = [image.permute(0, 2, 3, 1).numpy() for image in images]
+        pair = _RectifiedPair(calibration, self.workspace_bounds)
+        calibration_sha = calibration.sha256
+        if self._workspace_calibration_sha256 != calibration_sha:
+            self._workspace_masks = pair.workspace_masks(calibration.height, calibration.width)
+            self._workspace_calibration_sha256 = calibration_sha
+        if self._workspace_masks is not None:
+            supported = [mask & workspace[None] for mask, workspace in zip(supported, self._workspace_masks, strict=True)]
+        results = []
+        for lane, (left_mask, right_mask) in enumerate(zip(*wire)):
+            views = [image[lane] for image in colors]
+            valid = [mask[lane] for mask in supported]
+            estimate = _fit_wire(
+                (left_mask, right_mask), valid, pair, self.near_m, self.far_m, self.wire_radius_m,
+            )
+            bores = tuple(
+                _fit_bore(views, valid, pair, prior, self.near_m, self.far_m)
+                for prior in self.bore_priors
+            )
+            results.append(RoutingStereoEstimate(estimate, bores, calibration_sha))
+        return tuple(results)
+
+
+def _angle_deg(first, second):
+    cosine = (first @ second) / (np.linalg.norm(first) * np.linalg.norm(second))
+    return float(np.degrees(np.arccos(np.clip(cosine, -1., 1.))))
+
+
+def audit_routing_stereo(
+    estimate: RoutingStereoEstimate, *, wire_truth_m=None, bore_truth_by_slot=None,
+) -> dict:
+    """Compare estimates to simulator geometry for reporting only."""
+    report = dict(wire={}, bores={})
+    if wire_truth_m is not None:
+        truth = np.asarray(wire_truth_m, dtype=float)
+        if truth.ndim != 2 or truth.shape[1] != 3 or len(truth) < 2 or not np.isfinite(truth).all():
+            raise ValueError('wire audit requires finite ordered truth nodes')
+        delta = np.diff(truth, axis=0)
+        lengths = np.linalg.norm(delta, axis=1)
+        useful = lengths > 0.
+        if not useful.any() or lengths[-1] <= 0.:
+            raise ValueError('wire audit requires a nondegenerate truth tip segment')
+        truth_length = float(lengths.sum())
+        wire = estimate.wire
+        median = p95 = None
+        if wire.valid:
+            displacement = wire.points_m[:, None] - truth[:-1][None, useful]
+            fraction = (displacement * delta[useful]).sum(axis=2) / lengths[useful]**2
+            nearest = displacement - np.clip(fraction, 0., 1.)[:, :, None] * delta[useful]
+            error = np.min(np.linalg.norm(nearest, axis=2), axis=1)
+            median, p95 = float(np.median(error) * 1000), float(np.percentile(error, 95) * 1000)
+        report['wire'] = dict(
+            truth_length_m=truth_length,
+            visible_length_error_mm=float(1000 * (wire.visible_length_m - truth_length)) if wire.valid else None,
+            centerline_median_error_mm=median, centerline_p95_error_mm=p95,
+            tip_error_mm=float(1000 * np.linalg.norm(wire.tip_m - truth[-1])) if wire.tip_valid else None,
+            tangent_error_deg=_angle_deg(wire.tip_tangent_xyz, delta[-1]) if wire.tip_valid else None,
+        )
+    for bore in estimate.bores:
+        truth = (bore_truth_by_slot or {}).get(bore.slot)
+        if truth is not None:
+            axis = truth.frame[:, 1]
+            entry = np.asarray(truth.center_m) - 0.5 * truth.axial_thickness_m * axis
+            report['bores'][bore.slot] = dict(
+                center_error_mm=float(1000 * np.linalg.norm(bore.center_m - truth.center_m)) if bore.valid else None,
+                entry_error_mm=float(1000 * np.linalg.norm(bore.entry_m - entry)) if bore.valid else None,
+                axis_error_deg=_angle_deg(bore.axis_xyz, axis) if bore.valid else None,
+            )
+    return report
+
+
+def _identification_rejection(field, reason, **diagnostics):
+    return dict(valid=False, reason=reason, uncertainty_m=None, **{field: None}, **diagnostics)
+
+
+def _gravity_tangent_fit(horizontal_steps, down_steps):
+    """Fit signed tangent rotation to integrated self-weight moment per unit weight."""
+    segment_lengths = np.hypot(horizontal_steps, down_steps)
+    length_from_tip = np.cumsum(segment_lengths[::-1])[::-1]
+    cosine = horizontal_steps / segment_lengths
+    angles = np.arctan2(down_steps, horizontal_steps)
+    # Exact interval integration of the piecewise-linear measured centerline.
+    # M(s)/q = integral_s^L (L-u) cos(theta(u)) du and theta' = M/(q L_g^3).
+    moment_steps = horizontal_steps * (length_from_tip - segment_lengths / 2.0)
+    left_moment = np.cumsum(moment_steps[::-1])[::-1]
+
+    def integral(width):
+        return width * (
+            left_moment - cosine * width * (length_from_tip / 2.0 - width / 6.0)
+        )
+
+    prefix = np.r_[0.0, np.cumsum(integral(segment_lengths)[:-1])]
+    moment_integral = prefix + integral(segment_lengths / 2.0)
+    predictor = moment_integral - moment_integral.mean()
+    observed = angles - angles.mean()
+    norm_squared = float(predictor @ predictor)
+    inverse_length_cubed = float(predictor @ observed) / norm_squared
+    residual = observed - inverse_length_cubed * predictor
+    amplification = float(np.abs(predictor).sum()) / norm_squared
+    return inverse_length_cubed, angles, residual, segment_lengths, amplification
+
+
+def estimate_gravity_length(
+    centerline_xyz_m,
+    velocities_xyz_m_s,
+    *,
+    gravity_world_m_s2,
+    rest_span_m,
+    position_uncertainty_m,
+    boundary_verified,
+):
+    """Estimate L_g = (EI / weight_per_length)^(1/3) from a measured overhang.
+
+    Positions and velocities are corresponding world XYZ samples ordered from
+    the support end to a free physical tip. Boundary verification entails a
+    settled, unsupported span downstream of the root and a uniform, naturally
+    straight elastic rod. Fit the finite-length inextensible planar equilibrium
+    under self-weight; the root angle is an inferred nuisance parameter.
+    The uncertainties are absolute position and length uncertainty in meters.
+    """
+    field = 'gravity_length_m'
+    if boundary_verified is not True:
+        return _identification_rejection(field, 'unverified_cantilever_boundary')
+    try:
+        nodes = np.asarray(centerline_xyz_m, dtype=np.float64)
+        velocities = np.asarray(velocities_xyz_m_s, dtype=np.float64)
+        gravity = np.asarray(gravity_world_m_s2, dtype=np.float64)
+        calibration = np.asarray([rest_span_m, position_uncertainty_m], dtype=np.float64)
+    except (TypeError, ValueError):
+        return _identification_rejection(field, 'invalid_gravity_measurement')
+    if (
+        nodes.ndim != 2 or nodes.shape[1:] != (3,) or len(nodes) < 8
+        or velocities.shape != nodes.shape or gravity.shape != (3,) or calibration.shape != (2,)
+        or not all(np.isfinite(values).all() for values in (nodes, velocities, gravity, calibration))
+        or np.any(calibration <= 0.0) or np.linalg.norm(gravity) < 1e-6
+    ):
+        return _identification_rejection(field, 'invalid_gravity_measurement')
+
+    span, position_error = calibration
+    max_speed = float(np.linalg.norm(velocities, axis=1).max())
+    if max_speed > 0.005:
+        return _identification_rejection(field, 'not_quasi_static', max_speed_m_s=max_speed)
+
+    down = gravity / np.linalg.norm(gravity)
+    relative_nodes = nodes - nodes[0]
+    z = relative_nodes @ down
+    horizontal_tip = relative_nodes[-1] - z[-1] * down
+    horizontal_span = np.linalg.norm(horizontal_tip)
+    if horizontal_span < 0.15 * span:
+        return _identification_rejection(field, 'insufficient_horizontal_excitation')
+    horizontal = horizontal_tip / horizontal_span
+    off_plane = relative_nodes @ np.cross(horizontal, down)
+    off_plane_error = float(np.abs(off_plane).max())
+    if off_plane_error > max(3.0 * position_error, 0.015 * span):
+        return _identification_rejection(field, 'nonplanar_overhang', max_out_of_plane_m=off_plane_error)
+
+    step_x = np.diff(relative_nodes @ horizontal)
+    step_z = np.diff(z)
+    lengths = np.hypot(step_x, step_z)
+    measured_span = float(lengths.sum())
+    relative_strain = abs(measured_span - span) / span
+    if relative_strain > 0.01 + 2.0 * position_error / span:
+        return _identification_rejection(
+            field, 'unsupported_axial_strain',
+            rest_span_m=float(span), measured_arc_length_m=measured_span,
+        )
+    if (
+        np.any(lengths <= 10.0 * position_error) or np.any(step_x <= 0.015 * lengths)
+        or lengths.max() > measured_span / 6.0
+    ):
+        return _identification_rejection(field, 'unsupported_centerline_sampling')
+
+    slope, angles, residual, _, amplification = _gravity_tangent_fit(step_x, step_z)
+    angle_noise = float(np.arcsin(2.0 * position_error / lengths.min()))
+    if slope <= 0.0 or np.ptp(angles) <= max(0.035, 8.0 * angle_noise):
+        return _identification_rejection(field, 'insufficient_gravity_bend')
+    rms = float(np.sqrt(np.mean(residual**2)))
+    if rms > max(0.01, 3.0 * angle_noise) or np.abs(residual).max() > max(0.035, 6.0 * angle_noise):
+        return _identification_rejection(field, 'gravity_equilibrium_residual', tangent_residual_rad=rms)
+
+    # A bound on differential angle error is propagated through the slope,
+    # without assuming independent errors between neighboring tangent samples.
+    # Include span/planarity mismatch and a resolution allowance for midpoint quadrature.
+    geometry_error = (
+        relative_strain + 4.0 * position_error / span
+        + (off_plane_error / span) + (lengths.max() / measured_span)**2
+    )
+    slope_error = amplification * (angle_noise + rms) + 3.0 * slope * geometry_error
+    if slope_error >= 0.6 * slope:
+        return _identification_rejection(field, 'gravity_length_poorly_resolved', tangent_residual_rad=rms)
+    length = slope ** (-1.0 / 3.0)
+    uncertainty = max(length - (slope + slope_error) ** (-1.0 / 3.0),
+                      (slope - slope_error) ** (-1.0 / 3.0) - length)
+    return dict(
+        valid=True, reason=None, gravity_length_m=length, uncertainty_m=float(uncertainty),
+        model='planar_finite_length_self_weight_cantilever', tangent_residual_rad=rms,
+        rest_span_m=float(span), measured_arc_length_m=measured_span, sample_count=len(nodes),
+        max_out_of_plane_m=off_plane_error, max_speed_m_s=max_speed,
+    )
+
+
+def identify_suspended_overhang(
+    centerline_xyz_m,
+    velocities_xyz_m_s,
+    rest_lengths_m,
+    contact_indices,
+    contact_normal_forces_n,
+    mesh_names,
+    *,
+    gravity_world_m_s2,
+    position_uncertainty_m,
+    rod_assumptions_verified,
+    capture_complete,
+    substeps,
+    clearance_verified,
+):
+    """Find a free overhang in one lane of a current, complete SDK contact snapshot.
+
+    Pair indices give substep, material node and mesh. Normal forces are the
+    corresponding unaveraged SDK values in N. The caller verifies that the
+    rod is settled, uniform and intrinsically straight, and that all external
+    loads and relevant clearances are covered by the snapshot.
+    """
+    field = 'gravity_length_m'
+    if capture_complete is not True:
+        return _identification_rejection(field, 'incomplete_contact_capture')
+    if clearance_verified is not True:
+        return _identification_rejection(field, 'unverified_overhang_clearance')
+    if rod_assumptions_verified is not True:
+        return _identification_rejection(field, 'unverified_rod_assumptions')
+    try:
+        nodes = np.asarray(centerline_xyz_m, dtype=np.float64)
+        velocities = np.asarray(velocities_xyz_m_s, dtype=np.float64)
+        rest = np.asarray(rest_lengths_m, dtype=np.float64)
+        rows = np.asarray(contact_indices)
+        forces = np.asarray(contact_normal_forces_n, dtype=np.float64)
+        names = tuple(mesh_names)
+    except (TypeError, ValueError):
+        return _identification_rejection(field, 'invalid_overhang_snapshot')
+    if (
+        nodes.ndim != 2 or nodes.shape[1:] != (3,) or len(nodes) < 8 or velocities.shape != nodes.shape
+        or rest.shape != (len(nodes) - 1,) or np.any(rest <= 0.0)
+        or rows.ndim != 2 or rows.shape[1:] != (3,) or not np.issubdtype(rows.dtype, np.integer)
+        or not isinstance(substeps, (int, np.integer)) or substeps < 2
+        or not names or not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names)
+        or np.any(rows < 0) or np.any(rows >= [substeps, len(nodes), len(names)])
+        or len(np.unique(rows, axis=0)) != len(rows)
+        or forces.shape != (len(rows),) or np.any(forces < -1e-5)
+        or not all(np.isfinite(values).all() for values in (nodes, velocities, rest, forces))
+    ):
+        return _identification_rejection(field, 'invalid_overhang_snapshot')
+
+    # Even an unloaded contact row can delimit the contact-bearing portion.
+    if len(rows) == 0:
+        return _identification_rejection(field, 'no_verified_free_overhang')
+
+    frame_candidates = []
+    for tip in (0, len(nodes) - 1):
+        distance = np.abs(rows[:, 1] - tip)
+        first_contact = int(distance.min())
+        if first_contact < 8:
+            continue
+        support = (distance <= first_contact + 2) & (forces >= 0.005)
+        slots = np.unique(rows[support, 2])
+        support_meshes = [names[slot] for slot in slots]
+        sides = {name.split('.')[0] for name in support_meshes}
+        if (
+            len(slots) < 2 or len(sides) != 1 or not sides.issubset({'left', 'right'})
+            or any('.finger' not in name or not name.endswith('_link') for name in support_meshes)
+            or np.any((distance <= first_contact + 2) & ~np.isin(rows[:, 2], slots))
+        ):
+            continue
+        step_coverage = np.bincount(rows[support, 0], minlength=substeps)
+        if any(len(np.unique(rows[support & (rows[:, 0] == step), 2])) < 2 for step in range(substeps)):
+            continue
+
+        direction = 1 if tip == 0 else -1
+        root = tip + direction * (first_contact - 1)
+        node_order = np.arange(root, tip - direction, -direction)
+        rest_span = float(rest[min(tip, root):max(tip, root)].sum())
+        estimate = estimate_gravity_length(
+            nodes[node_order], velocities[node_order],
+            gravity_world_m_s2=gravity_world_m_s2, rest_span_m=rest_span,
+            position_uncertainty_m=position_uncertainty_m, boundary_verified=True,
+        )
+        estimate.update(
+            node_indices=[int(root), int(tip)], support_meshes=support_meshes,
+            supporting_substeps=np.flatnonzero(step_coverage).tolist(),
+            support_peak_normal_force_n=float(forces[support].max()), rest_span_m=rest_span,
+        )
+        frame_candidates.append(estimate)
+
+    if not frame_candidates:
+        return _identification_rejection(field, 'no_verified_free_overhang')
+    return max(frame_candidates, key=lambda result: (result['valid'], result['rest_span_m']))
+
+
+def estimate_wire_diameter(
+    surface_points_world_m,
+    inward_normals_world,
+    pad_normal_forces_n,
+    *,
+    wire_tangents_world,
+    max_light_force_n,
+    gap_bias_m,
+    gap_bias_uncertainty_m,
+    surface_position_uncertainty_m,
+    max_compliance_m_per_n,
+    force_uncertainty_n=0.0,
+):
+    """Bound the unloaded diameter from calibrated, lightly loaded pad gaps.
+
+    Inputs are paired surface witnesses and inward normals, shape (N, 2, 3),
+    true compressive normal loads (N, 2), and a local centerline tangent per
+    paired section (N, 3). Geometry must be independently calibrated. Gap
+    bias is the measured gap minus the physical gap. Compliance bounds total
+    gap loss (rod and both pads) per N of the larger opposing force.
+    """
+    field = 'diameter_m'
+    try:
+        calibration = np.asarray(
+            [max_light_force_n, gap_bias_m, gap_bias_uncertainty_m,
+             surface_position_uncertainty_m, max_compliance_m_per_n, force_uncertainty_n],
+            dtype=np.float64,
+        )
+    except (TypeError, ValueError):
+        return _identification_rejection(field, 'missing_or_invalid_pad_calibration')
+    if (
+        calibration.shape != (6,) or not np.isfinite(calibration).all() or calibration[0] <= 0.0
+        or np.any(calibration[2:] < 0.0)
+    ):
+        return _identification_rejection(field, 'missing_or_invalid_pad_calibration')
+    force_cap, bias, bias_uncertainty, position_uncertainty, compliance, force_uncertainty = calibration
+
+    try:
+        points = np.asarray(surface_points_world_m, dtype=np.float64)
+        normals = np.asarray(inward_normals_world, dtype=np.float64)
+        tangents = np.asarray(wire_tangents_world, dtype=np.float64)
+        forces = np.asarray(pad_normal_forces_n, dtype=np.float64)
+    except (TypeError, ValueError):
+        return _identification_rejection(field, 'invalid_pad_measurements')
+    if (
+        points.ndim != 3 or points.shape[1:] != (2, 3) or len(points) == 0
+        or normals.shape != points.shape or tangents.shape != (len(points), 3)
+        or forces.shape != (len(points), 2)
+        or not all(np.isfinite(values).all() for values in (points, normals, tangents, forces))
+    ):
+        return _identification_rejection(field, 'invalid_pad_measurements')
+    if np.any(forces <= force_uncertainty) or np.any(forces + force_uncertainty > force_cap):
+        return _identification_rejection(field, 'outside_light_force_band')
+
+    tangent_lengths = np.linalg.norm(tangents, axis=1)
+    normal_lengths = np.linalg.norm(normals, axis=2)
+    if np.any(tangent_lengths < 1e-8) or np.any(np.abs(normal_lengths - 1.0) > 0.01):
+        return _identification_rejection(field, 'unsupported_pad_geometry')
+    tangents = tangents / tangent_lengths[:, None]
+    normals = normals / normal_lengths[..., None]
+    opposed = np.sum(normals[:, 0] * normals[:, 1], axis=1) <= -np.cos(np.deg2rad(10.0))
+    transverse = np.max(np.abs(np.einsum('nij,nj->ni', normals, tangents)), axis=1) <= np.sin(np.deg2rad(7.0))
+    if not np.all(opposed & transverse):
+        return _identification_rejection(field, 'unsupported_pad_geometry')
+    axis = normals[:, 0] - normals[:, 1]
+    axis /= np.linalg.norm(axis, axis=1)[:, None]
+    separation = points[:, 1] - points[:, 0]
+    gap = np.sum(separation * axis, axis=1)
+    offset = np.linalg.norm(separation - gap[:, None] * axis, axis=1)
+    if np.any(gap <= 0.0) or np.any(offset > np.maximum(4.0 * position_uncertainty, 0.05 * gap)):
+        return _identification_rejection(field, 'unsupported_pad_geometry')
+
+    corrected = gap - bias
+    gap_uncertainty = 2.0 * position_uncertainty + bias_uncertainty + np.linalg.norm(separation, axis=1) - gap
+    compression_bound = compliance * (forces.max(axis=1) + force_uncertainty)
+    lower = float(np.max(corrected - gap_uncertainty))
+    upper = float(np.min(corrected + gap_uncertainty + compression_bound))
+    if lower > upper:
+        return _identification_rejection(field, 'inconsistent_calibrated_gaps')
+    diameter = (lower + upper) / 2.0
+    uncertainty = (upper - lower) / 2.0
+    if lower <= 0.0 or uncertainty > 0.25 * diameter:
+        return _identification_rejection(field, 'diameter_poorly_resolved')
+    return dict(
+        valid=True, reason=None, diameter_m=diameter, uncertainty_m=uncertainty,
+        method='calibrated_opposed_pad_gaps_with_compression_bound',
+        measured_gaps_m=gap.tolist(), compression_bounds_m=compression_bound.tolist(),
+        gap_bias_m=float(bias), gap_bias_uncertainty_m=float(bias_uncertainty),
+        diameter_interval_m=[lower, upper], sample_count=len(points),
+    )
+
+
+def _sample_routing_pad_surface(center_world, direction_world, surface):
+    """Intersect a transverse ray with the first interior of the mesh SDF."""
+    from scipy.spatial.transform import Rotation
+    from dh116.physics.bore import trilinear_sdf_sample
+
+    mesh, world_pose = surface
+    values = np.asarray(mesh['values'])
+    origin = np.asarray(mesh['origin'], dtype=np.float64)
+    spacing = float(mesh['spacing'])
+    pose = np.asarray(world_pose, dtype=np.float64)
+    if (
+        values.ndim != 3 or min(values.shape) < 3 or origin.shape != (3,) or pose.shape != (7,)
+        or not np.isfinite(pose).all() or not np.isfinite(origin).all() or not np.isfinite(spacing)
+        or spacing <= 0.0 or abs(np.linalg.norm(pose[3:]) - 1.0) > 0.005
+    ):
+        return None
+    rotation = Rotation.from_quat(pose[[4, 5, 6, 3]]).as_matrix()
+    point = (center_world - pose[:3]) @ rotation
+    direction = direction_world @ rotation
+    grid_end = origin + (np.asarray(values.shape) - 1.000002) * spacing
+    moving = np.abs(direction) > 1e-12
+    if np.any((point[~moving] < origin[~moving]) | (point[~moving] > grid_end[~moving])):
+        return None
+    crossings = (np.stack((origin[moving], grid_end[moving])) - point[moving]) / direction[moving]
+    start = max(0.0, float(crossings.min(axis=0).max()) + 1e-10)
+    end = float(crossings.max(axis=0).min()) - 1e-10
+    if end <= start:
+        return None
+    sample_count = int(np.ceil(4.0 * (end - start) / spacing)) + 1
+    if sample_count > 10000:
+        return None
+    distances = np.linspace(start, end, sample_count)
+
+    def sample(offsets):
+        return trilinear_sdf_sample(values, origin, spacing, point + offsets[:, None] * direction)
+
+    sdf = sample(distances)
+    if not np.isfinite(sdf).all() or sdf[0] <= 0.0:
+        return None
+    negative = np.flatnonzero(sdf <= 0.0)
+    if len(negative) == 0:
+        return None
+    left, right = distances[negative[0] - 1:negative[0] + 1]
+    for _ in range(16):
+        mid = (left + right) / 2.0
+        if sample(np.array([mid]))[0] > 0:
+            left = mid
+        else:
+            right = mid
+    surface_distance = (left + right) / 2.0
+    local_point = point + surface_distance * direction
+    gradient_step = np.eye(3) * (spacing / 4.0)
+    sdf_plus = trilinear_sdf_sample(values, origin, spacing, local_point + gradient_step)
+    sdf_minus = trilinear_sdf_sample(values, origin, spacing, local_point - gradient_step)
+    gradient = (sdf_plus - sdf_minus) / (spacing / 2.0)
+    magnitude = np.linalg.norm(gradient)
+    if not np.isfinite(magnitude) or not (0.5 <= magnitude <= 1.5):
+        return None
+    normal_world = (gradient / magnitude) @ rotation.T
+    if float(normal_world @ direction_world) >= -0.5:
+        return None
+    return center_world + surface_distance * direction_world, normal_world
+
+
+def identify_opposed_pad_diameter(
+    centerline_xyz_m,
+    contact_indices,
+    contact_normal_forces_n,
+    contact_normals_world,
+    mesh_names,
+    pad_surfaces,
+    *,
+    capture_complete,
+    substeps,
+    calibration=None,
+):
+    """Read two actual pad surfaces at a common, persistently loaded rod node.
+
+    Pass two {mesh_name: (SDF entry, live world XYZ/WXYZ pose)} bindings.
+    Force and normal rows are current unaveraged SDK arrays with indices
+    [substep, node, mesh]. The contact normals only orient a transverse ray.
+    Surface points are the archive SDF zero sets, independent of the contact
+    radius and native contact-point lever arm. A numeric diameter requires
+    separately calibrated geometry, force band and total load-compression bound.
+    """
+    field = 'diameter_m'
+    if capture_complete is not True:
+        return _identification_rejection(field, 'incomplete_contact_capture')
+    try:
+        nodes = np.asarray(centerline_xyz_m, dtype=np.float64)
+        rows = np.asarray(contact_indices)
+        forces = np.asarray(contact_normal_forces_n, dtype=np.float64)
+        normals = np.asarray(contact_normals_world, dtype=np.float64)
+        names = tuple(mesh_names)
+        pads = tuple(pad_surfaces)
+        slots = [names.index(pad) for pad in pads]
+    except (TypeError, ValueError):
+        return _identification_rejection(field, 'invalid_pad_snapshot')
+    if (
+        nodes.ndim != 2 or nodes.shape[1:] != (3,) or len(nodes) < 3
+        or rows.ndim != 2 or rows.shape[1:] != (3,) or not np.issubdtype(rows.dtype, np.integer)
+        or not isinstance(substeps, (int, np.integer)) or substeps < 2
+        or len(slots) != 2 or len(set(slots)) != 2 or len(set(names)) != len(names)
+        or np.any(rows < 0) or np.any(rows >= [substeps, len(nodes), len(names)])
+        or len(np.unique(rows, axis=0)) != len(rows)
+        or forces.shape != (len(rows),) or normals.shape != (len(rows), 3)
+        or np.any(forces < -1e-5) or not all(np.isfinite(a).all() for a in (nodes, forces, normals))
+    ):
+        return _identification_rejection(field, 'invalid_pad_snapshot')
+    selected = np.isin(rows[:, 2], slots) & (forces >= 0.005)
+    if np.any(np.abs(np.linalg.norm(normals[selected], axis=1) - 1.0) > 0.01):
+        return _identification_rejection(field, 'invalid_pad_contact_normals')
+
+    pairs = {
+        (int(step), int(node), int(mesh)): int(index)
+        for index, (step, node, mesh) in enumerate(rows) if selected[index]
+    }
+    persistent = [
+        node for node in range(1, len(nodes) - 1)
+        if all((step, node, mesh) in pairs for step in range(substeps) for mesh in slots)
+    ]
+    if not persistent:
+        return _identification_rejection(field, 'no_persistent_same_station_pad_contact')
+    final_step = substeps - 1
+
+    def final_pair(node):
+        return [pairs[(final_step, node, mesh)] for mesh in slots]
+
+    node = max(persistent, key=lambda i: forces[final_pair(i)].min())
+    indices = final_pair(node)
+    tangent = nodes[node + 1] - nodes[node - 1]
+    tangent_length = np.linalg.norm(tangent)
+    if tangent_length < 1e-8:
+        return _identification_rejection(field, 'unsupported_pad_geometry')
+    tangent /= tangent_length
+    sample_normals = normals[indices]
+    if float(sample_normals[0] @ sample_normals[1]) > -np.cos(np.deg2rad(20.0)):
+        return _identification_rejection(field, 'unsupported_pad_contact_directions')
+    axis = sample_normals[0] - sample_normals[1]
+    axis -= float(axis @ tangent) * tangent
+    if np.linalg.norm(axis) < 1.0:
+        return _identification_rejection(field, 'unsupported_pad_contact_directions')
+    axis /= np.linalg.norm(axis)
+
+    per_pad_forces = np.column_stack([
+        np.bincount(rows[rows[:, 2] == slot, 0], weights=np.maximum(0.0, forces[rows[:, 2] == slot]),
+                    minlength=substeps)
+        for slot in slots
+    ])
+    provenance = dict(
+        pad_meshes=list(pads), node_index=node, sdk_substep=int(final_step),
+        supporting_substeps=list(range(substeps)), normal_forces_n=forces[indices].tolist(),
+        pad_total_normal_forces_n=per_pad_forces[final_step].tolist(),
+        peak_pad_normal_force_n=float(per_pad_forces.max()),
+        geometry_source='live_link_pose_and_archive_mesh_sdf_zero_surface',
+        force_source='owned_sdk_pair_compressive_normal_force',
+    )
+    try:
+        surfaces = [
+            _sample_routing_pad_surface(nodes[node], sign * axis, pad_surfaces[pad])
+            for pad, sign in zip(pads, (-1.0, 1.0))
+        ]
+    except (KeyError, TypeError, ValueError):
+        surfaces = [None, None]
+    if any(surface is None for surface in surfaces):
+        return _identification_rejection(field, 'pad_surface_unresolved', **provenance)
+    points, inward_normals = np.asarray(surfaces).transpose(1, 0, 2)
+    provenance.update(
+        surface_points_world_m=points.tolist(), surface_inward_normals_world=inward_normals.tolist(),
+        surface_gap_m=float(np.linalg.norm(points[1] - points[0])),
+    )
+    if np.any(np.sum(inward_normals * sample_normals, axis=1) < np.cos(np.deg2rad(15.0))):
+        return _identification_rejection(field, 'pad_surface_contact_normal_mismatch', **provenance)
+    required = (
+        'max_light_force_n', 'gap_bias_m', 'gap_bias_uncertainty_m', 'surface_position_uncertainty_m',
+        'max_compliance_m_per_n',
+    )
+    calibration = {} if calibration is None else calibration
+    try:
+        values = {key: calibration.get(key) for key in required}
+        values['force_uncertainty_n'] = calibration.get('force_uncertainty_n', 0.0)
+    except AttributeError:
+        return _identification_rejection(field, 'missing_or_invalid_pad_calibration', **provenance)
+    result = estimate_wire_diameter(
+        points[None], inward_normals[None], per_pad_forces[final_step][None],
+        wire_tangents_world=tangent[None], **values,
+    )
+    if result['valid'] and (
+        per_pad_forces.min() <= float(values['force_uncertainty_n'])
+        or per_pad_forces.max() + float(values['force_uncertainty_n']) > float(values['max_light_force_n'])
+    ):
+        return _identification_rejection(field, 'outside_light_force_band', **provenance)
+    return dict(result, **provenance)
