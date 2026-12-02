@@ -1,5 +1,11 @@
 # Changelog
 
+## Native flexible-wire routing
+
+- Anchor the 81-node tabletop pinch to measured material and register the continuous palm target to the initial wire. Allow one additional clearance-checked release stroke while retaining the 0.015 N full-hand unload gate.
+- Record native P1 physics receipts, P2 single-bore regressions, and P3 peg-and-bore validation in `routing_native_r11`. The 30-episode paired-seed test passed 26/30 (86.7%) with a Wilson 95% interval of 70.3%–94.7%.
+- Bind per-run source, solver, and receipt hashes. Historical three-grasp qualification remains recorded in its existing fields.
+
 ## Power wrap and lift
 
 - Allow Power wrist Z commands immediately after measured bilateral wrap unlocks lift. Replay of checkpoint 1024 lifts the wire about 31.78 mm.

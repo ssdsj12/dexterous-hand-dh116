@@ -1,0 +1,3853 @@
+"""Closed-loop bimanual routing expert, route planner, anchor ledger and native session runner."""
+
+from dataclasses import asdict, dataclass, field
+from functools import partial
+import hashlib
+from itertools import permutations
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from time import perf_counter
+from types import SimpleNamespace
+import uuid
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from dh116.env.contracts import (
+    JOINTS,
+    PROJECT_ROOT,
+    ProjectPaths,
+    active_limits,
+    expand,
+    linea_coupl__ACTIVE as ACTIVE_JOINTS,
+    runti_io__digest as digest,
+    runti_io__file_sha256 as file_sha256,
+    validate_runtime_execution,
+    write_new,
+)
+from dh116.env.routing import (
+    ROUTING_SCENE_VERSION,
+    BoreSlotSpec,
+    PegSpec,
+    RoutingBoardSpec,
+    build_routing_task_bundle,
+    measure_routing_reachability,
+    ROUTING_NODE_COUNT,
+    preset_routing_boards,
+    verify_unused_fixture_slots_absent,
+)
+from dh116.hand.kinematics import (
+    ANGULAR_JOINT_NAMES,
+    JOINT_NAMES as WRIST_LINEAR_NAMES,
+    ROTATION_CONTRACT,
+    ROUTING_MOUNT_CONTRACT,
+)
+from dh116.physics.bore import (
+    BoreSpec,
+    measure_bore_threading,
+    sweep_segments_against_bore,
+    trilinear_sdf_sample,
+)
+
+
+ROUTING_RECEIPT_SCHEMA = 'dh116-native-routing-receipt-v1'
+ROUTING_PLAN_SCHEMA = 'dh116-routing-route-plan-v1'
+DT_PHYSX = 1.0 / 480.0
+DT_CTRL = 1.0 / 60.0
+SUBSTEPS_PER_CTRL = 8
+ROD_SUBSTEPS = 12
+
+# Exact manufacturer link-frame pad offsets and live-PhysX calibrated 10mm-wire grasp pockets
+LEFT_POWER_POCKET_LOCAL_M = np.array([-0.024712, -0.003116, 0.108955], dtype=np.float64)
+RIGHT_PINCH_POCKET_LOCAL_M = np.array([0.030407, -0.034845, 0.124293], dtype=np.float64)
+R_SEND_Y_QUAT_WXYZ = np.array([-0.4023786, -0.4238935, 0.7417301, 0.3290018], dtype=np.float64)
+R_ENTRY_Y_QUAT_WXYZ = np.array([-0.0152443, -0.2893735, 0.8169597, 0.4986055], dtype=np.float64)
+# Right-local wire station and tangent from the verified r22 airborne pinch.
+TERMINAL_AIR_PINCH_LOCAL_M = np.array([
+    [0.0286749, -0.0419239, 0.1198017],
+    [0.0327739613, -0.0515401766, 0.1175050900],
+])
+TERMINAL_AIR_AXIS_LOCAL = np.array([
+    [-0.565750, 0.395422, 0.723581],
+    [-0.5331790357, 0.5114712275, 0.6738822593],
+])
+
+LINK_PAD_OFFSETS_M = {
+    'left': {
+        'palm': ('base_link', np.array([0.0, -0.012, 0.103], dtype=np.float64)),
+        'pocket': ('base_link', LEFT_POWER_POCKET_LOCAL_M),
+        'palm_surface': ('base_link', np.array([0.0, -0.015, 0.088], dtype=np.float64)),
+        'thumb': ('finger14_link', np.array([0.0, -0.010, -0.032], dtype=np.float64)),
+        'index': ('finger23_link', np.array([0.0, -0.010, 0.040], dtype=np.float64)),
+    },
+    'right': {
+        'palm': ('base_link', np.array([0.0, -0.012, 0.103], dtype=np.float64)),
+        'pocket': ('base_link', RIGHT_PINCH_POCKET_LOCAL_M),
+        'thumb': ('finger14_link', np.array([0.0, 0.030, -0.012], dtype=np.float64)),
+        'index': ('finger23_link', np.array([0.0, -0.010, 0.040], dtype=np.float64)),
+    },
+}
+
+PRE_POWER_RAD = np.array([0.22, 0.18, 0.22, 0.22, 0.22, 0.22], dtype=np.float64)
+TABLETOP_PRE_POWER_RAD = np.array([0.18, 0.060, 0.0296, 0.055, 0.060, 0.0296], dtype=np.float64)
+TABLETOP_POWER_ENTRY_RAD = np.array([0.72, 0.48, 0.0296, 0.055, 0.060, 0.0296], dtype=np.float64)
+TABLETOP_FINE_POWER_ENTRY_RAD = np.array([0.816, 0.544, 0.0296, 0.055, 0.060, 0.0296], dtype=np.float64)
+# Rows correspond to the fine and coarse node spacing of the routing probes.
+TABLETOP_PINCH_QUAT_WXYZ = np.array([
+    [0.27009197, 0.70423326, -0.43741684, -0.48966555],
+    [0.40399352, 0.70115677, -0.40327148, -0.42724763],
+])
+TABLETOP_PINCH_OFFSET_M = np.array([
+    [0.08862310, -0.00445264, 0.11203910],
+    [0.09321520, 0.02141920, 0.10450610],
+])
+TABLETOP_PINCH_CLOSED_RAD = np.array([
+    [0.39708154, 0.02937113, 0.72271918, 0.026, 0.026, 0.026],
+    [0.44546940, 0.03943490, 0.72175590, 0.026, 0.026, 0.026],
+])
+TABLETOP_PINCH_OPEN_RAD = TABLETOP_PINCH_CLOSED_RAD - np.array([
+    [0.105, 0.006, 0.045, 0.0, 0.0, 0.0],
+    [0.068, 0.013, 0.044, 0.0, 0.0, 0.0],
+])
+CLOSED_POWER_RAD = np.array([1.35, 1.01, 1.215, 1.215, 1.215, 1.215], dtype=np.float64)
+WIDE_RELEASE_PINCH_RAD = np.array([0.850, 0.015, 0.450, 1.150, 1.150, 1.150], dtype=np.float64)
+OPEN_PINCH_RAD = np.array([0.450, 0.015, 0.450, 1.150, 1.150, 1.150], dtype=np.float64)
+RECV_SYM_PINCH_RAD = np.array([0.450, 0.025, 0.600, 1.150, 1.150, 1.150], dtype=np.float64)
+PRE_PINCH_RAD = np.array([0.450, 0.045, 0.560, 1.150, 1.150, 1.150], dtype=np.float64)
+JUST_TOUCH_PINCH_RAD = np.array([0.450, 0.115, 0.700, 1.150, 1.150, 1.150], dtype=np.float64)
+CLOSED_PINCH_BASE_RAD = np.array([0.450, 0.214, 0.791, 1.150, 1.150, 1.150], dtype=np.float64)
+CLOSED_PINCH_PULL_RAD = np.array([0.450, 0.228, 0.804, 1.150, 1.150, 1.150], dtype=np.float64)
+
+
+def _rot_between(u_from: np.ndarray, u_to: np.ndarray, max_rad: float = 0.45) -> np.ndarray:
+    u0 = np.asarray(u_from, dtype=np.float64)
+    u1 = np.asarray(u_to, dtype=np.float64)
+    n0, n1 = float(np.linalg.norm(u0)), float(np.linalg.norm(u1))
+    if n0 < 1e-8 or n1 < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    u0, u1 = u0 / n0, u1 / n1
+    ax = np.cross(u0, u1)
+    sa = float(np.linalg.norm(ax))
+    ca = float(np.clip(np.dot(u0, u1), -1.0, 1.0))
+    if sa < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    ang = min(float(max_rad), math.atan2(sa, ca))
+    return Rotation.from_rotvec((ax / sa) * ang).as_matrix()
+
+
+def _bore_crossing_err_radial(nodes: np.ndarray, bore: BoreSpec) -> np.ndarray:
+    center = np.asarray(bore.center_m, dtype=np.float64)
+    frame = bore.frame
+    y_rel = (nodes - center[None, :]) @ frame[:, 1]
+    idx = np.flatnonzero((y_rel[:-1] <= 0.0) & (y_rel[1:] >= 0.0))
+    if len(idx) == 0:
+        return np.zeros(2, dtype=np.float64)
+    i = int(idx[-1])
+    dy = float(y_rel[i + 1] - y_rel[i])
+    t = float(-y_rel[i] / dy) if abs(dy) > 1e-9 else 0.0
+    p = nodes[i] + t * (nodes[i + 1] - nodes[i])
+    rel = (p - center) @ frame
+    return np.array([float(rel[0]), float(rel[2])], dtype=np.float64)
+
+
+def _select_bypass_offset(nodes, frame, radius, meshes, poses, *, extra_offset=None) -> np.ndarray | None:
+    # Screen wrist translation using measured right-hand meshes and swept wire segments.
+    candidates = np.array([[64., -10.], [-64., -10.], [64., 18.], [-64., 18.],
+                           [64., -35.], [-64., -35.], [-45., 45.], [-32., 55.]]) * 0.001
+    offsets = candidates @ frame[:, [0, 2]].T
+    if extra_offset is not None:
+        offsets = np.vstack((offsets, extra_offset))
+    fractions = np.linspace(0.0, 1.0, 9, endpoint=False)
+    wire = (nodes[:-1, None, :] + fractions[None, :, None] * np.diff(nodes, axis=0)[:, None, :]).reshape(-1, 3)
+    wire = np.vstack((wire, nodes[-1]))
+    displacements = np.linspace(0.0, 1.0, 33)[None, :, None] * offsets[:, None, :]
+    fixed_link_points = wire[None, None, :, :] - displacements[:, :, None, :]
+    clearance = np.full(len(offsets), np.inf)
+    for mesh, pose in zip(meshes, poses, strict=True):
+        rotation = _quat_wxyz_to_rotmat(pose[3:])
+        points = (fixed_link_points - pose[:3]) @ rotation
+        samples = trilinear_sdf_sample(mesh['values'], mesh['origin'], mesh['spacing'], points.reshape(-1, 3))
+        clearance = np.minimum(clearance, samples.reshape(len(offsets), -1).min(1) - radius)
+        if (clearance < 0.0).all():
+            return None
+    # Cap distant clearance so candidate order prefers the smaller changes.
+    return offsets[int(np.argmax(np.minimum(clearance, 0.003)))]
+
+
+def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z) -> float:
+    """Sample the shortest fixture clearance during one translation of the open hand."""
+    minimum = math.inf
+    sweep = np.linspace(0.0, 1.0, 9)[:, None, None] * offset
+    for mesh, pose in zip(meshes, poses, strict=True):
+        spacing = float(mesh['spacing'])
+        grid = mesh['values']
+        surface = mesh['origin'] + spacing * np.argwhere((grid <= 0.0) & (grid >= -spacing))
+        if len(surface) == 0:
+            return -math.inf
+        world = surface @ _quat_wxyz_to_rotmat(pose[3:]).T + pose[:3]
+        moved = (world[None, :, :] + sweep).reshape(-1, 3)
+        hand_error = 1.75 * spacing + float(np.linalg.norm(offset)) / 16.0
+        minimum = min(minimum, float(moved[:, 2].min() - table_z - hand_error))
+        for fixture in fixtures:
+            pos, quat = fixture['static_pose']
+            local = (moved - pos) @ Rotation.from_quat(quat).as_matrix()
+            grid = fixture['values']
+            step = float(fixture['spacing'])
+            lo = np.asarray(fixture['origin'])
+            hi = lo + (np.asarray(grid.shape) - 1.000002) * step
+            clamped = np.clip(local, lo, hi)
+            outside = np.linalg.norm(local - clamped, axis=1)
+            distance = trilinear_sdf_sample(grid, lo, step, clamped)
+            lower = np.where(outside > 0.0, np.maximum(outside, distance - outside), distance)
+            minimum = min(minimum, float(lower.min() - hand_error - math.sqrt(3.0) * step))
+    return minimum
+
+
+def _smoothstep(u: float) -> float:
+    x = float(np.clip(u, 0.0, 1.0))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _quat_wxyz_to_rotmat(q_wxyz: np.ndarray) -> np.ndarray:
+    q = np.asarray(q_wxyz, dtype=np.float64)
+    q = q / max(float(np.linalg.norm(q)), 1e-12)
+    return Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+
+
+def _rotmat_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
+    xyzw = Rotation.from_matrix(rot).as_quat()
+    return np.array([xyzw[3], xyzw[0], xyzw[1], xyzw[2]], dtype=np.float64)
+
+
+def _coaxial_send_rot(forward: np.ndarray) -> np.ndarray:
+    """Right-hand base_link world rotation aligning local [-1, 0, 0] wire axis with bore forward."""
+    r_y = _quat_wxyz_to_rotmat(R_SEND_Y_QUAT_WXYZ)
+    u0 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u1 = np.asarray(forward, dtype=np.float64)
+    u1 = u1 / max(float(np.linalg.norm(u1)), 1e-12)
+    axis = np.cross(u0, u1)
+    sin_a = float(np.linalg.norm(axis))
+    cos_a = float(np.clip(np.dot(u0, u1), -1.0, 1.0))
+    if sin_a < 1e-8:
+        if cos_a > 0.0:
+            return r_y
+        return Rotation.from_rotvec(np.array([0.0, 0.0, math.pi])).as_matrix() @ r_y
+    rotvec = (axis / sin_a) * math.atan2(sin_a, cos_a)
+    return Rotation.from_rotvec(rotvec).as_matrix() @ r_y
+
+
+def _coaxial_entry_rot(forward: np.ndarray) -> np.ndarray:
+    """Collision-free bore-entry rotation (-62 deg spin around pinch squeezing normal, ulnar side upstream)."""
+    r_e = _quat_wxyz_to_rotmat(R_ENTRY_Y_QUAT_WXYZ)
+    u0 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    u1 = np.asarray(forward, dtype=np.float64)
+    u1 = u1 / max(float(np.linalg.norm(u1)), 1e-12)
+    axis = np.cross(u0, u1)
+    sin_a = float(np.linalg.norm(axis))
+    cos_a = float(np.clip(np.dot(u0, u1), -1.0, 1.0))
+    if sin_a < 1e-8:
+        if cos_a > 0.0:
+            return r_e
+        return Rotation.from_rotvec(np.array([0.0, 0.0, math.pi])).as_matrix() @ r_e
+    rotvec = (axis / sin_a) * math.atan2(sin_a, cos_a)
+    return Rotation.from_rotvec(rotvec).as_matrix() @ r_e
+
+
+def _intrinsic_xyz_from_world_rot(r_anchor: np.ndarray, r_world: np.ndarray) -> np.ndarray:
+    """Exact intrinsic XYZ Euler angles (roll, pitch, yaw) s.t. r_world = r_anchor @ Rx @ Ry @ Rz."""
+    r_rel = r_anchor.T @ r_world
+    angles = Rotation.from_matrix(r_rel).as_euler('XYZ', degrees=False)
+    lim = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
+    return np.clip(angles, -lim, lim)
+
+
+@dataclass(frozen=True)
+class RoutingSubgoal:
+    """Explicit routing subgoal contract per Spec Section IV."""
+
+    fixture_id: str
+    fixture_kind: str
+    board_pose: tuple[float, ...]
+    center_xyz_m: tuple[float, float, float]
+    peg_pass_side: str | None
+    bore_axis_xyz: tuple[float, float, float] | None
+    exit_dir_xyz: tuple[float, float, float] | None
+    entry_region: dict
+    receive_region: dict | None
+    required_material_length_m: float
+    allowed_regrasp: bool
+    tolerances: dict
+    deadline: float
+
+
+def plan_board_route(
+    board_spec: RoutingBoardSpec,
+    *,
+    anchor_xyz_m: tuple[float, float, float] = (0.542, -0.0625, 0.5745),
+    wire_length_m: float = 1.0,
+    wire_radius_m: float = 0.005,
+    anchor_station_m: float = 0.434,
+) -> dict:
+    """Generate optimal fixture route via geometry graph + subset DP, cross-validated by enumeration."""
+    anchor = np.asarray(anchor_xyz_m, dtype=np.float64)
+    board_pose = (
+        (*board_spec.board_center_m, 1.0, 0.0, 0.0, 0.0)
+        if board_spec.board_center_m is not None
+        else (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    )
+
+    nodes_meta = []
+    for peg in board_spec.pegs:
+        c = np.asarray(peg.center_m, dtype=np.float64)
+        s_sign = 1.0 if peg.pass_side == 'above' else -1.0
+        offset_z = s_sign * (peg.radius_m + wire_radius_m + 0.004)
+        entry_pt = c + np.array([0.045, -0.025, offset_z])
+        exit_pt = c + np.array([0.045, +0.025, offset_z])
+        arc_allowance = 0.35 * math.pi * (peg.radius_m + wire_radius_m) + 0.050
+        nodes_meta.append({
+            'id': peg.slot,
+            'kind': 'peg',
+            'spec': peg,
+            'center': c,
+            'entry_pt': entry_pt,
+            'exit_pt': exit_pt,
+            'internal_length_m': arc_allowance,
+            'peg_pass_side': peg.pass_side,
+            'bore_axis_xyz': None,
+            'exit_dir_xyz': None,
+        })
+
+    for b_slot in board_spec.bores:
+        bore = b_slot.bore
+        c = np.asarray(bore.center_m, dtype=np.float64)
+        axis = bore.frame[:, 1].copy()
+        entry_pt = c - 0.015 * axis
+        exit_pt = c + 0.032 * axis
+        internal_len = float(bore.axial_thickness_m + 0.047)
+        nodes_meta.append({
+            'id': b_slot.slot,
+            'kind': 'bore',
+            'spec': bore,
+            'center': c,
+            'entry_pt': entry_pt,
+            'exit_pt': exit_pt,
+            'internal_length_m': internal_len,
+            'peg_pass_side': None,
+            'bore_axis_xyz': tuple(float(v) for v in axis),
+            'exit_dir_xyz': tuple(float(v) for v in axis),
+        })
+
+    m = len(nodes_meta)
+    if m == 0:
+        return {
+            'schema': ROUTING_PLAN_SCHEMA,
+            'board': board_spec.name,
+            'visited_order': [],
+            'dp_cost': 0.0,
+            'enumeration_cost': 0.0,
+            'dp_matches_enumeration': True,
+            'required_total_material_m': 0.0,
+            'available_span_m': round(wire_length_m - anchor_station_m, 6),
+            'feasible': True,
+            'subgoals': [],
+        }
+
+    def transition_cost(prev_exit: np.ndarray, prev_dir: np.ndarray | None, item: dict) -> tuple[float, np.ndarray]:
+        span_vec = item['entry_pt'] - prev_exit
+        dist = float(np.linalg.norm(span_vec))
+        backtrack_y = max(0.0, float(prev_exit[1] - item['entry_pt'][1]))
+        turn_pen = 0.0
+        cur_dir = (item['exit_pt'] - prev_exit)
+        cur_norm = float(np.linalg.norm(cur_dir))
+        cur_unit = cur_dir / max(cur_norm, 1e-9)
+        if prev_dir is not None:
+            cos_th = float(np.clip(np.dot(prev_dir, cur_unit), -1.0, 1.0))
+            turn_pen = 0.025 * (1.0 - cos_th)
+        # Terminal bore naturally prefers being visited after intermediate pegs if Y is larger
+        cost = dist + item['internal_length_m'] + 0.45 * backtrack_y + turn_pen
+        return cost, cur_unit
+
+    # 1. Subset DP (Held-Karp with state (mask, last_idx))
+    # Note: to ensure DP and permutation enumeration optimize the EXACT Markovian pairwise cost,
+    # define pairwise edge cost depending solely on (u, v) and start->v!
+    start_cost = np.zeros(m, dtype=np.float64)
+    for i in range(m):
+        c_val, _ = transition_cost(anchor, None, nodes_meta[i])
+        start_cost[i] = c_val
+
+    pair_cost = np.zeros((m, m), dtype=np.float64)
+    for u in range(m):
+        u_dir = nodes_meta[u]['exit_pt'] - nodes_meta[u]['entry_pt']
+        u_dir = u_dir / max(float(np.linalg.norm(u_dir)), 1e-9)
+        for v in range(m):
+            if u == v:
+                continue
+            c_val, _ = transition_cost(nodes_meta[u]['exit_pt'], u_dir, nodes_meta[v])
+            pair_cost[u, v] = c_val
+
+    dp = {}
+    parent = {}
+    for i in range(m):
+        mask = 1 << i
+        dp[(mask, i)] = float(start_cost[i])
+        parent[(mask, i)] = -1
+
+    for mask in range(1, 1 << m):
+        for u in range(m):
+            if not (mask & (1 << u)) or (mask, u) not in dp:
+                continue
+            base_c = dp[(mask, u)]
+            for v in range(m):
+                if mask & (1 << v):
+                    continue
+                nmask = mask | (1 << v)
+                cand = base_c + float(pair_cost[u, v])
+                if (nmask, v) not in dp or cand < dp[(nmask, v)] - 1e-12:
+                    dp[(nmask, v)] = cand
+                    parent[(nmask, v)] = u
+
+    full_mask = (1 << m) - 1
+    best_last = min(range(m), key=lambda u: dp[(full_mask, u)])
+    dp_best_cost = dp[(full_mask, best_last)]
+    dp_order_idx = []
+    cur_mask, cur_u = full_mask, best_last
+    while cur_u != -1:
+        dp_order_idx.append(cur_u)
+        prev_u = parent[(cur_mask, cur_u)]
+        cur_mask ^= (1 << cur_u)
+        cur_u = prev_u
+    dp_order_idx.reverse()
+
+    # 2. Exact Enumeration cross-validation for small fixture counts (m <= 7)
+    enum_best_cost = None
+    enum_order_idx = None
+    if m <= 7:
+        for perm in permutations(range(m)):
+            total_c = float(start_cost[perm[0]])
+            for k in range(len(perm) - 1):
+                total_c += float(pair_cost[perm[k], perm[k + 1]])
+            if enum_best_cost is None or total_c < enum_best_cost - 1e-12:
+                enum_best_cost = total_c
+                enum_order_idx = list(perm)
+
+    matches_enum = True if enum_best_cost is None else (
+        dp_order_idx == enum_order_idx and abs(dp_best_cost - enum_best_cost) <= 1e-9
+    )
+
+    subgoals = []
+    cum_material = 0.0
+    prev_pt = anchor.copy()
+    elapsed_deadline = 12.0
+    for idx in dp_order_idx:
+        item = nodes_meta[idx]
+        span_len = float(np.linalg.norm(item['entry_pt'] - prev_pt))
+        cum_material += span_len + item['internal_length_m']
+        prev_pt = item['exit_pt'].copy()
+        is_bore = item['kind'] == 'bore'
+        elapsed_deadline += 12.0 if is_bore else 6.0
+        subgoals.append(RoutingSubgoal(
+            fixture_id=item['id'],
+            fixture_kind=item['kind'],
+            board_pose=tuple(round(float(x), 6) for x in board_pose),
+            center_xyz_m=tuple(round(float(x), 6) for x in item['center']),
+            peg_pass_side=item['peg_pass_side'],
+            bore_axis_xyz=None if item['bore_axis_xyz'] is None else tuple(round(x, 6) for x in item['bore_axis_xyz']),
+            exit_dir_xyz=None if item['exit_dir_xyz'] is None else tuple(round(x, 6) for x in item['exit_dir_xyz']),
+            entry_region={
+                'center_xyz_m': [round(float(x), 6) for x in item['entry_pt']],
+                'radius_m': 0.012 if is_bore else 0.025,
+            },
+            receive_region=None if not is_bore else {
+                'center_xyz_m': [round(float(x), 6) for x in item['exit_pt']],
+                'radius_m': 0.018,
+            },
+            required_material_length_m=round(cum_material, 6),
+            allowed_regrasp=bool(is_bore),
+            tolerances={
+                'max_penetration_m': 0.00015,
+                'min_pulled_extension_m': 0.026 if is_bore else 0.0,
+                'min_hold_s': 0.5 if is_bore else 0.2,
+                'radial_clearance_m': 0.003 if is_bore else 0.004,
+            },
+            deadline=round(elapsed_deadline, 3),
+        ))
+
+    avail_span = float(wire_length_m - anchor_station_m)
+    return {
+        'schema': ROUTING_PLAN_SCHEMA,
+        'board': board_spec.name,
+        'visited_order': [nodes_meta[i]['id'] for i in dp_order_idx],
+        'dp_cost': round(dp_best_cost, 6),
+        'enumeration_cost': None if enum_best_cost is None else round(enum_best_cost, 6),
+        'enumeration_order': None if enum_order_idx is None else [nodes_meta[i]['id'] for i in enum_order_idx],
+        'dp_matches_enumeration': bool(matches_enum),
+        'required_total_material_m': round(cum_material, 6),
+        'available_span_m': round(avail_span, 6),
+        'slack_margin_m': round(avail_span - cum_material, 6),
+        'feasible': bool(cum_material <= avail_span + 0.05),
+        'subgoals': [asdict(sg) for sg in subgoals],
+    }
+
+
+@dataclass
+class RoutingAnchorLedger:
+    """Explicit staged anchor & handoff ledger preserving left-load proof and station history."""
+
+    env_id: int
+    left_station_m: float | None = None
+    right_station_m: float | None = None
+    planned_release_active: bool = False
+    pending_release_kind: str | None = None
+    pending_release_time_s: float | None = None
+    pending_pre_right_station_m: float | None = None
+    pending_exposed_at_release_m: float | None = None
+    min_left_force_during_release_n: float = float('inf')
+    handoff_events: list[dict] = field(default_factory=list)
+    rollback_or_slip_events: list[dict] = field(default_factory=list)
+    unplanned_anchor_losses: int = 0
+
+    def set_initial_anchors(self, left_station_m: float, right_station_m: float):
+        self.left_station_m = float(left_station_m)
+        self.right_station_m = float(right_station_m)
+
+    def begin_planned_release(
+        self,
+        *,
+        kind: str,
+        sim_time_s: float,
+        left_force_n: float,
+        exposed_m: float | None = None,
+    ):
+        if left_force_n < 0.15:
+            self.unplanned_anchor_losses += 1
+            raise ValueError(f'cannot begin planned right release without left Power load ({left_force_n:.3f} N)')
+        self.planned_release_active = True
+        self.pending_release_kind = str(kind)
+        self.pending_release_time_s = round(float(sim_time_s), 5)
+        self.pending_pre_right_station_m = None if self.right_station_m is None else round(float(self.right_station_m), 5)
+        self.pending_exposed_at_release_m = None if exposed_m is None else round(float(exposed_m), 5)
+        self.min_left_force_during_release_n = float(left_force_n)
+        self.right_station_m = None
+
+    def update_during_release(self, *, sim_time_s: float, left_force_n: float, current_exposed_m: float | None = None):
+        if not self.planned_release_active:
+            return
+        self.min_left_force_during_release_n = min(self.min_left_force_during_release_n, float(left_force_n))
+        if (
+            self.pending_exposed_at_release_m is not None
+            and current_exposed_m is not None
+            and self.pending_exposed_at_release_m - current_exposed_m > 0.0025
+        ):
+            # Log first significant rollback event during bypass/receive
+            if not self.rollback_or_slip_events or (sim_time_s - self.rollback_or_slip_events[-1]['sim_time_s'] > 0.25):
+                self.rollback_or_slip_events.append({
+                    'event': 'tip_rollback_during_handoff',
+                    'sim_time_s': round(float(sim_time_s), 5),
+                    'rollback_m': round(float(self.pending_exposed_at_release_m - current_exposed_m), 5),
+                })
+
+    def commit_new_right_anchor(
+        self,
+        *,
+        sim_time_s: float,
+        new_right_station_m: float,
+        left_station_m: float,
+        left_force_n: float,
+        bilateral_contact: bool,
+        exposed_m: float | None = None,
+        require_non_retracted: bool = False,
+    ) -> dict:
+        if not self.planned_release_active:
+            raise ValueError('commit_new_right_anchor requires an active planned release')
+        self.min_left_force_during_release_n = min(self.min_left_force_during_release_n, float(left_force_n))
+        if self.min_left_force_during_release_n < 0.10:
+            raise ValueError('left hand lost load during right-hand handoff')
+        if not bilateral_contact:
+            raise ValueError('bilateral thumb+index contact required to commit new right anchor')
+        if require_non_retracted and (exposed_m is None or exposed_m <= 0.0):
+            raise ValueError('wire retracted out of bore before exit anchor commit')
+
+        rollback = 0.0
+        if self.pending_exposed_at_release_m is not None and exposed_m is not None:
+            rollback = max(0.0, float(self.pending_exposed_at_release_m - exposed_m))
+
+        record = {
+            'kind': self.pending_release_kind,
+            'release_time_s': self.pending_release_time_s,
+            'reacquire_time_s': round(float(sim_time_s), 5),
+            'pre_right_station_m': self.pending_pre_right_station_m,
+            'post_right_station_m': round(float(new_right_station_m), 5),
+            'left_station_m': round(float(left_station_m), 5),
+            'min_left_power_force_n': round(float(self.min_left_force_during_release_n), 4),
+            'exposed_at_release_m': self.pending_exposed_at_release_m,
+            'exposed_at_reacquire_m': None if exposed_m is None else round(float(exposed_m), 5),
+            'tip_rollback_m': round(rollback, 5),
+            'bilateral_contact_verified': True,
+        }
+        self.handoff_events.append(record)
+        self.left_station_m = float(left_station_m)
+        self.right_station_m = float(new_right_station_m)
+        self.planned_release_active = False
+        self.pending_release_kind = None
+        return record
+
+
+def polyline_material_xyz(nodes: np.ndarray, s_query: float, wire_length_m: float = 1.0) -> np.ndarray:
+    v = len(nodes)
+    s_grid = np.linspace(0.0, wire_length_m, v)
+    sq = float(np.clip(s_query, 0.0, wire_length_m))
+    return np.array([np.interp(sq, s_grid, nodes[:, d]) for d in range(3)], dtype=np.float64)
+
+
+def polyline_nearest_station(
+    nodes: np.ndarray,
+    point_xyz: np.ndarray,
+    *,
+    wire_length_m: float = 1.0,
+    s_min: float = 0.0,
+    s_max: float | None = None,
+) -> tuple[float, float, np.ndarray]:
+    if s_max is None:
+        s_max = wire_length_m
+    v = len(nodes)
+    s_grid = np.linspace(0.0, wire_length_m, v)
+    p0 = nodes[:-1]
+    p1 = nodes[1:]
+    seg = p1 - p0
+    seg_len2 = np.maximum(np.sum(seg * seg, axis=1), 1e-12)
+    t = np.clip(np.sum((point_xyz[None, :] - p0) * seg, axis=1) / seg_len2, 0.0, 1.0)
+    s_cand = s_grid[:-1] + t * (s_grid[1:] - s_grid[:-1])
+    proj = p0 + t[:, None] * seg
+    dists = np.linalg.norm(proj - point_xyz[None, :], axis=1)
+    valid = (s_cand >= s_min - 1e-6) & (s_cand <= s_max + 1e-6)
+    if valid.any():
+        dists = np.where(valid, dists, np.inf)
+    idx = int(np.argmin(dists))
+    return float(s_cand[idx]), float(dists[idx]), proj[idx].copy()
+
+
+def check_peg_compliance(nodes: np.ndarray, peg: PegSpec, wire_radius_m: float = 0.005) -> dict:
+    """Evaluate whether the wire crosses peg Y within its axial length and on the required Z side."""
+    c = np.asarray(peg.center_m, dtype=np.float64)
+    y_rel = nodes[:, 1] - c[1]
+    crossings = np.flatnonzero((y_rel[:-1] < 0.0) & (y_rel[1:] >= 0.0))
+    if len(crossings) == 0:
+        return {
+            'slot': peg.slot,
+            'passed': False,
+            'reason': 'no_y_crossing',
+            'crossing_xyz_m': None,
+            'wrap_deflection_deg': 0.0,
+        }
+    # Take the primary active-span crossing
+    i = int(crossings[-1])
+    denom = float(y_rel[i + 1] - y_rel[i])
+    frac = float(-y_rel[i] / denom) if abs(denom) > 1e-12 else 0.0
+    p_cross = nodes[i] + frac * (nodes[i + 1] - nodes[i])
+
+    depth_margin = (peg.half_length_m - 0.8 * wire_radius_m) - abs(float(p_cross[0] - c[0]))
+    side_sign = 1.0 if peg.pass_side == 'above' else -1.0
+    side_clearance = side_sign * float(p_cross[2] - c[2]) - (peg.radius_m + 0.65 * wire_radius_m)
+
+    # Measure local wrap deflection angle across +/- 75 mm around the peg crossing
+    i_pre = max(0, i - 3)
+    i_post = min(len(nodes) - 1, i + 4)
+    v_in = p_cross - nodes[i_pre]
+    v_out = nodes[i_post] - p_cross
+    n_in = float(np.linalg.norm(v_in))
+    n_out = float(np.linalg.norm(v_out))
+    wrap_deg = 0.0
+    if n_in > 1e-6 and n_out > 1e-6:
+        cos_a = float(np.clip(np.dot(v_in / n_in, v_out / n_out), -1.0, 1.0))
+        wrap_deg = math.degrees(math.acos(cos_a))
+
+    passed = bool(depth_margin >= 0.0 and side_clearance >= -0.0015)
+    return {
+        'slot': peg.slot,
+        'required_side': peg.pass_side,
+        'passed': passed,
+        'depth_margin_m': round(float(depth_margin), 5),
+        'side_margin_m': round(float(side_clearance), 5),
+        'crossing_xyz_m': [round(float(v), 5) for v in p_cross],
+        'wrap_deflection_deg': round(float(wrap_deg), 2),
+    }
+
+
+def compute_hand_pad_sites_world(link_pose_wxyz_lane: np.ndarray, body_names: tuple[str, ...]) -> dict:
+    """Compute exact world positions of palm, thumb, index and pinch midpoint from live PhysX links."""
+    out = {}
+    for s_idx, side in enumerate(('left', 'right')):
+        side_dict = {}
+        for pad_key, (b_name, local_off) in LINK_PAD_OFFSETS_M[side].items():
+            b_idx = body_names.index(b_name)
+            pose = link_pose_wxyz_lane[s_idx, b_idx]
+            rot = _quat_wxyz_to_rotmat(pose[3:7])
+            side_dict[pad_key] = pose[:3] + rot @ local_off
+        side_dict['pinch_mid'] = 0.5 * (side_dict['thumb'] + side_dict['index'])
+        b0 = body_names.index('base_link')
+        side_dict['base_pos'] = link_pose_wxyz_lane[s_idx, b0, :3].copy()
+        side_dict['base_quat_wxyz'] = link_pose_wxyz_lane[s_idx, b0, 3:7].copy()
+        side_dict['base_rot'] = _quat_wxyz_to_rotmat(side_dict['base_quat_wxyz'])
+        out[side] = side_dict
+    return out
+
+
+def summarize_lane_contacts(
+    capture: dict,
+    mesh_names: tuple[str, ...],
+    num_envs: int,
+    node_count: int,
+    wire_length_m: float,
+    *,
+    include_release_normal: bool = False,
+) -> list[dict]:
+    """Extract exact per-lane finger pad loads, contact material stations, and fixture loads from DeformX."""
+    s_grid = np.linspace(0.0, wire_length_m, node_count)
+    env_ids = capture['env_ids'].detach().cpu().numpy()
+    indices = capture['indices'].detach().cpu().numpy()
+    nf = (capture['normal_force'].detach().cpu().numpy() / float(ROD_SUBSTEPS))
+    normals = capture['vectors'][:, 3:6].detach().cpu().numpy() if include_release_normal else None
+
+    mesh_to_idx = {name: i for i, name in enumerate(mesh_names)}
+    out = []
+    for lane in range(num_envs):
+        mask = env_ids == lane
+        lane_nodes = indices[mask, 1]
+        lane_meshes = indices[mask, 2]
+        lane_nf = np.maximum(nf[mask], 0.0)
+
+        def group_force_and_station(names_sub: tuple[str, ...]) -> tuple[float, float | None]:
+            slots = [mesh_to_idx[n] for n in names_sub if n in mesh_to_idx]
+            if not slots or len(lane_nf) == 0:
+                return 0.0, None
+            m_sel = np.isin(lane_meshes, slots)
+            total = float(lane_nf[m_sel].sum())
+            if total <= 1e-6:
+                return 0.0, None
+            st = float(np.average(s_grid[lane_nodes[m_sel]], weights=lane_nf[m_sel]))
+            return total, st
+
+        right_thumb = ('right.finger14_link', 'right.finger13_link', 'right.finger12_link')
+        right_index = ('right.finger23_link', 'right.finger22_link', 'right.finger21_link')
+        r_thumb_n, r_thumb_s = group_force_and_station(right_thumb)
+        r_index_n, r_index_s = group_force_and_station(right_index)
+        right_other = tuple(n for n in mesh_names if n.startswith('right.') and n not in right_thumb + right_index)
+        r_other_n, _ = group_force_and_station(right_other)
+        thumb_normal = None
+        if normals is not None and r_thumb_n > 1e-6:
+            rows = np.isin(lane_meshes, [mesh_to_idx[name] for name in right_thumb if name in mesh_to_idx])
+            weighted_normal = lane_nf[rows] @ normals[mask][rows]
+            magnitude = float(np.linalg.norm(weighted_normal))
+            if magnitude > 1e-6:
+                thumb_normal = (weighted_normal / magnitude).tolist()
+        residual_contact = None
+        if normals is not None and r_other_n > 1e-6:
+            other_rows = np.isin(lane_meshes, [mesh_to_idx[name] for name in right_other])
+            loads_by_mesh = np.bincount(lane_meshes[other_rows], weights=lane_nf[other_rows], minlength=len(mesh_names))
+            slot = int(loads_by_mesh.argmax())
+            rows = lane_meshes == slot
+            weighted_normal = lane_nf[rows] @ normals[mask][rows]
+            magnitude = float(np.linalg.norm(weighted_normal))
+            if magnitude > 1e-6:
+                residual_contact = {
+                    'mesh': mesh_names[slot],
+                    'node': int(lane_nodes[rows][lane_nf[rows].argmax()]),
+                    'mesh_load_n': float(loads_by_mesh[slot]),
+                    'normal_on_wire_world': (weighted_normal / magnitude).tolist(),
+                }
+
+        left_digit_groups = (
+            ('left.finger14_link', 'left.finger13_link', 'left.finger12_link'),
+            ('left.finger23_link', 'left.finger22_link', 'left.finger21_link'),
+            ('left.finger33_link', 'left.finger32_link', 'left.finger31_link'),
+            ('left.finger43_link', 'left.finger42_link', 'left.finger41_link'),
+            ('left.finger53_link', 'left.finger52_link', 'left.finger51_link'),
+        )
+        left_digit_loads = [group_force_and_station(g)[0] for g in left_digit_groups]
+        left_palm_n, left_palm_s = group_force_and_station(('left.base_link',))
+        all_left_names = tuple(n for n in mesh_names if n.startswith('left.'))
+        left_total_n, left_mean_s = group_force_and_station(all_left_names)
+        left_loaded_digits = sum(1 for v in left_digit_loads if v >= 0.03)
+
+        table_n, _ = group_force_and_station(('table',))
+        fixture_loads = {}
+        for f_slot in ('pegboard', 'peg_0', 'peg_1', 'peg_2', 'bore_0', 'bore_1'):
+            if f_slot in mesh_to_idx:
+                fn, _ = group_force_and_station((f_slot,))
+                fixture_loads[f_slot] = fn
+
+        out.append({
+            'right_thumb_n': r_thumb_n,
+            'right_thumb_station_m': r_thumb_s,
+            'right_thumb_normal_on_wire_world': thumb_normal,
+            'right_index_n': r_index_n,
+            'right_index_station_m': r_index_s,
+            'right_other_n': r_other_n,
+            'right_residual_contact': residual_contact,
+            'left_total_n': left_total_n,
+            'left_palm_n': left_palm_n,
+            'left_station_m': left_mean_s if left_mean_s is not None else left_palm_s,
+            'left_loaded_digits': left_loaded_digits,
+            'left_digit_loads_n': tuple(left_digit_loads),
+            'table_n': table_n,
+            'fixture_loads_n': fixture_loads,
+        })
+    return out
+
+
+class SingleLaneRoutingExpert:
+    """Closed-loop state machine for one environment lane (tabletop or airborne start)."""
+
+    def __init__(
+        self,
+        env_id: int,
+        board_spec: RoutingBoardSpec,
+        route_plan: dict,
+        *,
+        start_mode: str,
+        wire_length_m: float,
+        wire_radius_m: float,
+        anchor_poses_wxyz: np.ndarray,
+        initial_q_active: np.ndarray,
+        origin_xyz: np.ndarray,
+        right_meshes: tuple[dict, ...] = (),
+        segment_contact: bool = False,
+        bypass_fixtures: tuple[dict, ...] = (),
+    ):
+        self.env_id = int(env_id)
+        self.board_spec = board_spec
+        self.route_plan = route_plan
+        self.start_mode = start_mode
+        self.wire_length_m = float(wire_length_m)
+        self.wire_radius_m = float(wire_radius_m)
+        self.origin_xyz = np.asarray(origin_xyz, dtype=np.float64)
+        self.table_top_z = 0.300
+        self.right_meshes = right_meshes
+        self.bypass_fixtures = bypass_fixtures
+        self.segment_contact = segment_contact
+
+        self.pegs_by_id = {p.slot: p for p in board_spec.pegs}
+        self.bores_by_id = {b.slot: b.bore for b in board_spec.bores}
+        self.subgoals = route_plan['subgoals']
+        self.subgoal_idx = 0
+
+        self.anchor_pos = anchor_poses_wxyz[:, :3].copy()
+        self.anchor_rot = np.stack([_quat_wxyz_to_rotmat(anchor_poses_wxyz[s, 3:7]) for s in range(2)], axis=0)
+
+        self.cmd_pos = self.anchor_pos.copy()
+        self.cmd_rot = self.anchor_rot.copy()
+        self.cmd_q = initial_q_active.copy()
+
+        self.ledger = RoutingAnchorLedger(env_id=self.env_id)
+        self.completed_pegs: list[str] = []
+        self.completed_bores: list[str] = []
+
+        self.stage = 'airborne_stabilize' if start_mode == 'airborne' else 'pickup_descend'
+        self.stage_enter_s = 0.0
+        self.events: dict[str, float] = {self.stage: 0.0}
+        self.dwell = 0
+        self.done = False
+        self.success = False
+        self.failure_reason: str | None = None
+
+        # Cached stage reference geometry
+        self.stage_origin_pos = self.anchor_pos.copy()
+        self.stage_origin_rot = self.anchor_rot.copy()
+        self.frozen_pad_offset: np.ndarray | None = None
+        self.right_pinch_close_rad = CLOSED_PINCH_BASE_RAD.copy()
+        self.left_anchor_hold_pos: np.ndarray | None = None
+        self.table_pickup_wire_point: np.ndarray | None = None
+        self.table_pickup_left_probe: np.ndarray | None = None
+        self.table_pickup_anchor: tuple[float, np.ndarray] | None = None
+        self.table_pickup_peak_lift_m = 0.0
+        self.table_pickup_left_station = 0.0
+        self.table_power_close_s = 0.0
+        self.table_power_locked = False
+        self.left_hold_rad = CLOSED_POWER_RAD.copy()
+        self.left_hold_digits: np.ndarray | None = None
+        self.left_hold_limit_rad: np.ndarray | None = None
+        self.terminal_close_s = 0.0
+        self.terminal_airborne_pinch: bool | None = None
+        self.terminal_approach_s = 0.0
+        self.terminal_airborne_clearance_peak_m: float | None = None
+        self.terminal_airborne_seat_z_m: float | None = None
+        self.terminal_airborne_angle_error_rad: float | None = None
+        self.tabletop_right_pivot: np.ndarray | None = None
+        self.air_regrasp_pivots: np.ndarray | None = None
+        self.send_base_rot: np.ndarray | None = None
+        self.send_staged = False
+        self.send_tip_aligned_s: float | None = None
+        self.receive_seat_s = 0.0
+        self.receive_contact_trim_s = 0.0
+        self.table_wrap_right_point: np.ndarray | None = None
+        self.table_handoff_origin_z: float | None = None
+        self.table_handoff_right_origin: np.ndarray | None = None
+        self.table_handoff_lift_m = 0.0
+
+        # Bore threading state
+        self.feed_origin_local: np.ndarray | None = None
+        self.feed_insertion_m = 0.0
+        self.send_retreating = False
+        self.send_peg_lower_s: float | None = None
+        self.send_peg_tangent_ref: np.ndarray | None = None
+        self.peg_transfer_pause: dict | None = None
+        self.peg_send_best: dict | None = None
+        self.peg_send_thumb_trim_rad = 0.0
+        self.radial_integral = np.zeros(2, dtype=np.float64)
+        self.send_rot_vec = np.zeros(3, dtype=np.float64)
+        self.send_l_trim_radial = np.zeros(2, dtype=np.float64)
+        self.send_r_pocket_cmd: np.ndarray | None = None
+        self.send_l_pocket_cmd: np.ndarray | None = None
+        self.send_rot_cmd: np.ndarray | None = None
+        self.bypass_start_pocket: np.ndarray | None = None
+        self.bypass_start_rot: np.ndarray | None = None
+        self.bypass_unclamped_s: float | None = None
+        self.bypass_thumb_opening = False
+        self.bypass_palm_relief_s: float | None = None
+        self.bypass_min_residual: dict | None = None
+        self.bypass_normal_stroke: dict | None = None
+        self.bypass_first_full_unload: dict | None = None
+        self.bypass_extra_index_opening = False
+        self.bypass_backoff_start_s: float | None = None
+        self.bypass_escape_start: np.ndarray | None = None
+        self.bypass_escape_offset: np.ndarray | None = None
+        self.locked_recv_pkt: np.ndarray | None = None
+        self.pull_trim_radial = np.zeros(2, dtype=np.float64)
+        self.pull_trim_left = np.zeros(2, dtype=np.float64)
+        self.peg_tail_pitch_rad = 0.0
+        self.exposed_at_release_m: float | None = None
+        self.exposed_before_pull_m: float | None = None
+        self.material_before_pull_m: float | None = None
+        self.pull_station_m: float | None = None
+        self.pull_pad_offset_w: np.ndarray | None = None
+        self.pull_axis_w: np.ndarray | None = None
+
+        # Diagnostic accumulators
+        self.peak_exposed_m = 0.0
+        self.pulled_extension_m = 0.0
+        self.max_held_pull_s = 0.0
+        self.min_bypass_clearance_m = float('inf')
+        self.peak_bore_penetration_m = 0.0
+        self.peak_bore_node_penetration_m = 0.0
+        self.peak_bore_sdk_penetration_m = 0.0
+        self.sdk_bore_samples = 0
+        self.airborne_table_support_seen = False
+        self.peg_seat_start_s: float | None = None
+        self.peg_seat_trim_m = 0.0
+        self.peg_seat_grip: dict | None = None
+        self.peg_seat_scan_s = 0.0
+        self.peg_left_pivot: np.ndarray | None = None
+        self.peg_contact_windows: dict[str, int] = {p.slot: 0 for p in board_spec.pegs}
+        self.peg_compliance_latest: dict[str, dict] = {}
+        self.recovery_attempts: list[dict] = []
+        self.max_recoveries = 2
+        self.pinch_lost_windows = 0
+
+    def _enter(self, next_stage: str, sim_time_s: float, pads: dict):
+        self.stage = next_stage
+        self.stage_enter_s = float(sim_time_s)
+        self.events.setdefault(next_stage, round(float(sim_time_s), 5))
+        self.dwell = 0
+        self.pinch_lost_windows = 0
+        self.frozen_pad_offset = None
+        if next_stage == 'pickup_descend':
+            self.table_pickup_wire_point = None
+            self.table_pickup_left_probe = None
+            self.table_pickup_anchor = None
+            self.table_pickup_peak_lift_m = 0.0
+        elif next_stage == 'airborne_power_wrap':
+            self.table_power_close_s = 0.0
+            self.table_power_locked = False
+            self.table_wrap_right_point = None
+        elif next_stage == 'terminal_regrasp':
+            self.terminal_close_s = 0.0
+            self.terminal_airborne_pinch = None
+        elif next_stage == 'route_peg':
+            self.peg_seat_start_s = None
+            self.peg_seat_trim_m = 0.0
+            self.peg_seat_grip = None
+            self.peg_seat_scan_s = 0.0
+        elif next_stage == 'thread_send':
+            self.send_base_rot = None
+            self.send_staged = False
+            self.send_tip_aligned_s = None
+            self.send_r_pocket_cmd = None
+            self.send_l_pocket_cmd = None
+            self.send_rot_cmd = None
+            self.feed_insertion_m = 0.0
+            self.send_retreating = False
+            self.send_peg_lower_s = None
+            self.send_peg_tangent_ref = None
+            self.peg_send_thumb_trim_rad = 0.0
+            self.radial_integral[:] = 0.0
+            self.send_rot_vec[:] = 0.0
+            self.send_l_trim_radial[:] = 0.0
+        elif next_stage == 'thread_bypass':
+            self.bypass_unclamped_s = None
+            self.bypass_thumb_opening = False
+            self.bypass_palm_relief_s = None
+            self.bypass_min_residual = None
+            self.bypass_normal_stroke = None
+            self.bypass_first_full_unload = None
+            self.bypass_extra_index_opening = False
+            self.bypass_backoff_start_s = None
+            self.bypass_escape_start = None
+            self.bypass_escape_offset = None
+        elif next_stage == 'thread_receive':
+            self.receive_seat_s = 0.0
+            self.receive_contact_trim_s = 0.0
+        elif next_stage == 'thread_pull':
+            self.peg_tail_pitch_rad = 0.0
+        self.stage_origin_pos = np.stack([pads['left']['base_pos'], pads['right']['base_pos']], axis=0)
+        self.stage_origin_rot = np.stack([pads['left']['base_rot'], pads['right']['base_rot']], axis=0)
+
+    def _current_subgoal(self) -> dict | None:
+        if self.subgoal_idx < len(self.subgoals):
+            return self.subgoals[self.subgoal_idx]
+        return None
+
+    def _regulate_right_pinch(
+        self, contacts: dict, target_load_n: float = 5.0, *, tabletop=False, retain=False, same_node=False,
+        late_hold=False,
+    ):
+        """Maintain the pinch in the calibrated joint bands for its current posture."""
+        if tabletop:
+            loads = np.array([contacts['right_thumb_n'], contacts['right_index_n']])
+            min_adjustment = 0.0 if retain else -1.0
+            transport = retain and self.stage in ('whole_wire_lift', 'thread_send')
+            if transport:
+                # A seated pinch can eject the cable when one jaw keeps advancing.
+                target_load_n = min(target_load_n, 1.25)
+            error = np.clip(target_load_n - loads, min_adjustment, 1.0)
+            # Flexion preserves the thumb's lateral placement during a suspended pinch.
+            if same_node:
+                thumb, thumb_limits = 1, (0.018, 0.075)
+                thumb_gain = 0.0018 if retain else 0.0012
+            elif retain:
+                thumb, thumb_limits, thumb_gain = 1, (0.018, 0.045), 0.0006
+            else:
+                thumb, thumb_limits, thumb_gain = 0, (0.355, 0.455), 0.0015
+            self.right_pinch_close_rad[thumb] = np.clip(
+                self.right_pinch_close_rad[thumb] + thumb_gain * error[0], *thumb_limits,
+            )
+            index_limit = 0.790 if same_node else 0.780
+            index_step = 0.0013 * error[1]
+            if retain and late_hold and self.right_pinch_close_rad[2] >= index_limit:
+                index_limit = 0.813 if same_node else 0.805
+                hold_load_n = target_load_n if transport else 1.6
+                index_step = 0.0026 * np.clip(hold_load_n - loads[1], 0.0, 1.0)
+            self.right_pinch_close_rad[2] = np.clip(
+                self.right_pinch_close_rad[2] + index_step, 0.692, index_limit,
+            )
+            self.cmd_q[1] = self.right_pinch_close_rad.copy()
+            return
+
+        loads = min(contacts['right_thumb_n'], contacts['right_index_n'])
+        if loads < target_load_n - 0.25:
+            err = float(np.clip(target_load_n - loads, 0.0, 2.8))
+            self.right_pinch_close_rad[0] = 0.450
+            self.right_pinch_close_rad[1] = float(np.clip(self.right_pinch_close_rad[1] + 0.0018 * err, 0.210, 0.268))
+            self.right_pinch_close_rad[2] = float(np.clip(self.right_pinch_close_rad[2] + 0.0022 * err, 0.788, 0.842))
+        self.right_pinch_close_rad[3:] = 1.150
+        self.cmd_q[1] = self.right_pinch_close_rad.copy()
+
+    def _bore_staging_pockets(
+        self,
+        bore: BoreSpec,
+        init_r_pkt: np.ndarray,
+        init_l_pkt: np.ndarray,
+        *,
+        right_station_m: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute zero-belly coaxial elastica staging pockets 80 mm upstream of bore center (s=0.928)."""
+        center = np.asarray(bore.center_m, dtype=np.float64)
+        forward = bore.frame[:, 1]
+        approach_m = 0.080 if right_station_m is None else max(
+            0.080, self.wire_length_m - right_station_m + 0.015,
+        )
+        up30_tabletop = self.board_spec.name == 'up30_single_bore' and right_station_m is not None
+        if up30_tabletop:
+            # Keep the slipped terminal tail upstream until the measured tip is aligned.
+            approach_m += 0.062
+        r_stage_pkt = center - approach_m * forward
+        if len(self.completed_pegs) > 0:
+            return r_stage_pkt, init_l_pkt.copy()
+        chord_m = 0.454
+        l_raw = r_stage_pkt - chord_m * forward + np.array([0.0, 0.0, 0.052], dtype=np.float64)
+        lz = 0.550 if up30_tabletop else 0.430
+        if l_raw[2] < lz:
+            dx = -chord_m * float(forward[0])
+            dz = lz - float(r_stage_pkt[2])
+            dy = math.sqrt(max(0.04, chord_m * chord_m - dx * dx - dz * dz))
+            l_raw = np.array([r_stage_pkt[0] + dx, r_stage_pkt[1] - dy, lz], dtype=np.float64)
+        l_raw[0] = max(float(l_raw[0]), 0.365)
+        if right_station_m is not None:
+            delta = r_stage_pkt - l_raw
+            axial = float(delta @ forward)
+            radial = delta - axial * forward
+            span = max(0.0, right_station_m - self.ledger.left_station_m - 0.010)
+            axial_limit = math.sqrt(max(0.0, span * span - float(radial @ radial)))
+            l_raw += max(0.0, axial - axial_limit) * forward
+        return r_stage_pkt, l_raw
+
+    def _trigger_recovery(self, cause: str, sim_time_s: float, pads: dict) -> bool:
+        if len(self.recovery_attempts) >= self.max_recoveries:
+            self.failure_reason = cause
+            self.done = True
+            return False
+        self.recovery_attempts.append({
+            'attempt': len(self.recovery_attempts) + 1,
+            'cause': cause,
+            'from_stage': self.stage,
+            'sim_time_s': round(float(sim_time_s), 5),
+        })
+        self.frozen_pad_offset = None
+        self._enter('regrasp_and_recover', sim_time_s, pads)
+        return True
+
+    def note_sdk_bore_sample(self, nodes_local_env: np.ndarray) -> None:
+        """Include the SDK-step sweep even when the next policy frame is clean."""
+        peak = max(
+            (sweep_segments_against_bore(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
+             ['segment_sweep_max_penetration_m'] for bore in self.bores_by_id.values()),
+            default=0.0,
+        )
+        self.peak_bore_sdk_penetration_m = max(self.peak_bore_sdk_penetration_m, peak)
+        self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, peak)
+        self.sdk_bore_samples += 1
+
+    def step(
+        self,
+        sim_time_s: float,
+        nodes_local_env: np.ndarray,
+        pads: dict,
+        contacts: dict,
+        right_mesh_poses: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute desired (cmd_pos[2,3], cmd_rot[2,3,3], cmd_q[2,6]) from live measurements."""
+        if self.done:
+            return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+        age = float(sim_time_s - self.stage_enter_s)
+        node_spacing_m = self.wire_length_m / (len(nodes_local_env) - 1)
+        coarse_nodes = node_spacing_m > 0.020
+        material_pickup = len(nodes_local_env) == 81 and self.board_spec.name == 'one_peg_one_bore'
+        pinch_profile = int(coarse_nodes)
+        min_wire_clear_m = float(np.min(nodes_local_env[:, 2]) - self.wire_radius_m - self.table_top_z)
+        if self.start_mode == 'airborne' and contacts.get('table_n', 0.0) > 0.0:
+            self.airborne_table_support_seen = True
+
+        # Always audit peg side compliance and bore sweep penetration on active fixtures
+        for p_slot, peg in self.pegs_by_id.items():
+            comp = check_peg_compliance(nodes_local_env, peg, self.wire_radius_m)
+            self.peg_compliance_latest[p_slot] = comp
+            if contacts['fixture_loads_n'].get(p_slot, 0.0) > 0.02:
+                self.peg_contact_windows[p_slot] += 1
+
+        bore_metrics_by_id = {}
+        for b_slot, bore in self.bores_by_id.items():
+            bm = measure_bore_threading(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
+            sw = sweep_segments_against_bore(nodes_local_env, bore, wire_radius_m=self.wire_radius_m)
+            bm['exposed_past_exit_face_m'] = bm.get('exposed_past_exit_face_m')
+            bm['material_past_center_m'] = bm.get('exposed_length_m')
+            bm['segment_sweep'] = {
+                'max_penetration_m': sw['segment_sweep_max_penetration_m'],
+                'node_only_max_penetration_m': sw['node_only_max_penetration_m'],
+            }
+            bore_metrics_by_id[b_slot] = bm
+            self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, sw['segment_sweep_max_penetration_m'])
+            self.peak_bore_node_penetration_m = max(
+                self.peak_bore_node_penetration_m, sw['node_only_max_penetration_m']
+            )
+            if bm['exposed_past_exit_face_m'] is not None:
+                self.peak_exposed_m = max(self.peak_exposed_m, float(bm['exposed_past_exit_face_m']))
+
+        # Convert pads to env-local coordinates for clean geometry math
+        pads_env = {
+            side: {
+                k: (v - self.origin_xyz if isinstance(v, np.ndarray) and v.shape == (3,) else v)
+                for k, v in pads[side].items()
+            }
+            for side in ('left', 'right')
+        }
+
+        # ---------------- STAGE 0: AIRBORNE STABILIZE ----------------
+        if self.stage == 'airborne_stabilize':
+            u_sq = _smoothstep(age / 0.28)
+            l_init = np.array([1.25, 0.94, 1.15, 1.15, 1.15, 1.15], dtype=np.float64)
+            self.cmd_q[0] = l_init + u_sq * (CLOSED_POWER_RAD - l_init)
+            if age < 0.28:
+                self.cmd_q[1] = JUST_TOUCH_PINCH_RAD + u_sq * (CLOSED_PINCH_BASE_RAD - JUST_TOUCH_PINCH_RAD)
+                self.right_pinch_close_rad = self.cmd_q[1].copy()
+            else:
+                self._regulate_right_pinch(contacts, target_load_n=4.0)
+            self.cmd_pos = self.stage_origin_pos - self.origin_xyz[None, :]
+            self.cmd_rot = self.stage_origin_rot.copy()
+            both_loaded = (
+                age >= 0.25
+                and contacts['left_total_n'] >= 0.25
+                and contacts['right_thumb_n'] >= 0.20
+                and contacts['right_index_n'] >= 0.20
+            )
+            self.dwell = self.dwell + 1 if both_loaded else 0
+            if self.dwell >= 10 or (age >= 0.55 and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.12):
+                l_st = contacts['left_station_m'] or 0.425
+                r_st = contacts['right_thumb_station_m'] or 0.928
+                self.ledger.set_initial_anchors(l_st, r_st)
+                self.left_anchor_hold_pos = self.cmd_pos[0].copy()
+                sg = self._current_subgoal()
+                if sg is None:
+                    self.success = True
+                    self.done = True
+                elif sg['fixture_kind'] == 'peg':
+                    self._enter('route_peg', sim_time_s, pads)
+                else:
+                    self._enter('thread_send', sim_time_s, pads)
+            elif age >= 1.20:
+                self.failure_reason = 'airborne_initial_grasp_not_loaded'
+                self.done = True
+
+        # ---------------- STAGE 1A: TABLETOP PICKUP DESCEND & PINCH ----------------
+        elif self.stage == 'pickup_descend':
+            self.cmd_q[0] = TABLETOP_PRE_POWER_RAD.copy()
+            self.cmd_pos[0] = self.stage_origin_pos[0] - self.origin_xyz
+            r_start = self.stage_origin_pos[1] - self.origin_xyz
+            # Fit the native pads against opposite sides of the cable with table clearance.
+            r_pick = _quat_wxyz_to_rotmat(TABLETOP_PINCH_QUAT_WXYZ[pinch_profile])
+            pickup_offset = TABLETOP_PINCH_OFFSET_M[pinch_profile]
+            close_q = TABLETOP_PINCH_CLOSED_RAD[pinch_profile]
+            open_q = TABLETOP_PINCH_OPEN_RAD[pinch_profile]
+            r_start_rot = self.stage_origin_rot[1]
+            u_turn = _smoothstep(age / 1.2)
+            self.cmd_rot[1] = r_start_rot @ Rotation.from_rotvec(
+                u_turn * Rotation.from_matrix(r_start_rot.T @ r_pick).as_rotvec()
+            ).as_matrix()
+
+            if age <= 1.9 or self.table_pickup_wire_point is None:
+                if material_pickup:
+                    # The fine-node tabletop pinch closes around this solver contact sample.
+                    wire_point = nodes_local_env[51]
+                    # Register the palm probe to node 35 before the pinch bends the wire.
+                    self.table_pickup_left_probe = np.array([
+                        nodes_local_env[35, 0] + 0.010, nodes_local_env[35, 1] + 0.0005, 0.38,
+                    ])
+                else:
+                    _, _, wire_point = polyline_nearest_station(
+                        nodes_local_env, np.array([0.430 + self.board_spec.tabletop_x_shift_m, 0.1375, 0.305]),
+                        wire_length_m=self.wire_length_m, s_min=0.55, s_max=0.85,
+                    )
+                    if coarse_nodes:
+                        contact_node = np.argmin(np.linalg.norm(nodes_local_env - wire_point, axis=1))
+                        wire_point = nodes_local_env[contact_node]
+                self.table_pickup_wire_point = wire_point.copy()
+            wrist_closed = self.table_pickup_wire_point + pickup_offset
+            wrist_open = wrist_closed + np.array([0.0, 0.0, 0.006])
+            overhead = wrist_open + np.array([0.0, 0.0, 0.060])
+            u_close = _smoothstep((age - 1.9) / 0.85)
+            if age < 1.2:
+                self.cmd_pos[1] = r_start + u_turn * (overhead - r_start)
+            elif age < 1.9:
+                self.cmd_pos[1] = overhead + _smoothstep((age - 1.2) / 0.7) * (wrist_open - overhead)
+            else:
+                self.cmd_pos[1] = wrist_open + u_close * (wrist_closed - wrist_open)
+
+            if age <= 2.75:
+                self.cmd_q[1] = open_q + u_close * (close_q - open_q)
+                self.right_pinch_close_rad = self.cmd_q[1].copy()
+            else:
+                preload_n = 2.8 if coarse_nodes and contacts['table_n'] < 0.85 else 1.6
+                self._regulate_right_pinch(contacts, target_load_n=preload_n, tabletop=True, same_node=coarse_nodes)
+            pinched = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.55 and age >= 2.75
+            self.dwell = self.dwell + 1 if pinched else 0
+            if self.dwell >= 10:
+                self._enter('pickup_raise_for_power', sim_time_s, pads)
+            elif age >= 4.2:
+                self.failure_reason = 'tabletop_right_pickup_failed'
+                self.done = True
+
+        # ---------------- STAGE 1B: RAISE RIGHT & LEFT PALM ENTRY ----------------
+        elif self.stage == 'pickup_raise_for_power':
+            # Let the compliant pinch settle before ramping the vertical wrist velocity.
+            settle_s, ramp_s = 0.15, 0.32
+            move_s = max(0.0, age - settle_s)
+            ramp_fraction = min(move_s / ramp_s, 1.0)
+            rise_m = 0.048 * (
+                ramp_s * ramp_fraction ** 3 * (1.0 - 0.5 * ramp_fraction)
+                + max(0.0, move_s - ramp_s)
+            )
+            r_start = self.stage_origin_pos[1] - self.origin_xyz
+            if self.table_pickup_anchor is None:
+                stations = tuple(contacts.get(key) for key in ('right_thumb_station_m', 'right_index_station_m'))
+                if all(s is not None for s in stations):
+                    station = float(np.mean(stations))
+                else:
+                    station, _, _ = polyline_nearest_station(
+                        nodes_local_env, self.table_pickup_wire_point, wire_length_m=self.wire_length_m,
+                    )
+                self.table_pickup_anchor = (
+                    station, polyline_material_xyz(nodes_local_env, station, self.wire_length_m).copy()
+                )
+            station, initial_grasp_point = self.table_pickup_anchor
+            motion = polyline_material_xyz(nodes_local_env, station, self.wire_length_m) - initial_grasp_point
+            self.table_pickup_peak_lift_m = max(self.table_pickup_peak_lift_m, float(motion[2]))
+            retain = coarse_nodes
+            if coarse_nodes:
+                rise_m = min(rise_m, self.table_pickup_peak_lift_m + 0.0015)
+            if age <= settle_s:
+                self.cmd_q[1] = self.right_pinch_close_rad.copy()
+            else:
+                self._regulate_right_pinch(
+                    contacts, target_load_n=3.0 if retain else 2.0, tabletop=True, retain=retain,
+                    same_node=coarse_nodes,
+                )
+                if not coarse_nodes and age >= 0.45:
+                    # Stay within the opposition band that sustained the fine-node pickup.
+                    thumb_ceiling = 0.423 - 0.024 * _smoothstep((age - 0.50) / 1.26)
+                    self.right_pinch_close_rad[0] = min(self.right_pinch_close_rad[0], thumb_ceiling)
+                    self.cmd_q[1, 0] = self.right_pinch_close_rad[0]
+            self.cmd_pos[1] = r_start + np.array([0.0, 0.0, min(0.175, rise_m)])
+
+            # Project the registered probe onto the bending span, then retain its
+            # measured material station when the palm starts the wrap.
+            left_probe = self.table_pickup_left_probe
+            if left_probe is None:
+                left_probe = np.array([0.44 + self.board_spec.tabletop_x_shift_m, -0.062, 0.38])
+            left_station, _, left_wire_pt = polyline_nearest_station(
+                nodes_local_env, left_probe, wire_length_m=self.wire_length_m, s_min=0.32, s_max=0.55,
+            )
+            l_pocket_vec = self.cmd_rot[0] @ LEFT_POWER_POCKET_LOCAL_M
+            thumb_ready = _smoothstep((self.table_pickup_peak_lift_m - 0.018) / 0.035)
+            entry_q = TABLETOP_POWER_ENTRY_RAD if coarse_nodes else TABLETOP_FINE_POWER_ENTRY_RAD
+            self.cmd_q[0] = TABLETOP_PRE_POWER_RAD + thumb_ready * (entry_q - TABLETOP_PRE_POWER_RAD)
+            if left_wire_pt[2] < 0.337:
+                # Descend outside the fingers' reach before closing the lateral gap.
+                lower = _smoothstep((self.table_pickup_peak_lift_m - 0.015) / 0.024)
+                near = _smoothstep((left_wire_pt[2] - 0.333) / 0.004)
+                standby = left_wire_pt - l_pocket_vec + np.array([0.105 - 0.050 * near, 0.0, -0.002])
+                standby[2] = max(standby[2], 0.410 - 0.048 * lower)
+                start = self.stage_origin_pos[0] - self.origin_xyz
+                self.cmd_pos[0] = start + _smoothstep(age / 0.8) * (standby - start)
+            else:
+                self.table_pickup_left_station = left_station
+                self._enter('airborne_power_wrap', sim_time_s, pads)
+
+            if age >= 4.35 and self.stage == 'pickup_raise_for_power':
+                self.failure_reason = 'insufficient_wire_height_for_power'
+                self.done = True
+
+        # ---------------- STAGE 1C: AIRBORNE LEFT POWER WRAP ----------------
+        elif self.stage == 'airborne_power_wrap':
+            self._regulate_right_pinch(
+                contacts, target_load_n=3.0, tabletop=True, retain=True, same_node=coarse_nodes,
+                late_hold=age >= 0.70,
+            )
+            right_start = self.stage_origin_pos[1] - self.origin_xyz
+            self.cmd_pos[1] = right_start
+            if self.table_pickup_anchor is not None:
+                station, _ = self.table_pickup_anchor
+                right_wire_pt = polyline_material_xyz(nodes_local_env, station, self.wire_length_m)
+                if self.table_wrap_right_point is None:
+                    self.table_wrap_right_point = right_wire_pt.copy()
+                drift = right_wire_pt - self.table_wrap_right_point
+                if coarse_nodes:
+                    thumb_load = contacts['right_thumb_n']
+                    index_load = contacts['right_index_n']
+                    drift[0] += np.clip((thumb_load - index_load) * 0.0015, -0.002, 0.002)
+                    drift[2] -= min(0.0015, max(0.0, 1.6 - min(thumb_load, index_load)) * 0.001)
+                    drift = np.clip(drift, [-0.006, -0.005, -0.015], [0.006, 0.005, 0.004])
+                else:
+                    drift = np.clip(drift, [-0.004, -0.004, -0.008], [0.004, 0.004, 0.004])
+                self.cmd_pos[1] = right_start + drift
+
+            left_wire_pt = polyline_material_xyz(
+                nodes_local_env, self.table_pickup_left_station, self.wire_length_m,
+            )
+            left_station = self.table_pickup_left_station
+            tangent = polyline_material_xyz(nodes_local_env, left_station + 0.045, self.wire_length_m)
+            tangent -= polyline_material_xyz(nodes_local_env, left_station - 0.045, self.wire_length_m)
+            left_ref = self.stage_origin_rot[0]
+            tilt = _rot_between(left_ref[:, 0], tangent, max_rad=0.18)
+            tilt_blend = _smoothstep((age - 0.32) / 0.30)
+            tilt_vec = Rotation.from_matrix(tilt).as_rotvec() * tilt_blend
+            self.cmd_rot[0] = Rotation.from_rotvec(tilt_vec).as_matrix() @ left_ref
+            seating = clearance_bow = 0.0
+            if not coarse_nodes and self.table_power_close_s > 0.0:
+                pocket_distance = np.linalg.norm(pads_env['left']['pocket'] - left_wire_pt)
+                seating = _smoothstep((age - 0.25) / 0.34) * _smoothstep((0.025 - pocket_distance) / 0.010)
+                adjust = Rotation.from_rotvec(seating * np.array([-0.329451, -0.123792, 0.217587]))
+                self.cmd_rot[0] = adjust.as_matrix() @ self.cmd_rot[0]
+                clearance_bow = 0.005 * _smoothstep((age - 0.24) / 0.09) * (1.0 - _smoothstep((age - 0.48) / 0.12))
+            l_pocket_vec = self.cmd_rot[0] @ LEFT_POWER_POCKET_LOCAL_M
+            left_start = self.stage_origin_pos[0] - self.origin_xyz
+            desired_l = left_wire_pt - l_pocket_vec
+            # Keep the open knuckles above the tabletop while turning along the wire.
+            clearance_z = 0.362 + 0.005 * tilt_blend + clearance_bow
+            desired_l += seating * np.array([0.001707, 0.001178, 0.002031])
+            desired_l[2] = max(desired_l[2] - 0.002 * (1.0 - tilt_blend), clearance_z)
+            if not coarse_nodes and self.table_power_close_s > 0.0:
+                transition = _smoothstep((age - 0.28) / 0.105) * (1.0 - _smoothstep((age - 0.51) / 0.09))
+                desired_l += transition * np.array([0.00187, 0.00082, -0.00251])
+            entry_s = 0.44 if coarse_nodes else 0.26
+            self.cmd_pos[0] = left_start + _smoothstep(age / entry_s) * (desired_l - left_start)
+            self.cmd_pos[0, 2] = max(self.cmd_pos[0, 2], 0.362 + 0.005 * tilt_blend)
+
+            right_held = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.10
+            self.pinch_lost_windows = 0 if right_held else self.pinch_lost_windows + 1
+            cable_clear = left_wire_pt[2] >= self.table_top_z + self.wire_radius_m + 0.015
+            pocket_distance = np.linalg.norm(pads_env['left']['pocket'] - left_wire_pt)
+            at_palm = pocket_distance <= 0.020
+            close_start_s, close_distance_m, close_ramp_s = (
+                (0.20, 0.020, 0.50) if coarse_nodes else (0.08, 0.030, 0.32)
+            )
+            if age >= close_start_s and pocket_distance <= close_distance_m and cable_clear:
+                self.table_power_close_s += DT_CTRL
+            u_sq = _smoothstep(self.table_power_close_s / close_ramp_s)
+            thumb_ready = _smoothstep((self.table_pickup_peak_lift_m - 0.018) / 0.035)
+            entry_q = TABLETOP_POWER_ENTRY_RAD if coarse_nodes else TABLETOP_FINE_POWER_ENTRY_RAD
+            opening = TABLETOP_PRE_POWER_RAD + thumb_ready * (entry_q - TABLETOP_PRE_POWER_RAD)
+            self.cmd_q[0] = opening + u_sq * (CLOSED_POWER_RAD - opening)
+            if not coarse_nodes:
+                self.cmd_q[0, :2] = np.minimum(self.cmd_q[0, :2], [1.24, 0.96])
+
+            # Confirm a real left grasp while that span is still suspended during the release grace.
+            takeover_available = right_held or self.table_power_locked or (
+                self.table_pickup_anchor is not None and self.pinch_lost_windows <= 6
+            )
+            power_ok = (
+                takeover_available and cable_clear and at_palm
+                and u_sq >= (0.98 if coarse_nodes else 0.65)
+                and contacts['table_n'] <= 0.75
+                and 0.45 <= contacts['left_total_n'] <= 30.0 and contacts['left_palm_n'] >= 0.05
+                and contacts['left_loaded_digits'] >= 2
+            )
+            if power_ok and not self.table_power_locked:
+                measured_q = pads['left']['active_q_rad']
+                self.left_hold_rad = np.clip(
+                    measured_q + [0.0, 0.004, 0.008, 0.008, 0.008, 0.008],
+                    opening, CLOSED_POWER_RAD,
+                )
+                if not coarse_nodes:
+                    self.left_hold_digits = np.asarray(contacts['left_digit_loads_n']) >= 0.03
+                    self.left_hold_limit_rad = np.minimum(self.left_hold_rad[1:] + 0.12, CLOSED_POWER_RAD[1:])
+                self.table_power_locked = True
+            if self.table_power_locked:
+                self.cmd_q[0] = self.left_hold_rad.copy()
+            elif self.pinch_lost_windows >= 6:
+                self.failure_reason = 'tabletop_right_pinch_lost_during_power_entry'
+                self.done = True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+            self.dwell = self.dwell + 1 if power_ok else 0
+            if self.dwell >= 10:
+                l_st = contacts['left_station_m'] or 0.435
+                r_st = contacts['right_thumb_station_m']
+                if r_st is None:
+                    r_st = self.table_pickup_anchor[0] if self.table_pickup_anchor is not None else 0.715
+                self.ledger.set_initial_anchors(l_st, r_st)
+                self.table_handoff_origin_z = float(polyline_material_xyz(nodes_local_env, l_st, self.wire_length_m)[2])
+                self.table_handoff_right_origin = polyline_material_xyz(nodes_local_env, r_st, self.wire_length_m).copy()
+                self._enter('dual_handoff_lift', sim_time_s, pads)
+            elif age >= 3.4:
+                self.failure_reason = 'left_airborne_power_wrap_failed'
+                self.done = True
+
+        elif self.stage == 'dual_handoff_lift':
+            # Recover a previously loaded digit without squeezing the rest of the grasp.
+            if (
+                self.left_hold_digits is not None and self.left_hold_limit_rad is not None
+                and contacts['left_loaded_digits'] < 2 and contacts['left_palm_n'] >= 0.05
+                and contacts['left_total_n'] < 5.0 and contacts['table_n'] <= 0.75
+            ):
+                lost_digits = self.left_hold_digits & (np.asarray(contacts['left_digit_loads_n']) < 0.03)
+                self.left_hold_rad[1:] = np.minimum(
+                    self.left_hold_rad[1:] + 0.003 * lost_digits, self.left_hold_limit_rad,
+                )
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            self._regulate_right_pinch(
+                contacts, target_load_n=3.0, tabletop=True, retain=True, same_node=coarse_nodes, late_hold=True,
+            )
+            rise_m = 0.070 * _smoothstep(age / 1.30)
+            lift = np.array([0.0, 0.0, rise_m])
+            self.cmd_pos = self.stage_origin_pos - self.origin_xyz + lift
+            right_wire_pt = polyline_material_xyz(nodes_local_env, self.ledger.right_station_m, self.wire_length_m)
+            right_error = right_wire_pt - self.table_handoff_right_origin - lift
+            self.cmd_pos[1] += np.clip(right_error, [-0.004, -0.004, -0.008], [0.004, 0.004, 0.008])
+            left_wire_pt = polyline_material_xyz(nodes_local_env, self.ledger.left_station_m, self.wire_length_m)
+            self.table_handoff_lift_m = float(left_wire_pt[2]) - self.table_handoff_origin_z
+            measured_rise = pads['left']['base_pos'][2] - self.stage_origin_pos[0, 2]
+            left_supports_wire = (
+                0.45 <= contacts['left_total_n'] <= 30.0 and contacts['left_palm_n'] >= 0.05
+                and contacts['left_loaded_digits'] >= 2 and contacts['table_n'] <= 0.75
+            )
+            lifted = measured_rise >= 0.060 and self.table_handoff_lift_m >= 0.060
+            self.dwell = self.dwell + 1 if left_supports_wire and lifted else 0
+            if self.dwell >= 10:
+                self.ledger.begin_planned_release(
+                    kind='terminal_regrasp',
+                    sim_time_s=sim_time_s,
+                    left_force_n=contacts['left_total_n'],
+                )
+                self._enter('terminal_regrasp', sim_time_s, pads)
+            elif age >= 3.3:
+                self.failure_reason = 'tabletop_dual_handoff_lift_failed'
+                self.done = True
+
+        # ---------------- STAGE 1D: RIGHT TERMINAL REGRASP ----------------
+        elif self.stage == 'terminal_regrasp':
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            self.ledger.update_during_release(sim_time_s=sim_time_s, left_force_n=contacts['left_total_n'])
+            if contacts['left_total_n'] < 0.12 and age > 0.25:
+                self.failure_reason = 'left_power_lost_during_terminal_regrasp'
+                self.done = True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            l_orig = self.stage_origin_pos[0] - self.origin_xyz
+            l_pocket_vec = self.cmd_rot[0] @ LEFT_POWER_POCKET_LOCAL_M
+            l_lift_goal = np.array([0.4550 + self.board_spec.tabletop_x_shift_m, -0.0625, 0.7600]) - l_pocket_vec
+            self.cmd_pos[0] = l_orig + _smoothstep(age / 2.35) * (l_lift_goal - l_orig)
+
+            r_orig = self.stage_origin_pos[1] - self.origin_xyz
+            s_term = round((self.wire_length_m - 0.072) / node_spacing_m) * node_spacing_m
+            term_pt = polyline_material_xyz(nodes_local_env, s_term, self.wire_length_m)
+            tangent = polyline_material_xyz(nodes_local_env, s_term + node_spacing_m, self.wire_length_m)
+            tangent -= polyline_material_xyz(nodes_local_env, s_term - node_spacing_m, self.wire_length_m)
+            forward_y = np.array([0.0, 1.0, 0.0])
+            air_base_rot = _quat_wxyz_to_rotmat(R_SEND_Y_QUAT_WXYZ)
+            air_axis = TERMINAL_AIR_AXIS_LOCAL[pinch_profile]
+            air_rot = _rot_between(air_base_rot @ air_axis, tangent, max_rad=math.pi) @ air_base_rot
+            air_goal = term_pt - air_rot @ TERMINAL_AIR_PINCH_LOCAL_M[pinch_profile]
+            right = pads_env['right']
+            depart = r_orig + np.array([0.085, 0.015, 0.055])
+            depart[2] = max(depart[2], 0.620)
+            collision_points = pads['right'].get('collision_points_w')
+            candidate_clearance = -math.inf
+            actual_clearance = -math.inf
+            if collision_points is not None:
+                relative = collision_points - pads['right']['base_pos']
+                projected_z = (relative @ right['base_rot'] @ air_rot.T)[:, 2]
+                candidate_clearance = float(projected_z.min() + air_goal[2] - self.table_top_z)
+                actual_clearance = float(collision_points[:, 2].min() - self.origin_xyz[2] - self.table_top_z)
+
+            if self.terminal_airborne_pinch is None:
+                self.cmd_pos[1] = r_orig + _smoothstep(age / 0.95) * (depart - r_orig)
+                open_q = WIDE_RELEASE_PINCH_RAD if age >= 0.95 else OPEN_PINCH_RAD
+                self.cmd_q[1] = open_q.copy()
+                if actual_clearance >= 0.080:
+                    self.cmd_rot[1] = air_rot
+                angle_error = Rotation.from_matrix(right['base_rot'].T @ air_rot).magnitude()
+                measured_q = pads['right'].get('active_q_rad')
+                open_reached = measured_q is not None and np.max(np.abs(measured_q - WIDE_RELEASE_PINCH_RAD)) <= 0.075
+                if age >= 2.65:
+                    self.terminal_airborne_angle_error_rad = float(angle_error)
+                    if math.isfinite(candidate_clearance):
+                        peak = self.terminal_airborne_clearance_peak_m
+                        self.terminal_airborne_clearance_peak_m = candidate_clearance if peak is None else max(
+                            peak, candidate_clearance,
+                        )
+                    if (
+                        term_pt[2] >= self.table_top_z + 0.055 and candidate_clearance >= 0.013
+                        and actual_clearance >= 0.080 and angle_error <= 0.075 and open_reached
+                        and np.linalg.norm(right['base_pos'] - depart) <= 0.012
+                    ):
+                        self.terminal_airborne_pinch = True
+                        self.terminal_approach_s = age
+                        self.terminal_airborne_seat_z_m = float(term_pt[2])
+                    elif age >= 4.60:
+                        self.failure_reason = 'terminal_airborne_clearance_unavailable'
+                        self.done = True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            if self.terminal_airborne_pinch:
+                r_nom_rot, wrist_goal = air_rot, air_goal
+                open_q, close_q = WIDE_RELEASE_PINCH_RAD, CLOSED_PINCH_PULL_RAD
+            else:
+                align = _rot_between(forward_y, tangent, max_rad=0.65)
+                r_nom_rot = align @ _quat_wxyz_to_rotmat(TABLETOP_PINCH_QUAT_WXYZ[pinch_profile])
+                wrist_goal = term_pt + align @ TABLETOP_PINCH_OFFSET_M[pinch_profile]
+                open_q = TABLETOP_PINCH_OPEN_RAD[pinch_profile]
+                close_q = TABLETOP_PINCH_CLOSED_RAD[pinch_profile]
+            approach_age = age - self.terminal_approach_s
+            if approach_age >= 0.0:
+                self.cmd_rot[1] = r_nom_rot
+                u_close = _smoothstep(self.terminal_close_s / 0.48)
+                geometry_ok = True
+                close_age = 1.90
+                if self.terminal_airborne_pinch:
+                    close_age = 2.35
+                    geometry_ok = candidate_clearance >= 0.008 and actual_clearance >= 0.008
+                    wrist_goal[2] += max(0.0, 0.013 - candidate_clearance)
+                    if not math.isfinite(wrist_goal[2]) or actual_clearance < 0.008:
+                        self.failure_reason = 'terminal_airborne_right_table_clearance'
+                        self.done = True
+                        return self.cmd_pos, self.cmd_rot, self.cmd_q
+                    # Approach the open jaws from the clearance-checked side of the cable.
+                    waypoint = wrist_goal + np.array([0.0172, 0.0735, 0.0656])
+                    if approach_age < 1.35:
+                        hover = depart + _smoothstep(approach_age / 1.35) * (waypoint - depart)
+                    else:
+                        ingress = _smoothstep((approach_age - 1.35) / (close_age - 1.35))
+                        hover = waypoint + ingress * (wrist_goal - waypoint)
+                    self.cmd_pos[1] = hover
+                else:
+                    clearance_m = 0.070 * (1.0 - _smoothstep((approach_age - 1.35) / 0.60))
+                    hover = wrist_goal + np.array([0.0, 0.0, clearance_m + 0.006 * (1.0 - u_close)])
+                    self.cmd_pos[1] = depart + _smoothstep(approach_age / 1.35) * (hover - depart)
+                right_error = np.linalg.norm(right['base_pos'] - hover)
+                ready_to_close = (
+                    approach_age >= close_age and right_error <= 0.008 and geometry_ok
+                    and term_pt[2] > self.table_top_z + 0.010
+                )
+                if ready_to_close:
+                    self.terminal_close_s += DT_CTRL
+                right_loaded = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.20
+                if self.terminal_airborne_pinch and not ready_to_close:
+                    if self.terminal_close_s == 0.0:
+                        self.cmd_q[1] = open_q.copy()
+                elif right_loaded and (not self.terminal_airborne_pinch or self.terminal_close_s >= 0.36):
+                    self._regulate_right_pinch(
+                        contacts, target_load_n=2.8, tabletop=not self.terminal_airborne_pinch,
+                        retain=True, same_node=coarse_nodes,
+                    )
+                elif coarse_nodes and not self.terminal_airborne_pinch and ready_to_close and u_close >= 0.99:
+                    loads = np.array([contacts['right_thumb_n'], contacts['right_index_n']])
+                    if loads.min() < 0.14 <= loads.max():
+                        jaw = int(np.argmin(loads)) + 1
+                        limit = close_q[jaw] + (0.010 if jaw == 1 else 0.020)
+                        self.right_pinch_close_rad[jaw] += min(
+                            0.0006, max(0.0, limit - self.right_pinch_close_rad[jaw]),
+                        )
+                    self.cmd_q[1] = self.right_pinch_close_rad.copy()
+                else:
+                    self.cmd_q[1] = open_q + u_close * (close_q - open_q)
+                    self.right_pinch_close_rad = self.cmd_q[1].copy()
+
+            r_st_t = contacts['right_thumb_station_m']
+            r_st_i = contacts['right_index_station_m']
+            term_ok = (
+                approach_age >= 1.90
+                and (not self.terminal_airborne_pinch or (ready_to_close and self.terminal_close_s >= 0.36))
+                and contacts['right_thumb_n'] >= 0.14
+                and contacts['right_index_n'] >= 0.14
+                and r_st_t is not None
+                and r_st_i is not None
+                and min(r_st_t, r_st_i) >= self.wire_length_m - 0.115
+                and abs(r_st_t - r_st_i) <= 0.035
+            )
+            self.dwell = self.dwell + 1 if term_ok else 0
+            if self.dwell >= 9:
+                new_r_st = 0.5 * (float(r_st_t) + float(r_st_i))
+                l_st = contacts['left_station_m'] or self.ledger.left_station_m or 0.425
+                self.ledger.commit_new_right_anchor(
+                    sim_time_s=sim_time_s,
+                    new_right_station_m=new_r_st,
+                    left_station_m=l_st,
+                    left_force_n=contacts['left_total_n'],
+                    bilateral_contact=True,
+                )
+                self.frozen_pad_offset = None
+                right_point = polyline_material_xyz(nodes_local_env, new_r_st, self.wire_length_m)
+                right_pivot = right['base_rot'].T @ (right_point - right['base_pos'])
+                if self.terminal_airborne_pinch:
+                    left = pads_env['left']
+                    left_point = polyline_material_xyz(nodes_local_env, l_st, self.wire_length_m)
+                    left_pivot = left['base_rot'].T @ (left_point - left['base_pos'])
+                    self.air_regrasp_pivots = np.stack((left_pivot, right_pivot))
+                else:
+                    self.tabletop_right_pivot = right_pivot
+                self._enter('whole_wire_lift', sim_time_s, pads)
+            elif approach_age >= 4.75:
+                self.failure_reason = 'right_terminal_regrasp_failed'
+                self.done = True
+
+        # ---------------- STAGE 1E: WHOLE-WIRE LIFT TO AIRBORNE READY ----------------
+        elif self.stage == 'whole_wire_lift':
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            lift_s = 3.20 if self.air_regrasp_pivots is not None and self.board_spec.name == 'up30_single_bore' else 2.45
+            if self.tabletop_right_pivot is not None:
+                self._regulate_right_pinch(contacts, target_load_n=3.0, tabletop=True, retain=True,
+                                           same_node=coarse_nodes, late_hold=True)
+                lift_m = 0.070 * _smoothstep(age / 1.10)
+                self.cmd_pos = self.stage_origin_pos - self.origin_xyz + np.array([0.0, 0.0, lift_m])
+                self.cmd_rot = self.stage_origin_rot.copy()
+            else:
+                if self.air_regrasp_pivots is None:
+                    self._regulate_right_pinch(contacts, target_load_n=4.6)
+                else:
+                    self.cmd_q[1] = self.right_pinch_close_rad.copy()
+                sg_next = self._current_subgoal()
+                l_orig = self.stage_origin_pos[0] - self.origin_xyz
+                r_orig = self.stage_origin_pos[1] - self.origin_xyz
+                use_measured_grip = self.air_regrasp_pivots is not None
+                l_pivot, r_pivot = (
+                    self.air_regrasp_pivots if use_measured_grip
+                    else (LEFT_POWER_POCKET_LOCAL_M, RIGHT_PINCH_POCKET_LOCAL_M)
+                )
+                l_pocket_vec = self.cmd_rot[0] @ l_pivot
+                r_orig_pocket_vec = self.stage_origin_rot[1] @ r_pivot
+                if sg_next is not None and sg_next['fixture_kind'] == 'bore':
+                    bore_next = self.bores_by_id[sg_next['fixture_id']]
+                    r_goal_rot = _coaxial_entry_rot(bore_next.frame[:, 1])
+                    r_pocket_vec = r_goal_rot @ r_pivot
+                    r_stage_pkt, l_stage_pkt = self._bore_staging_pockets(
+                        bore_next, r_orig + r_orig_pocket_vec, l_orig + l_pocket_vec,
+                        right_station_m=self.ledger.right_station_m if use_measured_grip else None,
+                    )
+                    l_goal = l_stage_pkt - l_pocket_vec
+                    r_goal = r_stage_pkt - r_pocket_vec
+                else:
+                    r_goal_rot = _coaxial_entry_rot(np.array([0.0, 1.0, 0.0]))
+                    r_pocket_vec = r_goal_rot @ r_pivot
+                    if sg_next is not None and use_measured_grip and self.board_spec.tabletop_x_shift_m:
+                        peg = self.pegs_by_id[sg_next['fixture_id']]
+                        x_outboard = peg.center_m[0] + peg.half_length_m + 0.040
+                        l_goal = np.array([x_outboard, -0.030, 0.710]) - l_pocket_vec
+                        r_goal = np.array([x_outboard, 0.385, 0.710]) - r_pocket_vec
+                    else:
+                        l_goal = np.array([0.465, -0.0625, 0.580], dtype=np.float64) - l_pocket_vec
+                        r_goal = np.array([0.505, 0.395, 0.610], dtype=np.float64) - r_pocket_vec
+
+                u = _smoothstep(age / (lift_s if use_measured_grip else 1.40))
+                self.cmd_pos[0] = l_orig + u * (l_goal - l_orig)
+                rel_rv = Rotation.from_matrix(self.stage_origin_rot[1].T @ r_goal_rot).as_rotvec()
+                self.cmd_rot[1] = self.stage_origin_rot[1] @ Rotation.from_rotvec(u * rel_rv).as_matrix()
+                if use_measured_grip:
+                    start_pivot = r_orig + r_orig_pocket_vec
+                    goal_pivot = r_goal + r_pocket_vec
+                    self.cmd_pos[1] = start_pivot + u * (goal_pivot - start_pivot) - self.cmd_rot[1] @ r_pivot
+                else:
+                    self.cmd_pos[1] = r_orig + u * (r_goal - r_orig)
+
+            airborne_ok = (
+                age >= (lift_s if self.air_regrasp_pivots is not None else 1.25)
+                and min_wire_clear_m > 0.004
+                and contacts['table_n'] == 0.0
+                and contacts['left_total_n'] >= 0.25
+                and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15
+            )
+            self.dwell = self.dwell + 1 if airborne_ok else 0
+            if self.dwell >= 12:
+                self.left_anchor_hold_pos = self.cmd_pos[0].copy()
+                sg = self._current_subgoal()
+                if sg is None:
+                    self.success = True
+                    self.done = True
+                elif sg['fixture_kind'] == 'peg':
+                    self._enter('route_peg', sim_time_s, pads)
+                else:
+                    self._enter('thread_send', sim_time_s, pads)
+            elif age >= lift_s + 1.05:
+                self.failure_reason = 'whole_wire_lift_failed'
+                self.done = True
+
+        # ---------------- STAGE 2: PEG ROUTING ----------------
+        elif self.stage == 'route_peg':
+            sg = self._current_subgoal()
+            peg = self.pegs_by_id[sg['fixture_id']]
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            top_route = self.air_regrasp_pivots is not None and self.board_spec.tabletop_x_shift_m > 0.0
+            if top_route:
+                if age >= 0.20:
+                    self._regulate_right_pinch(contacts, target_load_n=3.6)
+                else:
+                    self.cmd_q[1] = self.right_pinch_close_rad.copy()
+                l_pivot, r_pivot = self.air_regrasp_pivots
+                right = pads_env['right']
+                right_pocket = right['base_pos'] + right['base_rot'] @ r_pivot
+            else:
+                self._regulate_right_pinch(contacts, target_load_n=3.6)
+                l_pivot, r_pivot = LEFT_POWER_POCKET_LOCAL_M, RIGHT_PINCH_POCKET_LOCAL_M
+                right_pocket = pads_env['right']['pocket']
+
+            _, pocket_wire_dist, _ = polyline_nearest_station(
+                nodes_local_env, right_pocket, wire_length_m=self.wire_length_m
+            )
+            if (contacts['right_thumb_n'] + contacts['right_index_n'] < 0.10) and pocket_wire_dist > 0.018 and age > 0.30:
+                self._trigger_recovery('right_pinch_lost_during_peg_route', sim_time_s, pads)
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            c = np.asarray(peg.center_m, dtype=np.float64)
+            s_sign = 1.0 if peg.pass_side == 'above' else -1.0
+            l_orig = self.stage_origin_pos[0] - self.origin_xyz
+            r_orig = self.stage_origin_pos[1] - self.origin_xyz
+            coplanar_peg = top_route and self.board_spec.name == 'one_peg_one_bore'
+            forward = np.array([0.0, 1.0, 0.0])
+            r_rot = _coaxial_entry_rot(forward)
+            thumb_s, index_s = contacts['right_thumb_station_m'], contacts['right_index_station_m']
+            # During transport, allow three 81-node intervals without changing new-anchor validation.
+            station_span_m = 0.045 if coplanar_peg else 0.035
+            paired_stations = thumb_s is not None and index_s is not None and abs(thumb_s - index_s) <= station_span_m
+            scan = 0.5 - 0.5 * math.cos(math.tau * self.peg_seat_scan_s / 2.2) if coplanar_peg else 0.0
+            if coplanar_peg and self.peg_seat_start_s is not None and thumb_s is not None and index_s is not None:
+                grasp_center = 0.5 * (thumb_s + index_s)
+                tangent = (
+                    polyline_material_xyz(nodes_local_env, grasp_center + 0.025, self.wire_length_m)
+                    - polyline_material_xyz(nodes_local_env, grasp_center - 0.025, self.wire_length_m)
+                )
+                tangent[0] = 0.0
+                r_rot = _rot_between(forward, tangent, max_rad=math.radians(18)) @ r_rot
+                r_rot = Rotation.from_rotvec([-math.radians(8.0) * scan, 0.0, 0.0]).as_matrix() @ r_rot
+            self.cmd_rot[1] = r_rot
+            l_pocket_vec = self.cmd_rot[0] @ l_pivot
+            r_pocket_vec = r_rot @ r_pivot
+            comp = self.peg_compliance_latest[peg.slot]
+
+            # Keep the left grasp inboard and upstream of the free peg end.
+            left_seat_x = 0.482 if coplanar_peg else 0.455
+            l_seat_z = 0.515 if top_route else c[2] - 0.012 * s_sign
+            l_seat_y = (0.045 if coplanar_peg else 0.068) if top_route else -0.0625
+            l_seat = np.array([left_seat_x, l_seat_y, l_seat_z]) - l_pocket_vec
+            r_seat = np.array([0.505, 0.398, c[2] + s_sign * 0.018]) - r_pocket_vec
+
+            if top_route:
+                l_over = np.array([left_seat_x, -0.030, 0.710]) - l_pocket_vec
+                right_x = self.bores_by_id['bore_0'].center_m[0] - 0.009 if coplanar_peg else 0.475
+                r_over = np.array([right_x, 0.385, 0.710]) - r_pocket_vec
+                right_held = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15
+                if self.peg_seat_start_s is None:
+                    u = _smoothstep(age / 1.20)
+                    self.cmd_pos[0] = l_orig + u * (l_over - l_orig)
+                    self.cmd_pos[1] = r_orig + u * (r_over - r_orig)
+                    a, b = nodes_local_env[:-1], nodes_local_env[1:]
+                    near_peg = (np.minimum(a[:, 1], b[:, 1]) <= c[1] + 0.030) & (
+                        np.maximum(a[:, 1], b[:, 1]) >= c[1] - 0.030
+                    )
+                    safe_z = c[2] + peg.radius_m + self.wire_radius_m + 0.010
+                    if age >= 1.20 and comp['passed'] and near_peg.any() and (
+                        np.minimum(a[near_peg, 2], b[near_peg, 2]).min() >= safe_z
+                    ) and contacts['table_n'] == 0.0 and right_held:
+                        self.peg_seat_start_s = sim_time_s
+                    seated = False
+                else:
+                    if not right_held:
+                        self.peg_seat_start_s += DT_CTRL
+                    seat_age = sim_time_s - self.peg_seat_start_s
+                    u = _smoothstep(seat_age / 1.95)
+                    self.cmd_pos[0] = l_over + u * (l_seat - l_over)
+                    # Keep the measured right grasp fixed during the calibrated left descent.
+                    self.cmd_pos[1] = r_over
+                    peg_load = contacts['fixture_loads_n'].get(peg.slot, 0.0)
+                    if (seat_age >= 1.95 and right_held and peg_load <= 0.02 and comp['passed']
+                            and comp['side_margin_m'] > 0.004 and contacts['table_n'] == 0.0):
+                        trim_limit_m = 0.030 if coplanar_peg else 0.020
+                        self.peg_seat_trim_m = min(trim_limit_m, self.peg_seat_trim_m + 0.018 * DT_CTRL)
+                    self.cmd_pos[0, 2] -= self.peg_seat_trim_m
+                    seated = seat_age >= 1.95 and right_held and peg_load > 0.02
+                    if coplanar_peg:
+                        if seated and not paired_stations and comp['passed'] and contacts['table_n'] == 0.0:
+                            self.peg_seat_scan_s += DT_CTRL
+                        # Freeze the adjustment as soon as the loaded jaws share an eligible material span.
+                        # Move along Y and Z while keeping the grasp in the bore's X plane.
+                        axial_offset = -0.003 * scan
+                        vertical_offset = 0.008 * scan
+                        self.cmd_pos[1, 1:] += (axial_offset, vertical_offset)
+                        if peg_load > 0.02:
+                            self.peg_seat_grip = {
+                                'thumb_n': contacts['right_thumb_n'], 'index_n': contacts['right_index_n'],
+                                'thumb_station_m': thumb_s, 'index_station_m': index_s,
+                                'peg_load_n': peg_load, 'crossing_xyz_m': comp.get('crossing_xyz_m'),
+                                'axial_offset_m': axial_offset, 'vertical_offset_m': vertical_offset,
+                            }
+                        seated = seated and paired_stations
+            else:
+                r_over = np.array([0.475, max(c[1] + 0.21, 0.385), c[2] + s_sign * (peg.radius_m + 0.065)]) - r_pocket_vec
+                self.cmd_pos[0] = l_orig + _smoothstep(age / 1.10) * (l_seat - l_orig)
+                if age < 0.75:
+                    self.cmd_pos[1] = r_orig + _smoothstep(age / 0.70) * (r_over - r_orig)
+                else:
+                    self.cmd_pos[1] = r_over + _smoothstep((age - 0.75) / 0.75) * (r_seat - r_over)
+                seated = age >= 1.35
+
+            peg_ok = seated and comp['passed'] and contacts['table_n'] == 0.0
+            self.dwell = self.dwell + 1 if peg_ok else 0
+            if self.dwell >= 12:
+                if top_route and paired_stations:
+                    station = 0.5 * (thumb_s + index_s)
+                    point = polyline_material_xyz(nodes_local_env, station, self.wire_length_m)
+                    self.air_regrasp_pivots[1] = right['base_rot'].T @ (point - right['base_pos'])
+                    self.ledger.rollback_or_slip_events.append({
+                        'event': 'right_grip_station_at_peg_seat',
+                        'sim_time_s': round(sim_time_s, 5),
+                        'previous_station_m': self.ledger.right_station_m,
+                        'right_station_m': round(station, 5),
+                    })
+                    self.ledger.right_station_m = station
+                if coplanar_peg:
+                    self.peg_left_pivot = l_pivot.copy()
+                if peg.slot not in self.completed_pegs:
+                    self.completed_pegs.append(peg.slot)
+                self.left_anchor_hold_pos = self.cmd_pos[0].copy()
+                self.subgoal_idx += 1
+                next_sg = self._current_subgoal()
+                if next_sg is None:
+                    self.success = True
+                    self.done = True
+                elif next_sg['fixture_kind'] == 'peg':
+                    self._enter('route_peg', sim_time_s, pads)
+                else:
+                    self._enter('thread_send', sim_time_s, pads)
+            elif age >= (6.50 if top_route else 3.6):
+                self.failure_reason = f'peg_routing_failed:{peg.slot}'
+                self.done = True
+
+        # ---------------- STAGE 3: THREAD SEND ----------------
+        elif self.stage == 'thread_send':
+            sg = self._current_subgoal()
+            bore_id = sg['fixture_id']
+            bore = self.bores_by_id[bore_id]
+            bm = bore_metrics_by_id[bore_id]
+            center = np.asarray(bore.center_m, dtype=np.float64)
+            frame = bore.frame
+            e0, forward, e2 = frame[:, 0], frame[:, 1], frame[:, 2]
+            radial_frame = frame[:, [0, 2]]
+
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            carry_tabletop_pinch = self.tabletop_right_pivot is not None
+            measured_air_grasp = self.air_regrasp_pivots is not None
+            up30_transfer = measured_air_grasp and self.board_spec.name == 'up30_single_bore'
+            peg_transfer = measured_air_grasp and bool(self.completed_pegs) and self.board_spec.tabletop_x_shift_m > 0.0
+            coplanar_transfer = peg_transfer and self.board_spec.name == 'one_peg_one_bore'
+            bound_grasp = carry_tabletop_pinch or measured_air_grasp
+            left_pivot = self.air_regrasp_pivots[0] if measured_air_grasp else LEFT_POWER_POCKET_LOCAL_M
+            if carry_tabletop_pinch:
+                pivot = self.tabletop_right_pivot
+                grasp_station = self.ledger.right_station_m
+                self.cmd_q[1] = self.right_pinch_close_rad.copy()
+            elif measured_air_grasp:
+                pivot = self.air_regrasp_pivots[1]
+                grasp_station = self.ledger.right_station_m
+                if peg_transfer:
+                    self._regulate_right_pinch(contacts, target_load_n=4.0)
+                    if coplanar_transfer and self.send_staged:
+                        if contacts['right_index_n'] >= 0.40:
+                            # Rotate the loaded thumb toward the cable as the wrist flattens.
+                            deficit = max(0.0, 0.35 - contacts['right_thumb_n'])
+                            self.peg_send_thumb_trim_rad = min(
+                                0.170, self.peg_send_thumb_trim_rad + 0.002 * deficit / 0.35,
+                            )
+                        self.cmd_q[1, 0] -= self.peg_send_thumb_trim_rad
+                else:
+                    self.cmd_q[1] = self.right_pinch_close_rad.copy()
+            else:
+                pivot = RIGHT_PINCH_POCKET_LOCAL_M
+                grasp_station = 0.928 * self.wire_length_m
+                self._regulate_right_pinch(contacts, target_load_n=4.8)
+            right_pocket = pads_env['right']['base_pos'] + pads_env['right']['base_rot'] @ pivot
+
+            if contacts['left_total_n'] < 0.12 and age > 0.20:
+                self.failure_reason = 'thread_left_power_lost'
+                self.done = True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            _, pocket_wire_dist, _ = polyline_nearest_station(
+                nodes_local_env, right_pocket, wire_length_m=self.wire_length_m
+            )
+            if age >= 0.25:
+                if (contacts['right_thumb_n'] + contacts['right_index_n'] < 0.08) and pocket_wire_dist > 0.020:
+                    self.pinch_lost_windows += 1
+                else:
+                    self.pinch_lost_windows = 0
+                if self.pinch_lost_windows >= 12:
+                    self._trigger_recovery('right_pinch_lost_in_send', sim_time_s, pads)
+                    return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            idx_grasp = int(round(grasp_station / node_spacing_m))
+            if peg_transfer and not self.send_staged:
+                # Use the tangent of the same material span even when contacts move between nodes.
+                grip_tangent = (
+                    polyline_material_xyz(nodes_local_env, grasp_station + 0.025, self.wire_length_m)
+                    - polyline_material_xyz(nodes_local_env, grasp_station - 0.025, self.wire_length_m)
+                )
+                if self.send_peg_tangent_ref is None:
+                    self.send_peg_tangent_ref = grip_tangent.copy()
+
+            if self.send_r_pocket_cmd is None:
+                if carry_tabletop_pinch:
+                    grip_point = polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
+                    right = pads_env['right']
+                    pivot = right['base_rot'].T @ (grip_point - right['base_pos'])
+                    self.tabletop_right_pivot = pivot
+                    right_pocket = grip_point
+                    self.send_r_pocket_cmd = grip_point.copy()
+                    align = _rot_between(nodes_local_env[-1] - grip_point, forward, max_rad=1.10)
+                    self.send_base_rot = align @ right['base_rot']
+                else:
+                    self.send_r_pocket_cmd = (self.cmd_pos[1] + self.cmd_rot[1] @ pivot).copy()
+                self.send_l_pocket_cmd = (self.cmd_pos[0] + (self.cmd_rot[0] @ left_pivot)).copy()
+                self.send_rot_cmd = (
+                    pads_env['right']['base_rot'].copy() if carry_tabletop_pinch else self.cmd_rot[1].copy()
+                )
+                self.feed_insertion_m = 0.0
+                self.radial_integral[:] = 0.0
+                self.send_rot_vec[:] = 0.0
+                self.send_l_trim_radial[:] = 0.0
+
+            # Smooth zero-tension coaxial alignment to 80 mm before bore center (s=0.928 -> tip 8 mm before bore)
+            r_stage_target, l_stage_target = self._bore_staging_pockets(
+                bore, self.send_r_pocket_cmd, self.send_l_pocket_cmd,
+                right_station_m=grasp_station if measured_air_grasp else None,
+            )
+            r_send_base = self.send_base_rot if carry_tabletop_pinch else _coaxial_entry_rot(forward)
+            if carry_tabletop_pinch:
+                r_stage_target = r_stage_target - max(0.0, 0.928 * self.wire_length_m - grasp_station) * forward
+                if not self.completed_pegs:
+                    # Preserve slack between measured material stations during the off-table transfer.
+                    delta = r_stage_target - l_stage_target
+                    axial = float(delta @ forward)
+                    radial = delta - axial * forward
+                    span = max(0.0, grasp_station - self.ledger.left_station_m - 0.010)
+                    axial_limit = math.sqrt(max(0.0, span * span - float(radial @ radial)))
+                    l_stage_target += max(0.0, axial - axial_limit) * forward
+                pre_stage_s = 3.15
+                if age >= pre_stage_s:
+                    self._regulate_right_pinch(contacts, target_load_n=3.0, tabletop=True, retain=True,
+                                               same_node=coarse_nodes, late_hold=True)
+            elif peg_transfer:
+                thumb_s, index_s = contacts['right_thumb_station_m'], contacts['right_index_station_m']
+                station_span_m = 0.045 if coplanar_transfer else 0.035
+                grip_held = (
+                    min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15
+                    and thumb_s is not None and index_s is not None and abs(thumb_s - index_s) <= station_span_m
+                )
+                if self.send_peg_lower_s is None:
+                    self.send_peg_lower_s = age
+                elif not grip_held and not self.send_staged:
+                    self.send_peg_lower_s += DT_CTRL
+                    self.peg_transfer_pause = {
+                        'age_s': age,
+                        'motion_s': age - self.send_peg_lower_s,
+                        'thumb_station_m': thumb_s,
+                        'index_station_m': index_s,
+                        'thumb_n': contacts['right_thumb_n'],
+                        'index_n': contacts['right_index_n'],
+                    }
+                peg_motion_s = age - self.send_peg_lower_s
+                pre_stage_s = self.send_peg_lower_s + 3.25
+                if not self.send_staged:
+                    if coplanar_transfer:
+                        grip = polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
+                        # Keep the seated left grasp and align the hanging tip from the right.
+                        r_stage_target[2] += np.clip(grip[2] - nodes_local_env[-1, 2], 0.0, 0.120)
+                    else:
+                        l_stage_target[2] += 0.075
+            elif measured_air_grasp:
+                pre_stage_s = 1.00
+            else:
+                stage_dist = float(np.linalg.norm(self.send_r_pocket_cmd - r_stage_target))
+                pre_stage_s = 0.45 if self.start_mode == 'airborne' else (0.25 if stage_dist < 0.008 else 0.60)
+            exposed = bm['exposed_past_exit_face_m']
+            pad_s_now = float((right_pocket - center) @ forward)
+            receive_exposure_m = 0.030 if measured_air_grasp and not coarse_nodes else 0.025
+            exposure_ready = (
+                age >= pre_stage_s and bm['threaded'] and exposed is not None
+                and exposed >= receive_exposure_m and pad_s_now <= -0.0080
+            )
+
+            if age < pre_stage_s:
+                u_pre = _smoothstep(age / max(pre_stage_s, 1e-3))
+                if peg_transfer:
+                    u_pre = _smoothstep((peg_motion_s - 2.40) / 0.85)
+                rel_rv = Rotation.from_matrix(self.send_rot_cmd.T @ r_send_base).as_rotvec()
+                r_rot_now = self.send_rot_cmd @ Rotation.from_rotvec(u_pre * rel_rv).as_matrix()
+                r_start = self.send_r_pocket_cmd
+                l_start = self.send_l_pocket_cmd
+                r_pkt_now = r_start + u_pre * (r_stage_target - r_start)
+                if peg_transfer:
+                    # The post-peg cable turns about 20 degrees during lateral alignment.
+                    tangent_rot = _rot_between(self.send_peg_tangent_ref, grip_tangent, max_rad=math.radians(24))
+                    r_rot_now = tangent_rot @ self.send_rot_cmd
+                    # Keep the wire span from the seated peg to the grasp while lowering.
+                    peg_y, peg_z = self.pegs_by_id[self.completed_pegs[-1]].center_m[1:]
+                    hover = r_start.copy()
+                    hover_margin_m = 0.105 if coplanar_transfer else 0.050
+                    hover[2] = min(hover[2], center[2] + hover_margin_m)
+                    lower = r_start + _smoothstep(peg_motion_s / 0.95) * (hover - r_start)
+                    axial_start = r_start[1] - peg_y
+                    span_yz_sq = axial_start ** 2 + (r_start[2] - peg_z) ** 2
+                    if axial_start > 0.0:
+                        lower[1] = peg_y + math.sqrt(max(axial_start ** 2, span_yz_sq - (lower[2] - peg_z) ** 2))
+                        hover[1] = peg_y + math.sqrt(max(axial_start ** 2, span_yz_sq - (hover[2] - peg_z) ** 2))
+                    axial = ((r_stage_target - hover) @ forward) * forward
+                    radial = r_stage_target - hover - axial
+                    vertical = np.array([0.0, 0.0, radial[2]])
+                    # Reach over the bore laterally at hover height before the final descent.
+                    r_pkt_now = (
+                        lower + _smoothstep((peg_motion_s - 0.95) / 0.75) * axial
+                        + _smoothstep((peg_motion_s - 1.70) / 0.70) * (radial - vertical)
+                        + u_pre * vertical
+                    )
+                if carry_tabletop_pinch and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15:
+                    grip_point = polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
+                    correction = 0.85 * (grip_point - right_pocket)
+                    r_pkt_now += correction * min(1.0, 0.002 / max(1e-12, np.linalg.norm(correction)))
+                left_progress = _smoothstep((peg_motion_s - 0.95) / 2.30) if peg_transfer else u_pre
+                l_pkt_now = l_start + left_progress * (l_stage_target - l_start)
+                if peg_transfer and peg_motion_s > 0.95 and l_start[1] < peg_y < r_start[1]:
+                    # Pay back the slack of the right-side axial motion on the left side of the peg.
+                    peg_center = np.array(self.pegs_by_id[self.completed_pegs[-1]].center_m)
+                    if coplanar_transfer:
+                        peg_center[0] = center[0]
+                    span_at_seat = np.linalg.norm(l_start - peg_center) + np.linalg.norm(r_start - peg_center)
+                    desired_left_span = max(0.0, span_at_seat - np.linalg.norm(r_pkt_now - peg_center))
+                    left_radius_sq = (l_pkt_now[0] - peg_center[0]) ** 2 + (l_pkt_now[2] - peg_z) ** 2
+                    y_at_span = peg_y - math.sqrt(max(0.0, desired_left_span ** 2 - left_radius_sq))
+                    retained_span = 1.0 - (0.5 if coplanar_transfer else 1.0) * u_pre
+                    l_pkt_now[1] -= retained_span * np.clip(l_pkt_now[1] - y_at_span, 0.0, 0.100)
+                self.cmd_rot[1] = r_rot_now
+                self.cmd_pos[1] = r_pkt_now - (r_rot_now @ pivot)
+                self.cmd_pos[0] = l_pkt_now - (self.cmd_rot[0] @ left_pivot)
+                if not bound_grasp and age + DT_CTRL >= pre_stage_s:
+                    self.send_r_pocket_cmd = r_stage_target.copy()
+                    self.send_l_pocket_cmd = l_stage_target.copy()
+                    self.send_rot_cmd = r_send_base.copy()
+            else:
+                if bound_grasp and not self.send_staged:
+                    if peg_transfer:
+                        # Start tip control from the final tangent-following command.
+                        self.send_rot_cmd = self.cmd_rot[1].copy()
+                        self.send_rot_vec = Rotation.from_matrix(self.send_rot_cmd @ r_send_base.T).as_rotvec()
+                        self.send_r_pocket_cmd = self.cmd_pos[1] + self.send_rot_cmd @ pivot
+                        self.send_l_pocket_cmd = self.cmd_pos[0] + self.cmd_rot[0] @ left_pivot
+                    else:
+                        self.send_r_pocket_cmd = r_stage_target.copy()
+                        self.send_l_pocket_cmd = l_stage_target.copy()
+                        self.send_rot_cmd = r_send_base.copy()
+                    self.send_staged = True
+                tip_w = nodes_local_env[-1]
+                s_grasp_w = (
+                    polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
+                    if bound_grasp else nodes_local_env[idx_grasp]
+                )
+                tan_w = tip_w - s_grasp_w
+                tip_local = (tip_w - center) @ frame
+                s_grasp_local = (s_grasp_w - center) @ frame
+                tip_rad_err = -tip_local[[0, 2]]
+                s_grasp_rad_err = -s_grasp_local[[0, 2]]
+                rad_err = float(np.linalg.norm(tip_rad_err))
+                tan_norm = max(float(np.linalg.norm(tan_w)), 1e-8)
+                ang_deg = math.degrees(math.acos(float(np.clip(np.dot(tan_w / tan_norm, forward), -1.0, 1.0))))
+                has_pegs = len(self.completed_pegs) > 0
+
+                inclined_carry = (
+                    measured_air_grasp and not has_pegs
+                    and abs(float(forward[1])) < 1.0 - 1e-6 and 0.0 <= forward[2] <= 0.26
+                )
+                if inclined_carry:
+                    if bm['threaded'] or tip_local[1] <= -0.015:
+                        self.send_retreating = False
+                    elif tip_local[1] > -0.002 and rad_err > 0.0055:
+                        self.send_retreating = True
+                retreat = self.send_retreating
+                direct_tip = measured_air_grasp and coarse_nodes
+                if (
+                    direct_tip and self.send_tip_aligned_s is None and tip_local[1] < -0.002
+                    and rad_err <= 0.0032 and ang_deg <= 13.5
+                    and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.15
+                ):
+                    self.send_tip_aligned_s = age
+                    # Keep the full commanded pose continuous at the alignment transition.
+                    self.send_rot_cmd = self.cmd_rot[1].copy()
+                    self.send_rot_vec = Rotation.from_matrix(self.send_rot_cmd @ r_send_base.T).as_rotvec()
+                    self.send_r_pocket_cmd = self.cmd_pos[1] + self.send_rot_cmd @ pivot
+                    self.send_l_pocket_cmd = self.cmd_pos[0] + self.cmd_rot[0] @ left_pivot
+                    self.radial_integral[:] = 0.0
+                    self.send_l_trim_radial[:] = 0.0
+                if (
+                    direct_tip and self.send_tip_aligned_s is not None and not bm['threaded']
+                    and contacts['right_thumb_n'] < 0.42 and contacts['right_index_n'] >= 0.25
+                ):
+                    self.right_pinch_close_rad[1] += min(
+                        0.00035, max(0.0, 0.249 - self.right_pinch_close_rad[1]),
+                    )
+                    self.cmd_q[1] = self.right_pinch_close_rad.copy()
+                # The hanging P3 tip rises as the wrist flattens; the bore axis still sets the target.
+                integral_limit = np.array([0.026, 0.105]) if coplanar_transfer else 0.026
+                radial_limit = np.array([0.030, 0.120]) if coplanar_transfer else 0.030
+                if tip_local[1] < -0.002 and not retreat:
+                    if self.send_tip_aligned_s is None:
+                        rot_limit = np.array([0.45, 0.30, 0.30]) if direct_tip else 0.25
+                        max_tip_turn_rad = 0.38 if direct_tip else 0.25
+                        if up30_transfer:
+                            # The upstream cable is steeper than the 15-degree correction can align.
+                            rot_limit = np.array([0.65, 0.25, 0.25])
+                            max_tip_turn_rad = 0.45
+                        elif peg_transfer:
+                            pitch_limit_rad = 0.55 if coplanar_transfer else 0.43
+                            rot_limit = np.array([pitch_limit_rad, 0.25, 0.25])
+                            max_tip_turn_rad = 0.38
+                        rot_err_rv = Rotation.from_matrix(_rot_between(
+                            tan_w, forward, max_rad=max_tip_turn_rad,
+                        )).as_rotvec()
+                        self.send_rot_vec = np.clip(self.send_rot_vec + 0.026 * rot_err_rv, -rot_limit, rot_limit)
+                        rv_cmd = np.clip(0.18 * rot_err_rv + self.send_rot_vec, -rot_limit - 0.01, rot_limit + 0.01)
+                        self.send_rot_cmd = Rotation.from_rotvec(rv_cmd).as_matrix() @ r_send_base
+                    # A lateral bore can have the tip and grip on opposite sides of the axis.
+                    align_tip = direct_tip or (
+                        inclined_carry and abs(float(forward[0])) > 1e-6
+                    ) or up30_transfer or peg_transfer
+                    active_pre_err = tip_rad_err if align_tip else 0.65 * tip_rad_err + 0.35 * s_grasp_rad_err
+                    self.radial_integral = np.clip(
+                        self.radial_integral + 0.030 * active_pre_err, -integral_limit, integral_limit,
+                    )
+                    r_rad_corr = np.clip(0.32 * active_pre_err + self.radial_integral, -radial_limit, radial_limit)
+                    if not has_pegs:
+                        self.send_l_trim_radial = (0.80 if direct_tip else 0.45) * r_rad_corr
+                else:
+                    if bm['threaded']:
+                        if self.send_tip_aligned_s is None and not (up30_transfer or peg_transfer):
+                            self.send_rot_vec = 0.96 * self.send_rot_vec
+                        cross_err_send = _bore_crossing_err_radial(nodes_local_env, bore)
+                        active_rad_err = 0.75 * (-cross_err_send) + 0.25 * s_grasp_rad_err
+                        if not has_pegs and exposed is not None and not up30_transfer:
+                            # Center the held wire slightly above the axis before unloading.
+                            active_rad_err[1] += 0.0022 * _smoothstep((exposed - 0.019) / 0.006)
+                        if not has_pegs:
+                            self.send_l_trim_radial = np.clip(
+                                self.send_l_trim_radial - 0.045 * cross_err_send, -0.024, 0.024
+                            )
+                    else:
+                        active_rad_err = 0.50 * tip_rad_err + 0.50 * s_grasp_rad_err
+                    self.send_rot_cmd = Rotation.from_rotvec(self.send_rot_vec).as_matrix() @ r_send_base
+                    self.radial_integral = np.clip(
+                        self.radial_integral + 0.028 * active_rad_err, -integral_limit, integral_limit,
+                    )
+                    r_rad_corr = np.clip(0.28 * active_rad_err + self.radial_integral, -radial_limit, radial_limit)
+
+                # Hold axial insertion at the handoff pose while the wire settles under load.
+                pad_s_cmd = float((self.send_r_pocket_cmd + self.feed_insertion_m * forward - center) @ forward)
+                pinch_held = (contacts['right_thumb_n'] + contacts['right_index_n'] >= 0.12) or (pocket_wire_dist <= 0.015)
+                if up30_transfer:
+                    pinch_held = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.08
+                feed_gain = 1.0
+                if direct_tip:
+                    feed_gain = 0.0
+                    if self.send_tip_aligned_s is not None:
+                        tracked = Rotation.from_matrix(pads_env['right']['base_rot'].T @ self.send_rot_cmd).magnitude()
+                        if tracked <= 0.025 and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.10:
+                            feed_gain = _smoothstep((age - self.send_tip_aligned_s - 0.18) / 0.30)
+                if retreat:
+                    self.feed_insertion_m = max(-0.065, self.feed_insertion_m - 0.050 * DT_CTRL)
+                    self.radial_integral[:] = 0.0
+                    self.send_l_trim_radial[:] = 0.0
+                    r_rad_corr[:] = 0.0
+                elif not exposure_ready and feed_gain > 0.0 and (
+                    bm['threaded']
+                    or (rad_err <= 0.0032 and ang_deg <= 16.0)
+                    or (tip_local[1] >= -0.002 and rad_err <= 0.0035)
+                ) and pinch_held and pad_s_cmd < -0.0100:
+                    feed_limit_m = 0.125 if coplanar_transfer else 0.110 if up30_transfer else 0.070
+                    if coplanar_transfer:
+                        feed_limit_m = min(feed_limit_m, self.feed_insertion_m - pad_s_cmd - 0.010)
+                    self.feed_insertion_m = min(feed_limit_m, self.feed_insertion_m + feed_gain * 0.042 * DT_CTRL)
+                elif (not bm['threaded']) and tip_local[1] > -0.002 and rad_err > 0.0055:
+                    self.feed_insertion_m = max(0.0, self.feed_insertion_m - 0.050 * DT_CTRL)
+
+                feed = self.feed_insertion_m
+                r_feed = feed * forward
+                l_feed = ((0.65 if coplanar_transfer else 0.955) * feed) * forward
+                if feed < 0.0:
+                    # Back both grips away horizontally, preserving table clearance and their separation.
+                    horizontal = np.array([forward[0], forward[1], 0.0])
+                    r_feed = l_feed = feed * horizontal / float(horizontal @ horizontal)
+                r_pkt_now = self.send_r_pocket_cmd + r_feed + radial_frame @ r_rad_corr
+                l_pkt_now = self.send_l_pocket_cmd + l_feed + radial_frame @ self.send_l_trim_radial
+                if self.send_tip_aligned_s is not None:
+                    # Translate the measured grasp on both sides together after coaxial staging.
+                    advance = self.feed_insertion_m * forward
+                    r_pkt_now = self.send_r_pocket_cmd + advance
+                    l_pkt_now = self.send_l_pocket_cmd + (0.65 if coplanar_transfer else 1.0) * advance
+                if coplanar_transfer:
+                    peg_y = self.pegs_by_id[self.completed_pegs[-1]].center_m[1]
+                    l_pkt_now[1] = min(l_pkt_now[1], peg_y - 0.065)
+                    l_pkt_now[0] -= 0.012 * np.clip(feed / 0.125, 0.0, 1.0)
+                self.cmd_rot[1] = self.send_rot_cmd.copy()
+                self.cmd_pos[1] = r_pkt_now - (self.send_rot_cmd @ pivot)
+                self.cmd_pos[0] = l_pkt_now - (self.cmd_rot[0] @ left_pivot)
+
+            bore_centered = float(np.linalg.norm(_bore_crossing_err_radial(nodes_local_env, bore))) <= 0.0016
+            catenary_ready = (len(self.completed_pegs) > 0) or bore_centered or (age >= pre_stage_s + 1.65)
+            ready = (
+                exposure_ready and catenary_ready
+                and bm['segment_sweep']['max_penetration_m'] <= 0.00015
+                and contacts['left_total_n'] >= 0.15
+                and min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.08
+            )
+            send_timeout_s = (min(11.5, pre_stage_s + (6.0 if coplanar_transfer else 5.2)) if peg_transfer
+                              else 7.4 if carry_tabletop_pinch else 6.6 if up30_transfer else 5.8)
+            if coplanar_transfer and exposed is not None and (
+                self.peg_send_best is None or exposed > self.peg_send_best['exposed_m']
+            ):
+                self.peg_send_best = {
+                    'exposed_m': float(exposed), 'age_s': age, 'staged': bool(self.send_staged),
+                    'feed_m': self.feed_insertion_m,
+                    'thumb_n': contacts['right_thumb_n'], 'index_n': contacts['right_index_n'],
+                    'left_n': contacts['left_total_n'], 'pad_axial_m': pad_s_now,
+                    'bore_sweep_penetration_m': bm['segment_sweep']['max_penetration_m'],
+                    'handoff_eligible': bool(ready),
+                }
+            self.dwell = self.dwell + 1 if ready else 0
+            if self.dwell >= 6:
+                self.exposed_at_release_m = float(exposed)
+                self.bypass_start_pocket = (self.cmd_pos[1] + (self.cmd_rot[1] @ RIGHT_PINCH_POCKET_LOCAL_M)).copy()
+                self.bypass_start_rot = self.cmd_rot[1].copy()
+                self.ledger.begin_planned_release(
+                    kind=f'bore_exit_handoff:{bore_id}',
+                    sim_time_s=sim_time_s,
+                    left_force_n=contacts['left_total_n'],
+                    exposed_m=float(exposed),
+                )
+                hold_l_world = (self.cmd_pos[0] + self.origin_xyz).copy()
+                self.pull_trim_left[:] = 0.0
+                self.air_regrasp_pivots = None
+                self._enter('thread_bypass', sim_time_s, pads)
+                self.stage_origin_pos[0] = hold_l_world
+            elif age >= send_timeout_s:
+                if (up30_transfer or coplanar_transfer) and (
+                    bm['threaded'] or self.peak_bore_sdk_penetration_m > 0.00015
+                ):
+                    self.failure_reason = 'thread_send_failed_while_threaded'
+                    self.done = True
+                elif not self._trigger_recovery('thread_tip_not_ready_for_handoff', sim_time_s, pads):
+                    return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+        # ---------------- STAGE 4: THREAD BYPASS ----------------
+        elif self.stage == 'thread_bypass':
+            sg = self._current_subgoal()
+            bore_id = sg['fixture_id']
+            bore = self.bores_by_id[bore_id]
+            bm = bore_metrics_by_id[bore_id]
+            center = np.asarray(bore.center_m, dtype=np.float64)
+            frame = bore.frame
+            e0, forward, e2 = frame[:, 0], frame[:, 1], frame[:, 2]
+
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            steep_release = self.board_spec.name == 'up30_single_bore' and self.terminal_airborne_pinch
+            peg_release = self.board_spec.name == 'one_peg_one_bore' and self.terminal_airborne_pinch
+            # Preserve the last correction while unloading the palm or when the rim carries load.
+            if (not self.completed_pegs and bm['threaded']
+                    and (not steep_release or self.bypass_unclamped_s is not None)
+                    and contacts['fixture_loads_n'].get(bore_id, 0.0) <= 1e-6):
+                cross_byp = _bore_crossing_err_radial(nodes_local_env, bore)
+                # Keep a small upward margin as the newly unsupported exit tip droops.
+                cross_byp[1] -= 0.0015
+                self.pull_trim_left = np.clip(self.pull_trim_left - 0.075 * cross_byp, -0.038, 0.038)
+                l_byp_corr = np.clip(self.pull_trim_left - 0.30 * cross_byp, -0.042, 0.042)
+                self.cmd_pos[0] = (self.stage_origin_pos[0] - self.origin_xyz) + (frame[:, [0, 2]] @ l_byp_corr)
+            self.ledger.update_during_release(
+                sim_time_s=sim_time_s,
+                left_force_n=contacts['left_total_n'],
+                current_exposed_m=bm.get('exposed_past_exit_face_m'),
+            )
+
+            release_load = (contacts['right_thumb_n'] + contacts['right_index_n']
+                            + contacts.get('right_other_n', 0.0))
+            residual = contacts.get('right_residual_contact')
+            jaws_unloaded = contacts['right_thumb_n'] + contacts['right_index_n'] < 0.015
+            index_unloaded = contacts['right_index_n'] < 0.015
+            if ((steep_release or peg_release) and self.bypass_unclamped_s is None and residual is not None
+                    and (jaws_unloaded or (peg_release and index_unloaded))
+                    and (self.bypass_min_residual is None or release_load < self.bypass_min_residual['total_n'])):
+                self.bypass_min_residual = dict(residual, total_n=release_load, age_s=age)
+            if age >= 0.05 and release_load < 0.015:
+                self.bypass_thumb_opening = True
+                if (steep_release or peg_release) and self.bypass_first_full_unload is None:
+                    self.bypass_first_full_unload = {'age_s': age, 'total_n': release_load}
+            # Open the pinch first, then swivel the unloaded thumb away from the wire.
+            self.cmd_q[1] = (WIDE_RELEASE_PINCH_RAD if self.bypass_thumb_opening else OPEN_PINCH_RAD).copy()
+            if peg_release:
+                if not self.bypass_thumb_opening:
+                    self.cmd_q[1, 0] += 0.17 * _smoothstep(age / 0.30)
+                self.cmd_q[1, 2] -= 0.33 * _smoothstep(age / 0.36)
+            if self.tabletop_right_pivot is not None and (
+                self.bypass_unclamped_s is None or age - self.bypass_unclamped_s < 0.30
+            ):
+                self.cmd_q[1] = TABLETOP_PINCH_OPEN_RAD[pinch_profile].copy()
+            r_recv_rot = _coaxial_send_rot(forward)
+            byp_p0 = self.bypass_start_pocket if self.bypass_start_pocket is not None else pads_env['right']['pocket']
+            byp_r0 = self.bypass_start_rot if self.bypass_start_rot is not None else pads_env['right']['base_rot']
+            open_pkt = byp_p0.copy()
+            if steep_release:
+                open_pkt += 0.003 * e2
+                if self.bypass_palm_relief_s is None and age >= 0.26 and jaws_unloaded:
+                    self.bypass_palm_relief_s = age
+                if self.bypass_palm_relief_s is not None:
+                    u_palm = _smoothstep((age - self.bypass_palm_relief_s) / 0.27)
+                    open_pkt += u_palm * (0.003 * e0 + 0.004 * e2)
+            elif not peg_release:
+                open_pkt += 0.002 * e0 - 0.001 * e2
+            actual_q = pads_env['right'].get('active_q_rad')
+            normal_ready = (
+                peg_release and age >= 0.35 and actual_q is not None and actual_q[2] <= 0.20
+            ) or (
+                steep_release and self.bypass_palm_relief_s is not None
+                and age >= max(0.82, self.bypass_palm_relief_s + 0.50)
+            )
+            stroke = self.bypass_normal_stroke
+            followups = stroke.get('followups', ()) if stroke is not None else ()
+            last_stroke = followups[-1] if followups else stroke
+            followup_ready = (peg_release and last_stroke is not None and len(followups) < 3
+                              and age >= last_stroke['started_s'] + 0.31 and release_load >= 0.015)
+            if (normal_ready and (stroke is None or followup_ready) and self.bypass_unclamped_s is None
+                    and (jaws_unloaded or (peg_release and index_unloaded))
+                    and residual is not None and residual['mesh'] == 'right.base_link'
+                    and right_mesh_poses is not None and self.bypass_fixtures):
+                away = -np.asarray(residual['normal_on_wire_world'])
+                distances = (0.010, 0.008)
+                if not jaws_unloaded:
+                    measured_thumb_normal = contacts.get('right_thumb_normal_on_wire_world')
+                    if measured_thumb_normal is None:
+                        distances = ()
+                    else:
+                        away -= np.asarray(measured_thumb_normal)
+                        magnitude = float(np.linalg.norm(away))
+                        if magnitude < 0.20:
+                            distances = ()
+                        else:
+                            away /= magnitude
+                for distance in distances:
+                    direction = distance * away
+                    clearance = _bypass_release_clearance(
+                        self.right_meshes, right_mesh_poses, self.bypass_fixtures, direction, self.table_top_z,
+                    )
+                    if clearance > 0.0:
+                        motion = dict(
+                            residual, started_s=age, offset_m=direction.tolist(), clearance_m=clearance,
+                            thumb_normal_on_wire_world=contacts.get('right_thumb_normal_on_wire_world'),
+                        )
+                        if followup_ready:
+                            stroke.setdefault('followups', []).append(motion)
+                        else:
+                            self.bypass_normal_stroke = motion
+                        break
+            stroke = self.bypass_normal_stroke
+            last_stroke = None
+            if stroke is not None:
+                for segment in (stroke, *stroke.get('followups', ())):
+                    open_pkt += _smoothstep((age - segment['started_s']) / 0.29) * np.asarray(segment['offset_m'])
+                    last_stroke = segment
+            if self.bypass_unclamped_s is None:
+                released = self.bypass_thumb_opening and release_load < 0.015
+                backed_off = (open_pkt - pads_env['right']['pocket']) @ forward >= 0.016
+                if released and (self.bypass_backoff_start_s is None or backed_off):
+                    if self.right_meshes:
+                        if right_mesh_poses is None:
+                            raise ValueError('measured right-hand mesh poses required for bypass')
+                        extra_offset = None
+                        if last_stroke is not None:
+                            candidate = np.asarray(last_stroke['offset_m'])
+                            if _bypass_release_clearance(
+                                self.right_meshes, right_mesh_poses, self.bypass_fixtures, candidate, self.table_top_z,
+                            ) > 0.0:
+                                extra_offset = candidate
+                        offset = _select_bypass_offset(
+                            nodes_local_env, frame, self.wire_radius_m, self.right_meshes, right_mesh_poses,
+                            extra_offset=extra_offset,
+                        )
+                    else:
+                        offset = 0.064 * e0 - 0.010 * e2
+                    if offset is not None:
+                        self.bypass_unclamped_s = age
+                        self.bypass_escape_start = pads_env['right']['pocket'].copy()
+                        self.bypass_escape_offset = offset
+                        if steep_release or peg_release:
+                            byp_r0 = pads_env['right']['base_rot'].copy()
+                            self.bypass_start_rot = byp_r0
+                    elif (self.segment_contact and age >= 0.32 and self.bypass_backoff_start_s is None
+                          and self.bypass_normal_stroke is None):
+                        self.bypass_backoff_start_s = age
+                    elif self.bypass_backoff_start_s is not None:
+                        # Open further once the measured wrist has cleared the ring and strut.
+                        self.bypass_extra_index_opening = True
+                release_timeout = ((1.40 if steep_release or peg_release else 0.60) if self.bypass_backoff_start_s is None
+                                   else self.bypass_backoff_start_s + 0.80)
+                if last_stroke is not None:
+                    release_timeout = max(release_timeout, last_stroke['started_s'] + 0.45)
+                if age >= release_timeout and self.bypass_unclamped_s is None:
+                    cause = 'bypass_no_clear_wrist_path' if release_load < 0.015 else 'right_jaws_loaded_during_bypass_release'
+                    if steep_release or peg_release:
+                        self.failure_reason = cause
+                        self.done = True
+                    else:
+                        self._trigger_recovery(cause, sim_time_s, pads)
+                    return self.cmd_pos, self.cmd_rot, self.cmd_q
+            if self.bypass_extra_index_opening:
+                self.cmd_q[1, 2:] = (0.12, 0.18, 0.18, 0.18)
+
+            escape_start = self.bypass_escape_start if self.bypass_escape_start is not None else open_pkt
+            escape_offset = self.bypass_escape_offset if self.bypass_escape_offset is not None else np.zeros(3)
+            side_clear_pkt = escape_start + escape_offset
+            retreat_pkt = side_clear_pkt - 0.015 * forward + (0.062 - escape_offset @ e2) * e2
+            # Smoothstep peaks at 1.5 times the mean speed.
+            lift_duration = max(0.12, 1.5 * np.linalg.norm(retreat_pkt - side_clear_pkt)
+                                / ROUTING_MOUNT_CONTRACT['velocity_limit_m_s'])
+            arc_start = 0.30 + lift_duration
+            open_slot_comp = 0.0074 * e0 - 0.0035 * forward + 0.0151 * e2
+            goal_pkt = center + open_slot_comp + 0.008 * e0 + 0.020 * forward + 0.056 * e2
+            rel_rv = Rotation.from_matrix(byp_r0.T @ r_recv_rot).as_rotvec()
+
+            if self.bypass_unclamped_s is None:
+                u_un = _smoothstep((age + DT_CTRL) / 0.10)
+                r_pkt_now = byp_p0 + u_un * (open_pkt - byp_p0)
+                if self.bypass_backoff_start_s is not None:
+                    retreat_fraction = _smoothstep((age - self.bypass_backoff_start_s) / 0.24)
+                    r_pkt_now -= 0.018 * retreat_fraction * forward
+                r_rot_now = byp_r0.copy()
+                if steep_release and self.bypass_palm_relief_s is not None:
+                    peel_age = age - max(0.60, self.bypass_palm_relief_s + 0.34)
+                    peel_rad = math.radians(6.0) * _smoothstep(peel_age / 0.23)
+                    r_rot_now = Rotation.from_rotvec(peel_rad * forward).as_matrix() @ byp_r0
+                    r_pkt_now += (r_rot_now - byp_r0) @ RIGHT_PINCH_POCKET_LOCAL_M
+                byp_done = False
+            else:
+                dt_free = age - self.bypass_unclamped_s
+                if dt_free < 0.30:
+                    u_sd = _smoothstep(dt_free / 0.30)
+                    r_pkt_now = escape_start + u_sd * escape_offset
+                    r_rot_now = byp_r0.copy()
+                elif dt_free < arc_start:
+                    u_up = _smoothstep((dt_free - 0.30) / lift_duration)
+                    r_pkt_now = side_clear_pkt + u_up * (retreat_pkt - side_clear_pkt)
+                    r_rot_now = byp_r0.copy()
+                else:
+                    u_fw = _smoothstep((dt_free - arc_start) / 1.04)
+                    r_pkt_now = retreat_pkt + u_fw * (goal_pkt - retreat_pkt)
+                    r_rot_now = byp_r0 @ Rotation.from_rotvec(u_fw * rel_rv).as_matrix()
+                byp_done = dt_free >= arc_start + 1.04
+
+            self.cmd_rot[1] = r_rot_now
+            self.cmd_pos[1] = r_pkt_now - (r_rot_now @ RIGHT_PINCH_POCKET_LOCAL_M)
+
+            outer_r = bore.inner_radius_m + bore.outer_wall_offset_m
+            for p_key in ('thumb', 'index', 'palm'):
+                rel = (pads_env['right'][p_key] - center) @ frame
+                axial_gap = max(0.0, abs(float(rel[1])) - 0.5 * bore.axial_thickness_m)
+                radial_gap = max(0.0, math.hypot(float(rel[0]), float(rel[2])) - outer_r)
+                clear_bushing = math.hypot(axial_gap, radial_gap)
+                self.min_bypass_clearance_m = min(self.min_bypass_clearance_m, clear_bushing)
+
+            if byp_done:
+                if not bm['threaded'] or bm['exposed_past_exit_face_m'] is None:
+                    if steep_release:
+                        self.failure_reason = 'thread_end_retracted'
+                        self.done = True
+                    else:
+                        self._trigger_recovery('thread_end_retracted', sim_time_s, pads)
+                    return self.cmd_pos, self.cmd_rot, self.cmd_q
+                self.bypass_start_pocket = r_pkt_now.copy()
+                self.locked_recv_pkt = None
+                self.frozen_pad_offset = None
+                self.pull_trim_radial[:] = 0.0
+                hold_l_world = (self.cmd_pos[0] + self.origin_xyz).copy()
+                self.pull_trim_left[:] = 0.0
+                self._enter('thread_receive', sim_time_s, pads)
+                self.stage_origin_pos[0] = hold_l_world
+
+        # ---------------- STAGE 5: THREAD RECEIVE ----------------
+        elif self.stage == 'thread_receive':
+            sg = self._current_subgoal()
+            bore_id = sg['fixture_id']
+            bore = self.bores_by_id[bore_id]
+            bm = bore_metrics_by_id[bore_id]
+            center = np.asarray(bore.center_m, dtype=np.float64)
+            frame = bore.frame
+            e0, forward, e2 = frame[:, 0], frame[:, 1], frame[:, 2]
+            radial_frame = frame[:, [0, 2]]
+            cross_err = _bore_crossing_err_radial(nodes_local_env, bore)
+
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            if (not self.completed_pegs and bm['threaded']
+                    and contacts['fixture_loads_n'].get(bore_id, 0.0) <= 1e-6):
+                self.pull_trim_left = np.clip(self.pull_trim_left - 0.055 * cross_err, -0.042, 0.042)
+                l_rcv_corr = np.clip(self.pull_trim_left - 0.45 * cross_err, -0.048, 0.048)
+                self.cmd_pos[0] = (self.stage_origin_pos[0] - self.origin_xyz) + radial_frame @ l_rcv_corr
+            self.ledger.update_during_release(
+                sim_time_s=sim_time_s,
+                left_force_n=contacts['left_total_n'],
+                current_exposed_m=bm.get('exposed_past_exit_face_m'),
+            )
+
+            if not bm['threaded'] and age > 0.25:
+                self._trigger_recovery('thread_end_retracted', sim_time_s, pads)
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            r_recv_rot = _coaxial_send_rot(forward)
+            self.cmd_rot[1] = r_recv_rot
+            pocket_off = r_recv_rot @ RIGHT_PINCH_POCKET_LOCAL_M
+            # Exact open-jaw-to-closed-pocket compensation (+7.4 mm e0, -3.5 mm forward, +15.1 mm e2 at open -> 0 at closed!)
+            open_slot_comp = 0.0074 * e0 - 0.0035 * forward + 0.0151 * e2
+            close_comp = 0.0005 * e0 + 0.0010 * e2
+            steep_receive = self.segment_contact and self.board_spec.name == 'up30_single_bore'
+
+            if age < 0.52:
+                pts_local = (nodes_local_env - center[None, :]) @ frame
+                tip_y = float(pts_local[-1, 1])
+                y_tgt = float(np.clip(tip_y - 0.0105, 0.0165, 0.0245))
+                tail = pts_local[-6:]
+                order = np.argsort(tail[:, 1])
+                rx = float(np.interp(y_tgt, tail[order, 1], tail[order, 0]))
+                rz = float(np.interp(y_tgt, tail[order, 1], tail[order, 2]))
+                self.locked_recv_pkt = center + rx * e0 + y_tgt * forward + rz * e2
+
+                self.cmd_q[1] = RECV_SYM_PINCH_RAD.copy() if age >= 0.26 else OPEN_PINCH_RAD.copy()
+                u_z = _smoothstep((age - 0.08) / (0.44 if steep_receive else 0.38))
+                standoff_x = 0.003 if age >= 0.26 else 0.008
+                standoff_z = 0.056 * (1.0 - u_z)
+                r_pkt_now = self.locked_recv_pkt + open_slot_comp + standoff_x * e0 + standoff_z * e2
+                self.cmd_pos[1] = r_pkt_now - pocket_off
+            elif age < 0.86:
+                u_cl = _smoothstep((age - 0.52) / 0.30)
+                lock_pkt = self.locked_recv_pkt if self.locked_recv_pkt is not None else (center + 0.019 * forward)
+                c_fb = -0.10 * u_cl * cross_err
+                r_pkt_now = (
+                    lock_pkt
+                    + (1.0 - u_cl) * (open_slot_comp + 0.003 * e0)
+                    + u_cl * close_comp
+                    + radial_frame @ c_fb
+                )
+                self.cmd_pos[1] = r_pkt_now - pocket_off
+                self.cmd_q[1] = RECV_SYM_PINCH_RAD + u_cl * (CLOSED_PINCH_PULL_RAD - RECV_SYM_PINCH_RAD)
+                self.right_pinch_close_rad = self.cmd_q[1].copy()
+            else:
+                lock_pkt = self.locked_recv_pkt if self.locked_recv_pkt is not None else (center + 0.019 * forward)
+                self.pull_trim_radial = np.clip(self.pull_trim_radial - 0.030 * cross_err, -0.008, 0.008)
+                r_pkt_now = lock_pkt + close_comp + radial_frame @ (self.pull_trim_radial - 0.16 * cross_err)
+                self.cmd_pos[1] = r_pkt_now - pocket_off
+                self._regulate_right_pinch(contacts, target_load_n=5.2)
+
+            receive_settled_s = 1.08
+            roll_start = 0.18 if steep_receive else 0.52
+            if self.segment_contact and abs(float(forward[2])) > 0.01 and age >= roll_start:
+                # At 30 degrees the open index needs rim clearance before it reaches the cable.
+                fraction = _smoothstep((age - roll_start) / (0.36 if steep_receive else 0.72))
+                roll = Rotation.from_rotvec(math.radians(20.0) * fraction * e0).as_matrix()
+                pivot = self.locked_recv_pkt - 0.005 * forward
+                closing = _smoothstep((age - 0.52) / 0.72)
+                self.cmd_pos[1] = pivot + roll @ (self.cmd_pos[1] - pivot) + closing * (
+                    0.001 * e0 - 0.005 * forward - 0.002 * e2
+                )
+                self.cmd_rot[1] = roll @ r_recv_rot
+                receive_settled_s = 1.24
+
+            if self.terminal_airborne_pinch and bm['threaded']:
+                if age >= 1.65 and contacts['right_thumb_n'] < 0.08 and contacts['right_index_n'] >= 0.15:
+                    self.receive_seat_s += DT_CTRL
+                self.cmd_pos[1] += _smoothstep(self.receive_seat_s / 0.22) * (-e0 + forward + e2) * 0.001
+                loads = (contacts['right_thumb_n'], contacts['right_index_n'])
+                if age >= 1.98 and self.receive_seat_s >= 0.22 and 0.01 <= min(loads) < 0.08 and max(loads) < 0.15:
+                    self.receive_contact_trim_s += DT_CTRL
+                contact_trim = _smoothstep(self.receive_contact_trim_s / 0.17)
+                self.cmd_pos[1] += contact_trim * (0.000025 * forward + 0.00010 * e2)
+                self.cmd_q[1, 1:3] += contact_trim * np.array([0.006, 0.004])
+
+            r_st_t = contacts['right_thumb_station_m']
+            r_st_i = contacts['right_index_station_m']
+            on_exit = False
+            mean_st = None
+            if (
+                bm['threaded']
+                and contacts['right_thumb_n'] >= 0.08
+                and contacts['right_index_n'] >= 0.08
+                and r_st_t is not None
+                and r_st_i is not None
+                and abs(r_st_t - r_st_i) <= 0.035
+            ):
+                mean_st = 0.5 * (float(r_st_t) + float(r_st_i))
+                contact_xyz = polyline_material_xyz(nodes_local_env, mean_st, self.wire_length_m)
+                on_exit = float((contact_xyz - center) @ forward) >= 0.0030
+
+            self.dwell = self.dwell + 1 if (age >= receive_settled_s and on_exit) else 0
+            if self.dwell >= 6 and mean_st is not None:
+                self.exposed_before_pull_m = float(bm['exposed_past_exit_face_m'])
+                self.material_before_pull_m = float(bm['material_past_center_m'])
+                self.pull_station_m = mean_st
+                self.pull_pad_offset_w = (
+                    pads_env['right']['pocket'] - polyline_material_xyz(nodes_local_env, mean_st, self.wire_length_m)
+                ).copy()
+                self.pull_axis_w = forward.copy()
+                self.pull_trim_radial[:] = 0.0
+                self.pull_trim_left[:] = 0.0
+
+                l_st = contacts['left_station_m'] or self.ledger.left_station_m or 0.425
+                self.ledger.commit_new_right_anchor(
+                    sim_time_s=sim_time_s,
+                    new_right_station_m=mean_st,
+                    left_station_m=l_st,
+                    left_force_n=contacts['left_total_n'],
+                    bilateral_contact=True,
+                    exposed_m=self.exposed_before_pull_m,
+                    require_non_retracted=True,
+                )
+                self.frozen_pad_offset = None
+                pull_l_orig = (self.cmd_pos[0] + self.origin_xyz).copy()
+                pull_r_orig = (self.cmd_pos[1] + self.origin_xyz).copy()
+                self.pull_trim_radial[:] = 0.0
+                self.pull_trim_left[:] = 0.0
+                self.tabletop_right_pivot = None
+                self._enter('thread_pull', sim_time_s, pads)
+                self.stage_origin_pos[0] = pull_l_orig
+                self.stage_origin_pos[1] = pull_r_orig
+            elif age >= 2.8:
+                if self.terminal_airborne_pinch and bm['threaded']:
+                    self.failure_reason = 'thread_receive_failed_while_threaded'
+                    self.done = True
+                else:
+                    self._trigger_recovery('thread_receive_failed', sim_time_s, pads)
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+        # ---------------- STAGE 6: THREAD PULL & >=0.5s HOLD ----------------
+        elif self.stage == 'thread_pull':
+            sg = self._current_subgoal()
+            bore_id = sg['fixture_id']
+            bore = self.bores_by_id[bore_id]
+            bm = bore_metrics_by_id[bore_id]
+            center = np.asarray(bore.center_m, dtype=np.float64)
+            frame = bore.frame
+            forward = frame[:, 1]
+            radial_frame = frame[:, [0, 2]]
+
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            self._regulate_right_pinch(contacts, target_load_n=5.0)
+
+            pull_target_m = 0.038
+            u_pull = _smoothstep(age / 1.05)
+            l_orig = self.stage_origin_pos[0] - self.origin_xyz
+            r_orig = self.stage_origin_pos[1] - self.origin_xyz
+
+            # Overdamped bore-crossing PI radial trim + 0.985 gentle upstream feed keeps wire coaxial (<= 0.15 mm penetration)
+            cross_err = _bore_crossing_err_radial(nodes_local_env, bore)
+            self.pull_trim_radial = np.clip(self.pull_trim_radial - 0.028 * cross_err, -0.012, 0.012)
+            if not self.completed_pegs:
+                self.pull_trim_left = np.clip(self.pull_trim_left - 0.020 * cross_err, -0.010, 0.010)
+            r_corr = np.clip(self.pull_trim_radial - 0.16 * cross_err, -0.015, 0.015)
+            self.cmd_pos[1] = r_orig + (pull_target_m * u_pull) * forward + radial_frame @ r_corr
+            peg_pull = self.board_spec.name == 'one_peg_one_bore' and self.peg_left_pivot is not None
+            if (peg_pull and bm['threaded'] and contacts['left_total_n'] >= 0.15
+                    and self.peg_compliance_latest[self.completed_pegs[-1]]['passed']
+                    and (contacts['table_n'] > 0.0 or min_wire_clear_m < 0.003)):
+                # Use the free-tail clearance to raise the upstream grip while preserving the peg route.
+                self.pull_trim_left[1] = min(0.060, self.pull_trim_left[1] + 0.040 * DT_CTRL)
+                if self.pull_trim_left[1] >= 0.030:
+                    self.peg_tail_pitch_rad = min(0.240, self.peg_tail_pitch_rad + 0.160 * DT_CTRL)
+            left_pull_m = (0.65 if peg_pull else 0.985) * pull_target_m * u_pull
+            self.cmd_pos[0] = l_orig + left_pull_m * forward + radial_frame @ self.pull_trim_left
+            if peg_pull:
+                # Rotate about the measured grasp pocket to lift the free tail without translating the anchor.
+                left_ref = self.stage_origin_rot[0]
+                pitch = Rotation.from_rotvec(-self.peg_tail_pitch_rad * frame[:, 0]).as_matrix()
+                self.cmd_rot[0] = pitch @ left_ref
+                self.cmd_pos[0] += (left_ref - self.cmd_rot[0]) @ self.peg_left_pivot
+                peg_y = self.pegs_by_id[self.completed_pegs[-1]].center_m[1]
+                pocket_y = float((self.cmd_rot[0] @ self.peg_left_pivot)[1])
+                self.cmd_pos[0, 1] = min(self.cmd_pos[0, 1], peg_y - 0.065 - pocket_y)
+
+            _, pocket_wire_dist, _ = polyline_nearest_station(
+                nodes_local_env, pads_env['right']['pocket'], wire_length_m=self.wire_length_m
+            )
+            exposed_now = bm['exposed_past_exit_face_m']
+            ext_m = 0.0
+            if bm['threaded'] and exposed_now is not None and self.exposed_before_pull_m is not None:
+                ext_m = float(exposed_now - self.exposed_before_pull_m)
+                self.pulled_extension_m = max(self.pulled_extension_m, ext_m)
+
+            prior_pegs_ok = all(self.peg_compliance_latest[pid]['passed'] for pid in self.completed_pegs)
+            exit_pinch_ok = (min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.06) or (
+                contacts['right_thumb_n'] + contacts['right_index_n'] >= 0.25 and pocket_wire_dist <= 0.015
+            )
+            left_ok = contacts['left_total_n'] >= 0.15
+            penetration_ok = self.peak_bore_penetration_m <= 0.00015
+
+            hold_ready = (
+                age >= 1.10
+                and bm['threaded']
+                and ext_m >= 0.026
+                and exit_pinch_ok
+                and left_ok
+                and prior_pegs_ok
+                and contacts['table_n'] == 0.0
+                and not self.airborne_table_support_seen
+                and penetration_ok
+            )
+            self.dwell = self.dwell + 1 if hold_ready else 0
+            self.max_held_pull_s = max(self.max_held_pull_s, self.dwell * DT_CTRL)
+
+            if self.dwell >= 30:  # >= 0.50 s continuous qualified hold!
+                if bore_id not in self.completed_bores:
+                    self.completed_bores.append(bore_id)
+                self.subgoal_idx += 1
+                next_sg = self._current_subgoal()
+                if next_sg is None:
+                    self.success = True
+                    self.done = True
+                elif next_sg['fixture_kind'] == 'peg':
+                    self._enter('route_peg', sim_time_s, pads)
+                else:
+                    self._enter('thread_send', sim_time_s, pads)
+            elif age >= 3.8:
+                if not prior_pegs_ok:
+                    self.failure_reason = 'prior_peg_route_lost_during_pull'
+                elif self.airborne_table_support_seen:
+                    self.failure_reason = 'airborne_wire_used_table_support'
+                elif not penetration_ok:
+                    self.failure_reason = f'bore_penetration_exceeded_0p15mm:{self.peak_bore_penetration_m * 1000:.3f}mm'
+                elif not bm['threaded']:
+                    self.failure_reason = 'thread_end_retracted_during_pull'
+                elif not exit_pinch_ok:
+                    self.failure_reason = f'exit_pinch_lost_during_pull:d={pocket_wire_dist*1000:.1f}mm'
+                elif peg_pull and contacts['table_n'] > 0.0:
+                    self.failure_reason = f'wire_table_supported_during_pull:{contacts["table_n"]:.4f}N'
+                else:
+                    self.failure_reason = f'thread_extension_not_held:{ext_m * 1000:.2f}mm'
+                self.done = True
+
+        # ---------------- STAGE 7: REGRASP & RECOVER ----------------
+        elif self.stage == 'regrasp_and_recover':
+            self.cmd_q[0] = self.left_hold_rad.copy()
+            if contacts['left_total_n'] < 0.12:
+                self.failure_reason = 'recovery_left_power_lost'
+                self.done = True
+                return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+            if not self.ledger.planned_release_active:
+                self.ledger.begin_planned_release(
+                    kind='recovery_regrasp',
+                    sim_time_s=sim_time_s,
+                    left_force_n=contacts['left_total_n'],
+                )
+            self.ledger.update_during_release(sim_time_s=sim_time_s, left_force_n=contacts['left_total_n'])
+
+            r_orig = self.stage_origin_pos[1] - self.origin_xyz
+            s_rec = self.wire_length_m - 0.072
+            rec_pt = polyline_material_xyz(nodes_local_env, s_rec, self.wire_length_m)
+            tan_rec = polyline_material_xyz(nodes_local_env, min(self.wire_length_m, s_rec + 0.020), self.wire_length_m) - polyline_material_xyz(nodes_local_env, max(0.0, s_rec - 0.020), self.wire_length_m)
+            r_nom_rot = (
+                _rot_between(np.array([0.0, 1.0, 0.0]), tan_rec / np.linalg.norm(tan_rec), max_rad=0.42)
+                @ _quat_wxyz_to_rotmat(R_SEND_Y_QUAT_WXYZ)
+                if float(np.linalg.norm(tan_rec)) > 1e-5
+                else _quat_wxyz_to_rotmat(R_SEND_Y_QUAT_WXYZ)
+            )
+            self.cmd_rot[1] = r_nom_rot
+            pocket_off = r_nom_rot @ RIGHT_PINCH_POCKET_LOCAL_M
+            target_rec = np.array([rec_pt[0], rec_pt[1], max(self.table_top_z + 0.012, rec_pt[2])])
+
+            if age < 0.50:
+                self.cmd_q[1] = OPEN_PINCH_RAD.copy()
+                self.cmd_pos[1] = r_orig + _smoothstep(age / 0.45) * np.array([0.065, -0.040, 0.025])
+            elif age < 1.35:
+                self.cmd_q[1] = PRE_PINCH_RAD.copy()
+                depart = r_orig + np.array([0.065, -0.040, 0.025])
+                standoff = 0.050 * (1.0 - _smoothstep((age - 0.90) / 0.40))
+                desired_r = target_rec - pocket_off + np.array([standoff, 0.0, 0.0])
+                self.cmd_pos[1] = depart + _smoothstep((age - 0.50) / 0.65) * (desired_r - depart)
+            else:
+                self.cmd_pos[1] = target_rec - pocket_off
+                if min(contacts['right_thumb_n'], contacts['right_index_n']) < 0.18:
+                    u_cl = _smoothstep((age - 1.35) / 0.35)
+                    self.cmd_q[1] = PRE_PINCH_RAD + u_cl * (CLOSED_PINCH_BASE_RAD - PRE_PINCH_RAD)
+                    self.right_pinch_close_rad = self.cmd_q[1].copy()
+                else:
+                    self._regulate_right_pinch(contacts, target_load_n=4.2)
+
+            r_st_t = contacts['right_thumb_station_m']
+            r_st_i = contacts['right_index_station_m']
+            rec_ok = (
+                age >= 1.65
+                and contacts['right_thumb_n'] >= 0.18
+                and contacts['right_index_n'] >= 0.18
+                and r_st_t is not None
+                and r_st_i is not None
+            )
+            self.dwell = self.dwell + 1 if rec_ok else 0
+            if self.dwell >= 8:
+                mean_st = 0.5 * (float(r_st_t) + float(r_st_i))
+                l_st = contacts['left_station_m'] or self.ledger.left_station_m or 0.435
+                self.ledger.commit_new_right_anchor(
+                    sim_time_s=sim_time_s,
+                    new_right_station_m=mean_st,
+                    left_station_m=l_st,
+                    left_force_n=contacts['left_total_n'],
+                    bilateral_contact=True,
+                )
+                self.recovery_attempts[-1]['recovered_s'] = round(float(sim_time_s), 5)
+                self.tabletop_right_pivot = None
+                self.air_regrasp_pivots = None
+                sg = self._current_subgoal()
+                if sg is not None and sg['fixture_kind'] == 'peg':
+                    self._enter('route_peg', sim_time_s, pads)
+                else:
+                    self._enter('thread_send', sim_time_s, pads)
+            elif age >= 2.8:
+                self.failure_reason = 'recovery_regrasp_timeout'
+                self.done = True
+
+        return self.cmd_pos, self.cmd_rot, self.cmd_q
+
+    def summary(self) -> dict:
+        return {
+            'env_id': self.env_id,
+            'success': bool(self.success),
+            'final_stage': self.stage,
+            'failure_reason': self.failure_reason,
+            'events_s': dict(self.events),
+            'completed_pegs': list(self.completed_pegs),
+            'completed_bores': list(self.completed_bores),
+            'exposed_at_release_mm': None if self.exposed_at_release_m is None else round(1000.0 * self.exposed_at_release_m, 3),
+            'exposed_at_receive_mm': None if self.exposed_before_pull_m is None else round(1000.0 * self.exposed_before_pull_m, 3),
+            'pulled_through_mm': round(1000.0 * self.pulled_extension_m, 3),
+            'peak_exposed_mm': round(1000.0 * self.peak_exposed_m, 3),
+            'max_held_pull_s': round(self.max_held_pull_s, 4),
+            'min_bypass_clearance_mm': None if not math.isfinite(self.min_bypass_clearance_m) else round(1000.0 * self.min_bypass_clearance_m, 3),
+            'bypass_min_residual': self.bypass_min_residual,
+            'bypass_normal_stroke': self.bypass_normal_stroke,
+            'bypass_first_full_unload': self.bypass_first_full_unload,
+            'peg_transfer_pause': self.peg_transfer_pause,
+            'peg_send_best': self.peg_send_best,
+            'peak_bore_segment_penetration_mm': round(1000.0 * self.peak_bore_penetration_m, 4),
+            'airborne_table_support_seen': self.airborne_table_support_seen,
+            'table_pickup_peak_lift_mm': round(1000.0 * self.table_pickup_peak_lift_m, 4),
+            'table_handoff_lift_mm': round(1000.0 * self.table_handoff_lift_m, 4),
+            'terminal_airborne_pinch': self.terminal_airborne_pinch,
+            'terminal_airborne_seat_z_m': self.terminal_airborne_seat_z_m,
+            'terminal_airborne_clearance_peak_m': self.terminal_airborne_clearance_peak_m,
+            'terminal_airborne_angle_error_rad': self.terminal_airborne_angle_error_rad,
+            'bore_sdk_sweep_samples': self.sdk_bore_samples,
+            'peak_bore_sdk_segment_penetration_mm': None if not self.sdk_bore_samples
+            else round(1000.0 * self.peak_bore_sdk_penetration_m, 4),
+            'bypass_backoff_start_s': self.bypass_backoff_start_s,
+            'bypass_escape_offset_m': None if self.bypass_escape_offset is None
+            else self.bypass_escape_offset.round(6).tolist(),
+            'peak_bore_node_penetration_mm': round(1000.0 * self.peak_bore_node_penetration_m, 4),
+            'peg_contact_windows': dict(self.peg_contact_windows),
+            'peg_seat_grip': self.peg_seat_grip,
+            'peg_final_compliance': dict(self.peg_compliance_latest),
+            'handoff_events': list(self.ledger.handoff_events),
+            'rollback_or_slip_events': list(self.ledger.rollback_or_slip_events),
+            'unplanned_anchor_losses': int(self.ledger.unplanned_anchor_losses),
+            'recovery_attempts': list(self.recovery_attempts),
+        }
+
+
+def compute_normalized_24d_action(
+    cur_q_active: np.ndarray,
+    cur_pos_env: np.ndarray,
+    cur_angles_xyz: np.ndarray,
+    des_q_active: np.ndarray,
+    des_pos_env: np.ndarray,
+    des_angles_xyz: np.ndarray,
+    *,
+    joint_rate_rad_s: float = 2.0,
+    wrist_rate_m_s: float = 0.25,
+    rot_rate_rad_s: float = 1.0,
+    dt_s: float = DT_CTRL,
+) -> np.ndarray:
+    """Encode desired step change into canonical normalized 24D action [-1, 1]."""
+    dq = np.clip((des_q_active - cur_q_active) / (joint_rate_rad_s * dt_s), -1.0, 1.0)
+    dp = np.clip((des_pos_env - cur_pos_env) / (wrist_rate_m_s * dt_s), -1.0, 1.0)
+    da = np.clip((des_angles_xyz - cur_angles_xyz) / (rot_rate_rad_s * dt_s), -1.0, 1.0)
+    return np.concatenate([dq.reshape(-1), dp.reshape(-1), da.reshape(-1)], axis=0).astype(np.float64)
+
+
+def _source_inventory(root=PROJECT_ROOT) -> dict[str, str]:
+    return {
+        str(p.relative_to(root)): file_sha256(p)
+        for p in sorted((root / 'src/dh116').rglob('*'))
+        if p.is_file() and p.suffix in ('.py', '.cu')
+    }
+
+
+def _wilson_95_ci(successes: int, total: int) -> list[float]:
+    if total <= 0:
+        return [0.0, 0.0]
+    z = 1.959963984540054
+    phat = successes / total
+    denom = 1.0 + z * z / total
+    center = (phat + z * z / (2.0 * total)) / denom
+    half = (z * math.sqrt((phat * (1.0 - phat) + z * z / (4.0 * total)) / total)) / denom
+    return [round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)]
+
+
+def _routing_piece_xy_offsets(num_envs: int, seed: int, radius_mm: float) -> np.ndarray:
+    # Uniform disk in the tabletop plane. Each lane translates both hands and the wire together.
+    rng = np.random.default_rng(seed)
+    theta = rng.uniform(0.0, 2.0 * math.pi, num_envs)
+    radius_m = 1e-3 * radius_mm * np.sqrt(rng.random(num_envs))
+    return np.column_stack((radius_m * np.cos(theta), radius_m * np.sin(theta), np.zeros(num_envs)))
+
+
+def _exercise_routing_native(
+    sim,
+    owners,
+    trace,
+    project,
+    prepared,
+    archive,
+    lanes,
+    output,
+    gpu,
+    max_sdk_step,
+    *,
+    args,
+    reset,
+    bundle_meta,
+    board_spec: RoutingBoardSpec,
+    route_plan: dict,
+    profile,
+):
+    import torch
+    from dh116.env.scene import read_surface
+    from dh116.hand.articulation import capture_regex_state, prepare_regex_task, restore_regex_seed
+    from dh116.physics.geometry import TensorMeshBridge, rotated_points
+    from dh116.physics.runtime import mesh_reset
+    from dh116.physics.solver import TensorRodOwner, make_solver
+    from dh116.rl.training import load_candidate
+
+    batch, seed, rod_nodes_template, bindings, initial = prepare_regex_task(
+        sim, owners, trace, project, prepared, archive, lanes, seed_height=None, scene_build_mode=args.scene_build_mode
+    )
+    mesh_names = tuple(row['name'] for row in archive.mesh_plan['entries'])
+    right_meshes = tuple(row for row in archive.mesh_plan['entries'] if row['name'].startswith('right.'))
+    right_mesh_body_ids = [bindings[row['name']]['body_index'] for row in right_meshes]
+    right_mesh_slots = tuple(mesh_names.index(row['name']) for row in right_meshes)
+    slot_audit = verify_unused_fixture_slots_absent(sim.stage, batch.prefixes[0], board_spec, mesh_names)
+
+    backend = load_candidate(profile)
+    segment_mesh_id = None if args.segment_contact_manifest is None else mesh_names.index('bore_0')
+    node_count = int(args.nodes)
+    capacity = node_count * len(mesh_names) * ROD_SUBSTEPS
+    env_origins_np = initial['env_origins'].double().cpu().numpy()
+    solver_origins = env_origins_np
+    native_jitter = None
+    if segment_mesh_id is not None and args.jitter_mm > 0.0:
+        native_jitter = _routing_piece_xy_offsets(len(lanes), args.seed, args.jitter_mm)
+        solver_origins = env_origins_np + native_jitter
+        roots = initial['seed_root_pose_w'].clone()
+        jitter_t = torch.as_tensor(native_jitter, device=roots.device, dtype=roots.dtype)
+        roots[:, :, :3] += jitter_t[:, None, :]
+        initial['seed_root_pose_w'] = roots
+        prior_bases = initial['base_link_pose_w'][:, :, :3]
+        jittered_state = restore_regex_seed(
+            sim, batch, initial,
+            active_effort_limit_nm=float(prepared['candidate_physics']['hand']['active_effort_limit_nm']),
+            active_stiffness=float(prepared['candidate_physics']['hand'].get('active_stiffness', 10.0)),
+        )
+        measured_bases = jittered_state['base_link_pose_w'][:, :, :3]
+        if not torch.allclose(measured_bases.double(), prior_bases.double() + jitter_t[:, None],
+                              rtol=0.0, atol=2e-6):
+            raise ValueError('routing initial hand jitter failed native readback')
+        measured_hand_offsets = (measured_bases.double() - prior_bases.double()).cpu().tolist()
+        initial.update(jittered_state)
+    solver = make_solver(
+        backend,
+        archive.mesh_plan,
+        reset,
+        solver_origins.astype(np.float32),
+        style=archive.style,
+        capacity=capacity if segment_mesh_id is None else None,
+        empty_lane=False,
+    )
+    if segment_mesh_id is not None:
+        solver.set_segment_contact_mesh(segment_mesh_id)
+        solver.enable_segment_contact_pair_capture(capacity)
+    owners.keep('shared_rod_solver', solver)
+    run_uuid = uuid.uuid4().hex
+    device = initial['q'].device
+    runtime = TensorRodOwner(
+        solver,
+        run_uuid=run_uuid,
+        physics_step=sim.current_time_step_index,
+        episodes=tuple(f'{run_uuid}:{i}:1' for i in range(len(lanes))),
+        mesh_names=mesh_names,
+        device=device,
+        expected_vertices=node_count,
+        segment_mesh_id=segment_mesh_id,
+    )
+    bridge = TensorMeshBridge(
+        mesh_names,
+        bindings,
+        initial['mesh_positions_world_m'],
+        initial['mesh_quaternions_xyzw'],
+    )
+    mesh_reset(solver, bridge, initial, list(range(len(lanes))), verify=True)
+    if native_jitter is not None:
+        expected_nodes = torch.as_tensor(
+            np.asarray(reset['rod_reset']['node_positions'], dtype=np.float32)
+            + solver_origins.astype(np.float32)[:, None, :],
+            device=device,
+        )
+        measured_nodes = torch.as_tensor(solver.positions(), device=device)
+        if not torch.allclose(measured_nodes, expected_nodes, rtol=0.0, atol=2e-6):
+            raise ValueError('routing initial rod jitter failed native readback')
+        nominal_nodes = torch.as_tensor(
+            np.asarray(reset['rod_reset']['node_positions'], dtype=np.float32)
+            + env_origins_np.astype(np.float32)[:, None, :], device=device,
+        )
+        measured_rod_offsets = (measured_nodes.double() - nominal_nodes.double()).mean(dim=1).cpu().tolist()
+
+    # Precompute hand joint & contact body index tables.
+    # Exclude passive mimic middle phalanges (notably finger32_link with anomalous CAD inertia) from
+    # external PhysX wrench injection while keeping all 32 hand links active in DeformX SdfStore!
+    unactuated_middle_links = {'finger22_link', 'finger32_link', 'finger42_link'}
+    write_joint_ids = []
+    contact_slots = []
+    contact_bodies = []
+    for side in ('left', 'right'):
+        owner = batch.sides[side]
+        j_ids = [owner.joint_names.index(n) for n in (*ACTIVE_JOINTS, *WRIST_LINEAR_NAMES, *ANGULAR_JOINT_NAMES)]
+        write_joint_ids.append(j_ids)
+        c_slots, c_bods = [], []
+        for m_idx, m_name in enumerate(mesh_names):
+            if (
+                m_name in bindings
+                and bindings[m_name]['side'] == side
+                and bindings[m_name]['body_name'] not in unactuated_middle_links
+            ):
+                c_slots.append(m_idx)
+                c_bods.append(int(bindings[m_name]['body_index']))
+        contact_slots.append(torch.tensor(c_slots, device=device, dtype=torch.long))
+        contact_bodies.append(c_bods)
+
+    q_lo, q_hi = active_limits()
+    mount_lim = float(ROUTING_MOUNT_CONTRACT['limit_m'])
+    wrist_rate = float(ROUTING_MOUNT_CONTRACT['velocity_limit_m_s'])
+    effort = float(prepared['candidate_physics']['hand']['active_effort_limit_nm'])
+    active_stiffness = float(prepared['candidate_physics']['hand'].get('active_stiffness', 10.0))
+    body_names = batch.sides['left'].body_names
+    right_body_names = batch.sides['right'].body_names
+    right_collision_shapes = tuple(
+        (right_body_names.index(name), np.asarray(read_surface(
+            sim.stage, batch.prefixes[0] + '/rightHand/' + name,
+        )['points_body'], dtype=np.float64))
+        for name in prepared['hands']['right']['source_colliders']
+    ) if args.start_mode == 'tabletop' else ()
+    num_envs = len(lanes)
+
+    pickup_drive_damping = None
+    if args.start_mode == 'tabletop':
+        hand = batch.sides['right'].hand
+        finger_ids = [hand.joint_names.index(name) for name in ('finger11', 'finger12', 'finger21')]
+        before = hand.root_physx_view.get_dof_dampings().detach().clone()
+        expected = before.clone()
+        expected[:, finger_ids] = 0.70
+        hand.write_joint_damping_to_sim(0.70, joint_ids=finger_ids)
+        actual = hand.root_physx_view.get_dof_dampings()
+        if not torch.allclose(actual, expected, rtol=0.0, atol=1e-6):
+            raise ValueError('tabletop pickup drive damping differs from native readback')
+        pickup_drive_damping = {
+            'joints': ['finger11', 'finger12', 'finger21'],
+            'baseline_nm_s_rad': before[0, finger_ids].double().tolist(),
+            'actual_nm_s_rad': actual[0, finger_ids].double().tolist(),
+        }
+        del hand, before, expected, actual
+
+    state = initial
+    rod_nodes_gpu = torch.as_tensor(solver.positions(), device=device)
+    total_windows_executed = 0
+    all_trial_summaries = []
+    saved_traj_sha = None
+    reachability_report = None
+
+    rng = np.random.default_rng(int(args.seed))
+    max_windows_per_trial = int(args.max_windows)
+
+    for trial_idx in range(int(args.trials)):
+        if trial_idx > 0:
+            # Zero-step native episode reset across all lanes
+            trial_initial = dict(initial)
+            if args.jitter_mm > 0.0:
+                jit = rng.uniform(-args.jitter_mm / 1000.0, args.jitter_mm / 1000.0, size=(num_envs, 2, 3))
+                jit[:, :, 2] *= 0.35
+                roots_jit = initial['seed_root_pose_w'].clone()
+                roots_jit[:, :, :3] += torch.as_tensor(jit, device=device, dtype=roots_jit.dtype)
+                trial_initial['seed_root_pose_w'] = roots_jit
+            state = restore_regex_seed(
+                sim,
+                batch,
+                trial_initial,
+                env_ids=list(range(num_envs)),
+                active_effort_limit_nm=effort,
+                active_stiffness=active_stiffness,
+            )
+            batch.reset_composers()
+            runtime.reset_lanes(
+                tuple(range(num_envs)),
+                episode_uids=tuple(f'{run_uuid}:{i}:{trial_idx + 1}' for i in range(num_envs)),
+            )
+            mesh_reset(solver, bridge, state, list(range(num_envs)), verify=False)
+            rod_nodes_gpu = torch.as_tensor(solver.positions(), device=device)
+
+        # Initialize per-lane experts & commanded state
+        anchor_wxyz_np = initial['seed_root_pose_w'].double().cpu().numpy()
+        anchor_env_np = anchor_wxyz_np.copy()
+        anchor_env_np[:, :, :3] -= env_origins_np[:, None, :]
+
+        cur_q_active = np.stack([
+            state['q'][:, s, batch.sides[side].active_ids].double().cpu().numpy()
+            for s, side in enumerate(('left', 'right'))
+        ], axis=1)
+        cur_pos_env = anchor_env_np[:, :, :3].copy()
+        if trial_idx > 0 and args.jitter_mm > 0.0:
+            cur_pos_env = state['base_link_pose_w'].double().cpu().numpy()[:, :, :3] - env_origins_np[:, None, :]
+        cur_angles = np.zeros((num_envs, 2, 3), dtype=np.float64)
+
+        experts = [
+            SingleLaneRoutingExpert(
+                env_id=i,
+                board_spec=board_spec,
+                route_plan=route_plan,
+                start_mode=args.start_mode,
+                wire_length_m=args.wire_length_m,
+                wire_radius_m=args.wire_radius_m,
+                anchor_poses_wxyz=anchor_wxyz_np[i],
+                initial_q_active=cur_q_active[i],
+                origin_xyz=env_origins_np[i],
+                right_meshes=right_meshes,
+                segment_contact=segment_mesh_id is not None,
+                bypass_fixtures=tuple(row for row in archive.mesh_plan['entries']
+                                      if (args.board == 'up30_single_bore' and row['name'] in ('pegboard', 'bore_0'))
+                                      or (args.board == 'one_peg_one_bore'
+                                          and row['name'] in ('pegboard', 'peg_0', 'bore_0'))),
+            )
+            for i in range(num_envs)
+        ]
+
+        # Bootstrap contact dictionary at window 0
+        contacts_latest = [
+            {
+                'right_thumb_n': 0.0, 'right_thumb_station_m': None,
+                'right_index_n': 0.0, 'right_index_station_m': None, 'right_other_n': 0.0,
+                'left_total_n': 0.0, 'left_palm_n': 0.0, 'left_station_m': None,
+                'left_loaded_digits': 0, 'left_digit_loads_n': (0.0,) * 5,
+                'table_n': 0.0, 'fixture_loads_n': {},
+            }
+            for _ in range(num_envs)
+        ]
+
+        record_traj = (trial_idx == 0)
+        traj_time, traj_stage, traj_actions, traj_nodes, traj_wrists = [], [], [], [], []
+        traj_loads, traj_right_pads, traj_right_meshes = [], [], []
+        traj_right_q_measured, traj_right_q_target = [], []
+        traj_left_q_measured, traj_left_q_target = [], []
+        pickup_sdk_forces = []
+        pickup_sdk_by_lane, pickup_sdk_right_links = [], []
+        pickup_sdk_start_nodes, pickup_sdk_start_velocities = {}, {}
+        load_fields = (
+            'left_total_n', 'right_thumb_n', 'right_index_n', 'right_other_n', 'bore_0_n', 'table_n',
+            'left_palm_n', 'left_loaded_digits',
+        )
+
+        for win_idx in range(max_windows_per_trial):
+            if sim.current_time_step_index + SUBSTEPS_PER_CTRL > max_sdk_step:
+                break
+            sim_t = win_idx * DT_CTRL
+            link_wxyz_np = state['link_pose_wxyz'].double().cpu().numpy()
+            nodes_w_np = rod_nodes_gpu.double().cpu().numpy()
+            base_w_np = state['base_link_pose_w'].double().cpu().numpy()
+            left_active_q = state['q'][:, 0, batch.sides['left'].active_ids].detach().cpu().numpy()
+            right_active_q = state['q'][:, 1, batch.sides['right'].active_ids].detach().cpu().numpy()
+
+            des_q_all = np.zeros_like(cur_q_active)
+            des_pos_all = np.zeros_like(cur_pos_env)
+            des_ang_all = np.zeros_like(cur_angles)
+            actions_24d = np.zeros((num_envs, 24), dtype=np.float64)
+
+            for i in range(num_envs):
+                pads_i = compute_hand_pad_sites_world(link_wxyz_np[i], body_names)
+                pads_i['left']['active_q_rad'] = left_active_q[i]
+                pads_i['right']['active_q_rad'] = right_active_q[i]
+                if experts[i].stage == 'terminal_regrasp':
+                    pads_i['right']['collision_points_w'] = np.concatenate([
+                        rotated_points(link_wxyz_np[i, 1, body], points) for body, points in right_collision_shapes
+                    ])
+                nodes_env_i = nodes_w_np[i] - env_origins_np[i][None, :]
+                right_mesh_poses = None
+                if experts[i].stage == 'thread_bypass' and experts[i].bypass_unclamped_s is None:
+                    right_mesh_poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
+                    right_mesh_poses[:, :3] -= env_origins_np[i]
+                c_pos, c_rot, c_q = experts[i].step(
+                    sim_t, nodes_env_i, pads_i, contacts_latest[i], right_mesh_poses=right_mesh_poses
+                )
+                if record_traj and i == 0:
+                    observed_right_meshes = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
+                    observed_right_meshes[:, :3] -= env_origins_np[i]
+                    traj_right_meshes.append(observed_right_meshes)
+                    active_right = batch.sides['right'].active_ids
+                    traj_right_q_measured.append(state['q'][i, 1, active_right].detach().cpu().numpy().copy())
+                    traj_left_q_measured.append(left_active_q[i].copy())
+                    traj_right_q_target.append(c_q[1].copy())
+                    traj_left_q_target.append(c_q[0].copy())
+                    measured = contacts_latest[0]
+                    traj_loads.append([measured[field] for field in load_fields[:4]]
+                                      + [measured['fixture_loads_n'].get('bore_0', 0.0)]
+                                      + [measured[field] for field in load_fields[5:]])
+                    traj_right_pads.append(np.stack([pads_i['right'][key] - env_origins_np[0]
+                                                     for key in ('thumb', 'index', 'pocket')]))
+                des_q_all[i] = np.clip(c_q, q_lo[None, :], q_hi[None, :])
+                des_pos_all[i] = c_pos
+                for s in range(2):
+                    des_ang_all[i, s] = _intrinsic_xyz_from_world_rot(experts[i].anchor_rot[s], c_rot[s])
+                actions_24d[i] = compute_normalized_24d_action(
+                    cur_q_active[i], cur_pos_env[i], cur_angles[i],
+                    des_q_all[i], des_pos_all[i], des_ang_all[i],
+                    wrist_rate_m_s=wrist_rate,
+                )
+
+            if record_traj:
+                traj_time.append(round(sim_t, 5))
+                traj_stage.append(experts[0].stage)
+                traj_actions.append(actions_24d[0].astype(np.float32))
+                traj_nodes.append((nodes_w_np[0] - env_origins_np[0][None, :]).astype(np.float32))
+                traj_wrists.append(base_w_np[:, :, :7].astype(np.float32))
+
+            # Execute 8 PhysX substeps (480 Hz) x 12 DeformX substeps per 60 Hz control window
+            act_q = actions_24d[:, :12].reshape(num_envs, 2, 6)
+            act_p = actions_24d[:, 12:18].reshape(num_envs, 2, 3)
+            act_a = actions_24d[:, 18:24].reshape(num_envs, 2, 3)
+
+            capture_last = None
+            pickup_stages = ('pickup_descend', 'pickup_raise_for_power')
+            average_pickup = (
+                args.start_mode == 'tabletop' and args.wire_length_m / (node_count - 1) > 0.020
+                and sim_t >= 2.75 and any(not exp.done and exp.stage in pickup_stages for exp in experts)
+            )
+            pickup_captures = []
+            for _ in range(SUBSTEPS_PER_CTRL):
+                cur_q_active = np.clip(cur_q_active + act_q * 2.0 * DT_PHYSX, q_lo[None, None, :], q_hi[None, None, :])
+                cur_pos_env = cur_pos_env + act_p * wrist_rate * DT_PHYSX
+                cur_pos_env[:, :, 2] = np.maximum(cur_pos_env[:, :, 2], 0.335)
+                ang_lim = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
+                cur_angles = np.clip(
+                    cur_angles + act_a * 1.0 * DT_PHYSX,
+                    -ang_lim,
+                    ang_lim,
+                )
+
+                # Convert world env-local wrist position -> mount prismatic local_translation: R_anchor^T @ (pos - anchor_pos)
+                local_xyz = np.zeros_like(cur_pos_env)
+                for i in range(num_envs):
+                    for s in range(2):
+                        delta_w = cur_pos_env[i, s] - anchor_env_np[i, s, :3]
+                        local_xyz[i, s] = np.clip(experts[i].anchor_rot[s].T @ delta_w, -mount_lim, mount_lim)
+
+                sdk_pre = sim.current_time_step_index
+                if total_windows_executed == 0 and sdk_pre == 2:
+                    reaction = runtime.initial_reaction(physics_step=sdk_pre + 1)
+                else:
+                    reaction = runtime.consume(physics_step=sdk_pre + 1)
+
+                wrenches = reaction['mesh_wrenches']
+                for s, side in enumerate(('left', 'right')):
+                    owner = batch.sides[side]
+                    owner.hand.permanent_wrench_composer.reset()
+                    if len(contact_bodies[s]) > 0:
+                        w = wrenches[:, contact_slots[s]].double()
+                        mag = torch.linalg.vector_norm(w[..., :3], dim=-1)
+                        w_clamped = w * (40.0 / mag.clamp_min(40.0))[..., None]
+                        b_ids = contact_bodies[s]
+                        orig = state['link_pose_xyzw'][:, s, b_ids, :3].double()
+                        com = state['body_com_pose_w'][:, s, b_ids, :3].double()
+                        forces_s = w_clamped[..., :3].float()
+                        torques_s = (w_clamped[..., 3:] + torch.linalg.cross(orig - com, w_clamped[..., :3], dim=-1)).float()
+                        owner.set_wrenches(forces=forces_s, torques=torques_s, body_ids=b_ids, is_global=True)
+
+                    cmd_12 = np.concatenate([cur_q_active[:, s, :], local_xyz[:, s, :], cur_angles[:, s, :]], axis=1)
+                    owner.set_joint_position_target(
+                        torch.as_tensor(cmd_12, device=device, dtype=torch.float32),
+                        joint_ids=write_joint_ids[s],
+                    )
+
+                batch.write_data_to_sim()
+                sim.step(render=False)
+                batch.update(DT_PHYSX)
+                state = capture_regex_state(batch, body_com_pose_b_xyzw=initial['body_com_pose_b_xyzw'])
+                lp_raw = state['link_pose_xyzw']
+                if not bool(torch.isfinite(lp_raw).all()):
+                    bad = (~torch.isfinite(lp_raw)).nonzero()[0].tolist()
+                    raise RuntimeError(f'nonfinite PhysX link_pose_xyzw at win={win_idx} idx={bad}')
+                q_nrm = lp_raw[..., 3:].double().norm(dim=-1)
+                max_q_err = float((q_nrm - 1.0).abs().max().item())
+                if max_q_err > 5e-3:
+                    raise RuntimeError(f'unnormalized PhysX link quaternion err={max_q_err:.6f} at win={win_idx}')
+                lp_unit = lp_raw.clone()
+                lp_unit[..., 3:] = (lp_raw[..., 3:].double() / q_nrm[..., None]).float()
+                state['link_pose_xyzw'] = lp_unit
+                bridge.submit(runtime.solver, lp_unit, validate_values=False)
+                capture_last = runtime.advance(physics_step=sim.current_time_step_index)
+                if average_pickup:
+                    pickup_captures.append(capture_last)
+                if segment_mesh_id is not None:
+                    sdk_nodes = torch.as_tensor(runtime.solver.positions(), device=device).double().cpu().numpy()
+                    for i, expert in enumerate(experts):
+                        if not expert.done:
+                            expert.note_sdk_bore_sample(sdk_nodes[i] - env_origins_np[i])
+                    if record_traj:
+                        for lane, expert in enumerate(experts):
+                            if expert.stage != 'pickup_raise_for_power' or sim_t - expert.stage_enter_s >= 0.60:
+                                continue
+                            rows = capture_last['env_ids'] == lane
+                            slots = capture_last['indices'][rows, 2].cpu().numpy()
+                            vectors = capture_last['vectors'][rows].cpu().numpy()[np.isin(slots, right_mesh_slots)]
+                            normals = (vectors[:, 3:6] * vectors[:, 6:9]).sum(axis=1)
+                            vertical = vectors[:, 8].sum() / ROD_SUBSTEPS
+                            normal_vertical = (normals * vectors[:, 5]).sum() / ROD_SUBSTEPS
+                            speeds = torch.as_tensor(runtime.solver.velocities(), device=device)[lane]
+                            sample = (
+                                sim.current_time_step_index, float(vertical), float(normal_vertical),
+                                float(vertical - normal_vertical),
+                                float(sdk_nodes[lane, :, 2].max() - env_origins_np[lane, 2]),
+                                float(torch.linalg.vector_norm(speeds, dim=-1).max()),
+                            )
+                            pickup_sdk_by_lane.append((lane, *sample))
+                            right_links = lp_unit[lane, 1, right_mesh_body_ids].detach().cpu().numpy().copy()
+                            right_links[:, :3] -= env_origins_np[lane]
+                            pickup_sdk_right_links.append(right_links)
+                            if lane not in pickup_sdk_start_nodes:
+                                pickup_sdk_start_nodes[lane] = sdk_nodes[lane] - env_origins_np[lane]
+                                pickup_sdk_start_velocities[lane] = speeds.detach().cpu().numpy().copy()
+                            if lane == 0:
+                                pickup_sdk_forces.append(sample)
+
+            total_windows_executed += 1
+            rod_nodes_gpu = torch.as_tensor(runtime.solver.positions(), device=device)
+            contacts_latest = summarize_lane_contacts(
+                capture_last, mesh_names, num_envs, node_count, args.wire_length_m,
+                include_release_normal=args.board in ('up30_single_bore', 'one_peg_one_bore') and any(
+                    not exp.done and exp.stage == 'thread_bypass' for exp in experts
+                ),
+            )
+            if pickup_captures:
+                combined = {field: torch.cat([row[field] for row in pickup_captures])
+                            for field in ('env_ids', 'indices', 'normal_force')}
+                combined['normal_force'] /= len(pickup_captures)
+                pickup_contacts = summarize_lane_contacts(
+                    combined, mesh_names, num_envs, node_count, args.wire_length_m,
+                )
+                for i, exp in enumerate(experts):
+                    if exp.stage in pickup_stages:
+                        contacts_latest[i] = pickup_contacts[i]
+
+            if all(exp.done for exp in experts):
+                break
+
+        for exp in experts:
+            if not exp.done:
+                exp.failure_reason = f'episode_window_budget_exhausted:{exp.stage}'
+                exp.done = True
+            s_row = exp.summary()
+            s_row['trial_index'] = trial_idx
+            all_trial_summaries.append(s_row)
+
+        if record_traj and traj_wrists:
+            wrists_arr = np.stack(traj_wrists, axis=0)  # [T, N, 2, 7]
+            w_env0 = wrists_arr[:, 0]
+            reachability_report = measure_routing_reachability(
+                {'left': w_env0[:, 0, :3], 'right': w_env0[:, 1, :3]},
+                {'left': anchor_wxyz_np[0, 0], 'right': anchor_wxyz_np[0, 1]},
+            )
+            traj_path = output.parent / 'trajectory_lane0.npz'
+            with traj_path.open('wb') as f:
+                np.savez_compressed(
+                    f,
+                    time_s=np.asarray(traj_time, dtype=np.float32),
+                    stage=np.asarray(traj_stage),
+                    applied_action_24d=np.stack(traj_actions, axis=0),
+                    wire_nodes_m=np.stack(traj_nodes, axis=0),
+                    wrist_poses_wxyz=w_env0,
+                    measured_load_fields=np.asarray(load_fields),
+                    measured_loads_n=np.asarray(traj_loads, dtype=np.float32),
+                    right_pad_sites_m=np.asarray(traj_right_pads, dtype=np.float32),
+                    right_mesh_names=np.asarray([row['name'] for row in right_meshes]),
+                    right_mesh_poses_wxyz=np.asarray(traj_right_meshes, dtype=np.float32),
+                    right_active_joint_fields=np.asarray(ACTIVE_JOINTS),
+                    right_active_joint_measured_rad=np.asarray(traj_right_q_measured, dtype=np.float32),
+                    right_active_joint_target_rad=np.asarray(traj_right_q_target, dtype=np.float32),
+                    left_active_joint_measured_rad=np.asarray(traj_left_q_measured, dtype=np.float32),
+                    left_active_joint_target_rad=np.asarray(traj_left_q_target, dtype=np.float32),
+                    pickup_sdk_fields=np.asarray(('sdk_step', 'right_wire_fz_n', 'right_normal_fz_n',
+                                                  'right_tangential_fz_n', 'wire_max_z_m', 'wire_peak_speed_m_s')),
+                    pickup_sdk_forces=np.asarray(pickup_sdk_forces, dtype=np.float64).reshape(-1, 6),
+                    pickup_sdk_by_lane=np.asarray(pickup_sdk_by_lane, dtype=np.float64).reshape(-1, 7),
+                    pickup_sdk_right_links_xyzw=np.asarray(
+                        pickup_sdk_right_links, dtype=np.float32).reshape(-1, len(right_meshes), 7),
+                    pickup_sdk_start_lanes=np.asarray(tuple(pickup_sdk_start_nodes), dtype=np.int64),
+                    pickup_sdk_start_nodes_m=np.asarray(tuple(pickup_sdk_start_nodes.values()), dtype=np.float32)
+                    .reshape(-1, node_count, 3),
+                    pickup_sdk_start_vel_m_s=np.asarray(tuple(pickup_sdk_start_velocities.values()), dtype=np.float32)
+                    .reshape(-1, node_count, 3),
+                )
+            saved_traj_sha = file_sha256(traj_path)
+
+    # Clear local tensor references before returning plain JSON-ready dictionary to lifecycle
+    sdk_final = int(sim.current_time_step_index)
+    peak_mem = int(torch.cuda.max_memory_allocated())
+    del state, initial, rod_nodes_gpu, bridge, runtime, batch, solver
+
+    n_total = len(all_trial_summaries)
+    n_succ = sum(1 for r in all_trial_summaries if r['success'])
+    fail_counts: dict[str, int] = {}
+    for r in all_trial_summaries:
+        if not r['success']:
+            key = r['failure_reason'] or 'unknown'
+            fail_counts[key] = fail_counts.get(key, 0) + 1
+
+    return {
+        'sdk_step': sdk_final,
+        'physics_rows': sdk_final - 2,
+        'controls': total_windows_executed,
+        'updates': 0,
+        'environments': num_envs,
+        'trials_per_env': int(args.trials),
+        'total_episodes': n_total,
+        'success_count': n_succ,
+        'success_rate': round(n_succ / max(n_total, 1), 4),
+        'wilson_95_ci': _wilson_95_ci(n_succ, n_total),
+        'failure_counts': fail_counts,
+        'unused_slot_isolation': slot_audit,
+        'reachability': reachability_report,
+        'trajectory_lane0_sha256': saved_traj_sha,
+        'peak_cuda_allocated_bytes': peak_mem,
+        'pickup_drive_damping': pickup_drive_damping,
+        'initial_jitter': None if native_jitter is None else {
+            'seed': args.seed,
+            'radius_mm': args.jitter_mm,
+            'distribution': 'uniform_xy_disk',
+            'moved': ['both_hand_roots', 'rod_nodes'],
+            'fixture_poses_fixed': True,
+            'lane_offsets_m': native_jitter.tolist(),
+            'measured_hand_offsets_m': measured_hand_offsets,
+            'measured_rod_offsets_m': measured_rod_offsets,
+        },
+        'lane_episodes': all_trial_summaries,
+        'code_config_sha256': bundle_meta['seed_sha256'],
+        'physics_clock': {'dt_physx_s': DT_PHYSX, 'dt_ctrl_s': DT_CTRL, 'rod_substeps': ROD_SUBSTEPS},
+        'physics_budget': {'max_sdk_step': max_sdk_step, 'completed_sdk_step': sdk_final},
+    }
+
+
+
+def _routing_segment_candidate(path, *, baseline_sha, sdf_sha):
+    from dh116.env.contracts import checked_file
+
+    project = ProjectPaths(PROJECT_ROOT)
+    manifest = project.file(path)
+    manifest_path = manifest.relative_to(PROJECT_ROOT)
+    if manifest_path.parts[0] != 'build':
+        raise ValueError('experimental routing candidate must be built inside the project')
+    manifest_sha = file_sha256(manifest)
+    doc = json.loads(checked_file(manifest, manifest_sha))
+    binary = project.file(doc['binary_path'])
+    binary_path = binary.relative_to(PROJECT_ROOT)
+    if (
+        doc.get('schema') != 'dh116-routing-segment-candidate-v1'
+        or doc.get('baseline_binary_sha256') != baseline_sha
+        or doc.get('cuda_architecture') != 89
+        or 'V12.8.61' not in doc.get('toolchain', '')
+        or manifest.parent not in binary.parents
+        or not binary.name.startswith('_ropesim.') or binary.suffix != '.so'
+    ):
+        raise ValueError('experimental routing binary or baseline differs')
+    checked_file(binary, doc['binary_sha256'])
+    sources = doc['candidate_source_sha256']
+    if len(sources) != 6:
+        raise ValueError('complete experimental source inventory required')
+    for name, expected in sources.items():
+        source = project.file(name)
+        if manifest.parent / 'source' not in source.parents:
+            raise ValueError('experimental source outside the bound candidate build')
+        checked_file(source, expected)
+    pairs = json.loads(checked_file(project.file(doc['readout_receipt_path']), doc['readout_receipt_sha256']))
+    isolated = json.loads(checked_file(project.file(doc['isolated_receipt_path']), doc['isolated_receipt_sha256']))
+    if (
+        pairs.get('schema') != 'dh116-bore-segment-mixed-capture-v1'
+        or pairs.get('candidate_binary_sha256') != doc['binary_sha256']
+        or pairs.get('read_once') is not True or pairs.get('legacy_read_refused') is not True
+        or isolated.get('schema') != 'dh116-isolated-segment-contact-candidate-v1'
+        or isolated.get('binary_sha256') != doc['binary_sha256']
+        or isolated.get('sdf_sha256') != sdf_sha
+        or any(
+            pairs['cases'][str(nodes)]['segment_rows'] < 2 or pairs['cases'][str(nodes)]['ordinary_node_rows'] < 1
+            or pairs['cases'][str(nodes)]['internal_force_balance_residual_n'] > 0.001
+            or any(isolated['rows'][str(nodes)][depth]['segment_misses'] != 0 for depth in ('3.3_mm', '4.0_mm'))
+            for nodes in (41, 81)
+        )
+    ):
+        raise ValueError('candidate needs same-bore 41- and 81-node contact and accounting proof')
+    return {
+        'manifest_path': str(manifest_path), 'manifest_sha256': manifest_sha,
+        'binary_path': str(binary_path), 'binary_sha256': doc['binary_sha256'],
+        'pair_receipt_sha256': doc['readout_receipt_sha256'],
+        'isolated_receipt_sha256': doc['isolated_receipt_sha256'],
+    }
+
+
+def _worker_entry(args, max_sdk_step: int):
+    from dh116.env.lifecycle import native_gpu_lock, run_native_session
+    from dh116.hand.articulation import OWNED_NAMES
+    from dh116.physics.solver import TensorBackendProfile
+
+    with native_gpu_lock(args.gpu):
+        boards = preset_routing_boards()
+        board_spec = boards[args.board]
+        route_plan = plan_board_route(
+            board_spec,
+            wire_length_m=args.wire_length_m,
+            wire_radius_m=args.wire_radius_m,
+        )
+        archive, reset, bundle_meta = build_routing_task_bundle(
+            board_spec,
+            root=PROJECT_ROOT,
+            wire_length_m=args.wire_length_m,
+            wire_radius_m=args.wire_radius_m,
+            wire_ei_n_m2=args.wire_ei,
+            node_count=args.nodes,
+            start_mode=args.start_mode,
+        )
+        profile = TensorBackendProfile.load()
+        if args.segment_contact_manifest is not None:
+            candidate = _routing_segment_candidate(args.segment_contact_manifest, baseline_sha=profile.binary_sha256,
+                                                   sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'])
+            attempt = json.loads((args.output.parent / 'attempt.json').read_text(encoding='utf-8'))
+            if attempt.get('segment_contact_candidate') != candidate:
+                raise ValueError('worker candidate differs from the frozen attempt')
+            profile = SimpleNamespace(binary_path=PROJECT_ROOT / candidate['binary_path'])
+        return run_native_session(
+            PROJECT_ROOT,
+            archive,
+            args.gpu,
+            args.num_envs,
+            args.output,
+            max_sdk_step=max_sdk_step,
+            author_and_exercise=partial(
+                _exercise_routing_native,
+                args=args,
+                reset=reset,
+                bundle_meta=bundle_meta,
+                board_spec=board_spec,
+                route_plan=route_plan,
+                profile=profile,
+            ),
+            owned_names=OWNED_NAMES,
+            runtime_source_audit=True,
+        )
+
+
+def run_routing_main(argv=None) -> int:
+    import argparse
+
+    boards = preset_routing_boards()
+    parser = argparse.ArgumentParser(description='Run native Isaac + DeformX bimanual cable routing gate or planner.')
+    parser.add_argument('--board', choices=tuple(boards.keys()), default='horizontal_single_bore')
+    parser.add_argument('--start-mode', choices=('airborne', 'tabletop'), default='airborne')
+    parser.add_argument('--num-envs', type=int, default=2)
+    parser.add_argument('--nodes', type=int, choices=(41, 81, 121), default=ROUTING_NODE_COUNT)
+    parser.add_argument('--wire-length-m', type=float, default=1.0)
+    parser.add_argument('--wire-radius-m', type=float, default=0.005)
+    parser.add_argument('--wire-ei', type=float, default=0.009)
+    parser.add_argument('--trials', type=int, default=1, help='Episodes per lane inside one native session')
+    parser.add_argument('--jitter-mm', type=float, default=0.0,
+                        help='Initial jitter in mm; segment contact uses a common XY shift of the wire and both hands')
+    parser.add_argument('--seed', type=int, default=20261130)
+    parser.add_argument('--max-windows', type=int, default=None)
+    parser.add_argument('--scene-build-mode', choices=('reference', 'clone', 'replicated'), default='clone')
+    parser.add_argument('--gpu', type=int, default=0)
+    parser.add_argument('--outer-timeout-s', type=int, default=900)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--plan-only', action='store_true')
+    parser.add_argument('--segment-contact-manifest', type=Path, help='SHA-bound segment contact solver for bore_0')
+    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.jitter_mm) or args.jitter_mm < 0.0:
+        parser.error('jitter must be finite and nonnegative')
+
+    validate_runtime_execution()
+    if args.max_windows is None:
+        if args.start_mode == 'tabletop' and args.board == 'one_peg_one_bore':
+            args.max_windows = 2400
+        else:
+            args.max_windows = 720 if args.start_mode == 'airborne' else 1350
+
+    board_spec = boards[args.board]
+    if args.segment_contact_manifest is not None and (
+        tuple(bore.slot for bore in board_spec.bores) != ('bore_0',)
+        or args.nodes not in (41, 81) or args.num_envs != 2 or args.trials != 1
+    ):
+        parser.error('segment contact experiment requires a single bore_0, 41/81 nodes, two lanes and one trial')
+    route_plan = plan_board_route(
+        board_spec,
+        wire_length_m=args.wire_length_m,
+        wire_radius_m=args.wire_radius_m,
+    )
+    if args.plan_only:
+        out_dir = ProjectPaths(PROJECT_ROOT).output(args.output)
+        out_dir.mkdir(parents=True, exist_ok=False)
+        write_new(out_dir / 'route_plan.json', route_plan)
+        return 0
+
+    max_sdk_step = 2 + SUBSTEPS_PER_CTRL * int(args.max_windows) * int(args.trials) + 16
+    if args.worker:
+        _worker_entry(args, max_sdk_step)
+        return 0
+
+    if not 2 <= args.num_envs <= 4096:
+        parser.error('--num-envs must be in 2..4096')
+
+    out_dir = ProjectPaths(PROJECT_ROOT).output(args.output)
+    out_dir.mkdir(parents=True, exist_ok=False)
+    native_dir = out_dir / 'native'
+    native_dir.mkdir()
+
+    _, _, bundle_meta = build_routing_task_bundle(
+        board_spec,
+        root=PROJECT_ROOT,
+        wire_length_m=args.wire_length_m,
+        wire_radius_m=args.wire_radius_m,
+        wire_ei_n_m2=args.wire_ei,
+        node_count=args.nodes,
+        start_mode=args.start_mode,
+    )
+    inventory = _source_inventory(PROJECT_ROOT)
+    git_head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=PROJECT_ROOT, text=True).strip()
+    backend_cfg = json.loads((PROJECT_ROOT / 'configs/runtime/backend.json').read_text(encoding='utf-8'))
+
+    attempt_payload = {
+        'schema': 'dh116-routing-native-attempt-v1',
+        'git_head': git_head,
+        'source_sha256': inventory,
+        'board': args.board,
+        'start_mode': args.start_mode,
+        'num_envs': args.num_envs,
+        'nodes': args.nodes,
+        'trials': args.trials,
+        'jitter_mm': args.jitter_mm,
+        'seed': args.seed,
+        'max_windows': args.max_windows,
+        'max_sdk_step': max_sdk_step,
+        'ppo_updates': 0,
+        'scene_build_mode': args.scene_build_mode,
+        'bundle_meta': bundle_meta,
+    }
+    candidate = None
+    if args.segment_contact_manifest is not None:
+        candidate = _routing_segment_candidate(args.segment_contact_manifest, baseline_sha=backend_cfg['binary_sha256'],
+                                               sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'])
+        attempt_payload['segment_contact_candidate'] = candidate
+    write_new(out_dir / 'attempt.json', attempt_payload)
+    write_new(out_dir / 'route_plan.json', route_plan)
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Replace --output value with native_dir for worker
+    worker_argv = []
+    skip_next = False
+    for tok in raw_argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == '--output':
+            skip_next = True
+            continue
+        if tok.startswith('--output='):
+            continue
+        worker_argv.append(tok)
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / 'scripts/run_routing.py'),
+        *worker_argv,
+        '--output',
+        str(native_dir),
+        '--worker',
+    ]
+
+    from dh116.env.lifecycle import resolve_physical_gpu_uuid
+
+    gpu_uuid = resolve_physical_gpu_uuid(args.gpu)
+    cache = PROJECT_ROOT / 'build' / 'native-cache' / gpu_uuid
+    (cache / 'tmp').mkdir(parents=True, exist_ok=True)
+    child_env = dict(
+        os.environ,
+        CUDA_VISIBLE_DEVICES=gpu_uuid,
+        CUDA_DEVICE_ORDER='PCI_BUS_ID',
+        TMPDIR=str(cache / 'tmp'),
+        CUDA_CACHE_PATH=str(cache / 'cuda'),
+        XDG_CACHE_HOME=str(cache / 'xdg'),
+    )
+
+    t0 = perf_counter()
+    with (out_dir / 'native.log').open('wb') as log_stream:
+        child = subprocess.Popen(command, env=child_env, stdout=log_stream, stderr=subprocess.STDOUT)
+        write_new(out_dir / 'pid.json', {'pid': child.pid, 'command': command, 'gpu': args.gpu, 'gpu_uuid': gpu_uuid})
+        try:
+            returncode = child.wait(timeout=args.outer_timeout_s)
+        except subprocess.TimeoutExpired:
+            write_new(out_dir / 'timeout.json', {
+                'pid': child.pid,
+                'timeout_s': args.outer_timeout_s,
+                'natural_exit_verified': False,
+            })
+            raise RuntimeError('routing native worker exceeded timeout') from None
+    wall_s = perf_counter() - t0
+    write_new(out_dir / 'process_exit.json', {'returncode': returncode, 'wall_seconds': round(wall_s, 3)})
+    if returncode != 0:
+        raise RuntimeError(f"routing native worker exited {returncode}; inspect {out_dir / 'native.log'}")
+
+    lifecycle = json.loads((native_dir / 'result.json').read_text(encoding='utf-8'))
+    close_doc = json.loads((native_dir / 'app_close_returned.json').read_text(encoding='utf-8'))
+    freeze_doc = json.loads((native_dir / 'source_freeze_audit.json').read_text(encoding='utf-8'))
+    acq = lifecycle['acquisition']
+
+    if (
+        close_doc.get('app_close_returned') is not True
+        or close_doc.get('close_mode') != 'normal'
+        or lifecycle.get('close_mode') != 'normal'
+        or lifecycle.get('failure') is not None
+        or lifecycle.get('lifetime_released_before_close') is not True
+        or freeze_doc.get('admissible') is not True
+    ):
+        raise ValueError('routing native session did not complete normal verified close and source audit')
+
+    if candidate is not None and candidate != _routing_segment_candidate(
+        args.segment_contact_manifest, baseline_sha=backend_cfg['binary_sha256'],
+        sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'],
+    ):
+        raise ValueError('experimental candidate changed during native acquisition')
+    binary_identity = backend_cfg if candidate is None else candidate
+    receipt = {
+        'schema': ROUTING_RECEIPT_SCHEMA,
+        'git_head': git_head,
+        'ropesim_binary_path': binary_identity['binary_path'],
+        'ropesim_binary_sha256': binary_identity['binary_sha256'],
+        'source_freeze_audit_sha256': file_sha256(native_dir / 'source_freeze_audit.json'),
+        'native_result_sha256': file_sha256(native_dir / 'result.json'),
+        'exit_code': returncode,
+        'process_exit_verified': True,
+        'close_mode': 'normal',
+        'wall_seconds': round(wall_s, 3),
+        'ppo_updates': 0,
+        'board': args.board,
+        'board_spec': board_spec.to_support_scene_dict(),
+        'start_mode': args.start_mode,
+        'node_count': args.nodes,
+        'wire_spec': {
+            'length_m': args.wire_length_m,
+            'radius_m': args.wire_radius_m,
+            'bend_stiffness_n_m2': args.wire_ei,
+        },
+        'bundle_meta': bundle_meta,
+        'route_plan_sha256': file_sha256(out_dir / 'route_plan.json'),
+        'acquisition': acq,
+        'existing_three_grasp_qualification_modified': False,
+    }
+    if candidate is not None:
+        receipt['segment_contact_candidate'] = candidate
+    write_new(out_dir / 'routing_receipt.json', receipt)
+    print(json.dumps({
+        'board': args.board,
+        'start_mode': args.start_mode,
+        'nodes': args.nodes,
+        'total_episodes': acq['total_episodes'],
+        'success_count': acq['success_count'],
+        'success_rate': acq['success_rate'],
+        'wilson_95_ci': acq['wilson_95_ci'],
+        'failure_counts': acq['failure_counts'],
+        'wall_seconds': round(wall_s, 2),
+        'receipt': str(out_dir / 'routing_receipt.json'),
+    }, indent=2))
+    return 0

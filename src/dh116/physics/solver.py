@@ -276,6 +276,24 @@ def flat_cuda_pair_capture(raw, *, n, vertices, meshes, substeps, device, expect
     if not tenso_pair_captu__torch.allclose(nodes, raw['node_forces_gpu'].double(), atol=0.0003, rtol=5e-05) or not tenso_pair_captu__torch.allclose(wrench, raw['mesh_wrenches_gpu'].double(), atol=0.0003, rtol=5e-05):
         raise ValueError('flat pair native totals differ')
     return dict(counts=counts, env_ids=env_id, indices=pair, vectors=val, normal_force=nf, node_forces=nodes, mesh_wrenches=wrench, pair_lane_meta=meta.clone(), pair_owner_time_s=expected_owner_time_s)
+
+def segment_flat_cuda_pair_capture(raw, *, segment_mesh_id, **layout):
+    """Validate the opt-in segment ledger through the shared force and ownership audit."""
+    if raw.get('schema') != 'dh116.sdf_pair_segment_cuda.v1' or raw.get('segment_mesh_id') != segment_mesh_id:
+        raise ValueError('experimental capture segment mesh or schema differs')
+    packet = flat_cuda_pair_capture(dict(raw, schema='dh116.sdf_pair_flat_cuda.v1'), **layout)
+    native = raw.get('native_normal_force_gpu')
+    measured = packet['normal_force']
+    torch = tenso_pair_captu__torch
+    if (not isinstance(native, torch.Tensor) or native.shape != measured.shape
+            or native.device != measured.device or native.dtype != torch.float32
+            or not bool((torch.isfinite(native) & (native >= 0)).all())):
+        raise ValueError('segment capture needs one finite nonnegative native normal force per row')
+    segment_rows = packet['indices'][:, 2] == segment_mesh_id
+    packet['normal_force'] = torch.where(segment_rows, native.double(), measured)
+    return packet
+
+
 import torch as tenso_rod_owner__torch
 
 def verify_source(root=nativ_build__ROOT):
@@ -380,7 +398,8 @@ from dh116.env.contracts import runti_io__digest as digest
 
 class TensorRodOwner:
 
-    def __init__(self, solver, *, run_uuid, physics_step, episodes, mesh_names, solver_substeps=12, device='cuda:0'):
+    def __init__(self, solver, *, run_uuid, physics_step, episodes, mesh_names, solver_substeps=12,
+                 device='cuda:0', expected_vertices=41, segment_mesh_id=None):
         n = solver.num_envs
         if not 2 <= n <= 4096 or solver.last_error != 0 or len(episodes) != n or (len(set(episodes)) != n) or (len(set(mesh_names)) != len(mesh_names)) or (solver_substeps != 12) or (type(physics_step) is not int) or (physics_step < 0):
             raise ValueError('complete healthy source-owned shared solver required')
@@ -388,6 +407,12 @@ class TensorRodOwner:
         self.run_uuid = run_uuid
         self.physics_step = physics_step
         self.mesh_names = tuple(mesh_names)
+        if segment_mesh_id is not None and (
+            type(segment_mesh_id) is not int or not 0 <= segment_mesh_id < len(self.mesh_names)
+            or not self.mesh_names[segment_mesh_id].startswith('bore_')
+        ):
+            raise ValueError('experimental routing capture requires a bore mesh slot')
+        self._segment_mesh_id = segment_mesh_id
         self.episodes = tuple(episodes)
         self.substeps = solver_substeps
         self.resets = [1] * n
@@ -395,7 +420,8 @@ class TensorRodOwner:
         self._time = float(solver.time)
         self.device = tenso_rod_owner__torch.device(device)
         self._initial = tenso_rod_owner__torch.as_tensor(solver.positions(), device=device).detach().clone()
-        if self._initial.shape != (n, 41, 3) or not bool(tenso_rod_owner__torch.isfinite(self._initial).all()):
+        self.expected_vertices = int(expected_vertices)
+        if self._initial.shape != (n, self.expected_vertices, 3) or not bool(tenso_rod_owner__torch.isfinite(self._initial).all()):
             raise ValueError('actual complete free-rod initial nodes required')
         self._failed = False
         self._consumed = True
@@ -423,11 +449,14 @@ class TensorRodOwner:
             new = float(self.solver.time)
             if self.solver.last_error != 0 or not tenso_rod_owner__solver_clock_matches(old, new, steps=1):
                 raise ValueError('actual shared CUDA solver clock failed')
-            packet = tenso_rod_owner__flat_cuda_pair_capture(
-                self.solver.contact_pair_samples_flat_cuda_v1(), n=self.solver.num_envs, vertices=41,
-                meshes=len(self.mesh_names), substeps=self.substeps, device=self.device,
-                expected_owner_time_s=new, strict_audit=self.strict_audit,
-            )
+            layout = dict(n=self.solver.num_envs, vertices=self.expected_vertices, meshes=len(self.mesh_names),
+                          substeps=self.substeps, device=self.device, expected_owner_time_s=new,
+                          strict_audit=self.strict_audit)
+            if self._segment_mesh_id is None:
+                packet = tenso_rod_owner__flat_cuda_pair_capture(self.solver.contact_pair_samples_flat_cuda_v1(), **layout)
+            else:
+                raw = self.solver.contact_pair_samples_flat_cuda_v1(segment_aware=True)
+                packet = segment_flat_cuda_pair_capture(raw, segment_mesh_id=self._segment_mesh_id, **layout)
             if self.strict_audit:
                 residual = packet['node_forces'].sum(1) + packet['mesh_wrenches'][..., :3].sum(1)
                 if bool((residual.norm(dim=-1) > 0.001).any()):

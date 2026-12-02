@@ -151,7 +151,8 @@ def prepare_regex_task(sim, owners, trace, project, prepared, archive, lanes, se
     else:
         seed = _seed(archive.scene_inputs['authored_seed'])
         rod_nodes = regex_task_setup__np.array(archive.scene_inputs['authored_rod_nodes'], dtype=regex_task_setup__np.float64, copy=True)
-    if rod_nodes.shape != (41, 3) or not regex_task_setup__np.isfinite(rod_nodes).all():
+    expected_nodes = int(getattr(args, 'expected_rod_nodes', 41))
+    if rod_nodes.shape != (expected_nodes, 3) or not regex_task_setup__np.isfinite(rod_nodes).all():
         raise ValueError('all 41 original finite material rod nodes required')
     original_seed_sha = seed['sha256']
     height_proof = None
@@ -161,6 +162,7 @@ def prepare_regex_task(sim, owners, trace, project, prepared, archive, lanes, se
             raise ValueError('explicit height delta and evidence SHA required')
         (effective_seed, height_proof) = derive_height_seed(seed, grasp=archive.style, **seed_height)
     effort = float(prepared['candidate_physics']['hand']['active_effort_limit_nm'])
+    active_stiffness = float(prepared['candidate_physics']['hand'].get('active_stiffness', 10.0))
     if not regex_task_setup__math.isfinite(effort) or effort <= 0:
         raise ValueError('original explicit positive candidate effort limit required')
     batch = owners.keep('regex_batch', _regex_task_setup_import__spawn_regex_articulations(
@@ -190,6 +192,7 @@ def prepare_regex_task(sim, owners, trace, project, prepared, archive, lanes, se
     speed_readback = assets.velocity_limits_readback(
         batch.hands, instances=len(lanes),
         passive_limit=getattr(args, 'passive_velocity_limit_rad_s', assets.PASSIVE_VELOCITY_MIN_RAD_S),
+        mount_contract=getattr(args, 'mount_contract', None),
     )
     metadata['seconds']['bind'] = scene_build__time.perf_counter() - started
     metadata['counts']['bind'] = 1
@@ -206,7 +209,7 @@ def prepare_regex_task(sim, owners, trace, project, prepared, archive, lanes, se
         raise ValueError('one SDK reset with exactly two initialization ticks required')
     initial = _seed_tensors(batch, effective_seed, origins)
     started = scene_build__time.perf_counter()
-    initial.update(restore_regex_seed(sim, batch, initial, active_effort_limit_nm=effort))
+    initial.update(restore_regex_seed(sim, batch, initial, active_effort_limit_nm=effort, active_stiffness=active_stiffness))
     metadata['seconds']['restore'] = scene_build__time.perf_counter() - started
     metadata['counts']['restore'] = 1
     bindings = _actual_bindings(batch, archive.mesh_plan['bindings'])
@@ -223,7 +226,7 @@ def read_cached_side(owner, env_ids=None, *, reader):
         raise ValueError('cached readback reader belongs to a different owner')
     return reader.read(env_ids)
 
-def restore_regex_seed(sim, batch, initial, *, env_ids=None, active_effort_limit_nm):
+def restore_regex_seed(sim, batch, initial, *, env_ids=None, active_effort_limit_nm, active_stiffness=10.0):
     """Zero-step original state restore; peers keep targets and both composers.
 
     initial is the prepare_regex_task tensor packet. Public IDs are its stable
@@ -243,7 +246,7 @@ def restore_regex_seed(sim, batch, initial, *, env_ids=None, active_effort_limit
         batch.sides[side].rows(ids)
     before = sim.current_time_step_index
     for (index, side) in enumerate(regex_task_setup__SIDES):
-        batch.sides[side].reset(env_ids=ids, root_pose_wxyz=initial['seed_root_pose_w'].index_select(0, ids)[:, index], joint_pos=initial['seed_q'].index_select(0, ids)[:, index], joint_vel=initial['seed_qd'].index_select(0, ids)[:, index], active_effort_limit_nm=active_effort_limit_nm)
+        batch.sides[side].reset(env_ids=ids, root_pose_wxyz=initial['seed_root_pose_w'].index_select(0, ids)[:, index], joint_pos=initial['seed_q'].index_select(0, ids)[:, index], joint_vel=initial['seed_qd'].index_select(0, ids)[:, index], active_effort_limit_nm=active_effort_limit_nm, active_stiffness=active_stiffness)
     batch.invalidate_readback(reason='original zero-step selected Reset state writes')
     sim.physics_sim_view.update_articulations_kinematic()
     batch.update(DT)
@@ -339,12 +342,17 @@ def _finish_original_scene(stage, scene, prepared, support_scene, measure):
     if measure('inspect_source', assets.inspect_source_stage, stage, scoped)['original_colliders'] != 34:
         raise ValueError('all 34 original material-bound colliders per lane required')
     if support_scene is not None:
-        support = regex_task_setup__deepcopy(support_scene)
-        for box in support['supports']:
-            box['center_m'] = (regex_artic__np.asarray(box['center_m']) + origin).tolist()
-        paths = measure('supports', assets.scene_suppo__author_end_supports, stage, scene['prefix'], support)
-        material = prepared['candidate_physics']['table']
-        measure('support_material', assets._bind_support_material, stage, scene['prefix'], paths, material['mu_s'], material['mu_k'])
+        if support_scene.get('version') == 'dh116-routing-fixtures-v1':
+            from dh116.env.routing import author_routing_fixtures_usd
+            material = prepared['candidate_physics']['table']
+            measure('routing_fixtures', author_routing_fixtures_usd, stage, scene['prefix'], support_scene, origin, material)
+        else:
+            support = regex_task_setup__deepcopy(support_scene)
+            for box in support['supports']:
+                box['center_m'] = (regex_artic__np.asarray(box['center_m']) + origin).tolist()
+            paths = measure('supports', assets.scene_suppo__author_end_supports, stage, scene['prefix'], support)
+            material = prepared['candidate_physics']['table']
+            measure('support_material', assets._bind_support_material, stage, scene['prefix'], paths, material['mu_s'], material['mu_k'])
 
 
 def spawn_regex_articulations(sim, args, original_layout, sources, env_origins, *, env_ids=None, env_root='/World/envs', build_mode=None, prepared=None, support_scene=None):
@@ -438,8 +446,11 @@ def spawn_regex_articulations(sim, args, original_layout, sources, env_origins, 
                         translations[f'{prefix}/{side}Hand'] = _to_tuple(tuple(pose[:3]))
                     translations[prefix + '/Table'] = regex_artic__np.asarray(original_layout['table_center']) + origin
                     if support_scene is not None:
-                        for support in support_scene['supports']:
-                            translations[prefix + '/EndSupports/' + support['name']] = regex_artic__np.asarray(support['center_m']) + origin
+                        if support_scene.get('version') == 'dh116-routing-fixtures-v1':
+                            translations[prefix + '/RoutingFixtures'] = origin
+                        else:
+                            for support in support_scene['supports']:
+                                translations[prefix + '/EndSupports/' + support['name']] = regex_artic__np.asarray(support['center_m']) + origin
                 for path, translation in translations.items():
                     spec = Sdf.CreatePrimInLayer(layer, path)
                     attr = spec.attributes.get('xformOp:translate')
@@ -610,7 +621,7 @@ class RegexArticulationSide:
         method = native.add_forces_and_torques if add else native.set_forces_and_torques
         method(**values, body_ids=body_ids, env_ids=rows, is_global=is_global)
 
-    def reset(self, *, env_ids, root_pose_wxyz, joint_pos, joint_vel, active_effort_limit_nm):
+    def reset(self, *, env_ids, root_pose_wxyz, joint_pos, joint_vel, active_effort_limit_nm, active_stiffness=10.0):
         """Restore selected original hand rows without stepping or global write.
 
         Full 17-DOF inputs must retain all eleven authored finger q/qd values and
@@ -630,9 +641,9 @@ class RegexArticulationSide:
         hand.write_root_pose_to_sim(pose, env_ids=rows)
         hand.write_root_velocity_to_sim(q.new_zeros((len(rows), 6)), env_ids=rows)
         hand.set_joint_position_target(q, env_ids=rows)
-        stiffness = q.new_full((len(rows), len(self.active_ids)), 10.0)
+        stiffness = q.new_full((len(rows), len(self.active_ids)), float(active_stiffness))
         hand.write_joint_stiffness_to_sim(stiffness, joint_ids=self.active_ids, env_ids=rows)
-        hand.actuators['active'].stiffness[rows] = 10.0
+        hand.actuators['active'].stiffness[rows] = float(active_stiffness)
         hand.set_joint_velocity_target(regex_artic__torch.zeros_like(q), env_ids=rows)
         hand.set_joint_effort_target(regex_artic__torch.zeros_like(q), env_ids=rows)
         limits = q.new_full((len(rows), len(self.active_ids)), active_effort_limit_nm)

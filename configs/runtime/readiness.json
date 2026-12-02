@@ -2532,5 +2532,351 @@
     "power_native_backend": "cuda_cabi",
     "power_native_natural_exit_verified": true,
     "power_native_probe_sha256": "87e8615f59a0cea4bda8239bb395c3fe132b301c9b491e4428bc85da65f35108"
+  },
+  "routing_native_r11": {
+    "scope": "native scripted routing separate from historical three-grasp qualification",
+    "git_head": "4087d422abc97e37b1f51997b2d5b6d40efc9260",
+    "routing_source_sha256": "d2ccd86fec34a521b8d8c0cf5f89a60bd5e749e3430cc3947f3e968c1590d6ff",
+    "ropesim_binary_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+    "wire": {
+      "nodes": 81,
+      "length_m": 1.0,
+      "radius_m": 0.005,
+      "bend_stiffness_n_m2": 0.009
+    },
+    "physics_hz": 480,
+    "control_hz": 60,
+    "ppo_updates": 0,
+    "qualification_gate": {
+      "minimum_extension_mm": 26,
+      "minimum_hold_s": 0.5,
+      "maximum_480hz_segment_penetration_mm": 0.15,
+      "required_successes": 23,
+      "episodes": 30
+    },
+    "p1_archived_single_bore": [
+      {
+        "path": "runs/routing-p1-gate/horiz-airborne-n41-segment-axial-release-r22/routing_receipt.json",
+        "sha256": "3d247387ac6ec90c85ead6f5871ac156881a269d98ffbc2855b83f1354dcd33f",
+        "board": "horizontal_single_bore",
+        "start_mode": "airborne",
+        "node_count": 41,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.0132
+      },
+      {
+        "path": "runs/routing-p1-gate/horiz-airborne-n81-segment-axial-release-r22/routing_receipt.json",
+        "sha256": "f0d5b6fefc40e445e96dd949299500f00f949b9f820c1e984575926ab01f6fe8",
+        "board": "horizontal_single_bore",
+        "start_mode": "airborne",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1033
+      },
+      {
+        "path": "runs/routing-p1-gate/horiz-tabletop-n41-agy-r3-r77/routing_receipt.json",
+        "sha256": "4399cb00e52ae19c6691f2633c0a4fe6eb62c9e7e23cdc2595e1fb5828b84138",
+        "board": "horizontal_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 41,
+        "successes": 0,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.0
+      },
+      {
+        "path": "runs/routing-p1-gate/horiz-tabletop-n81-agy-r3-r77/routing_receipt.json",
+        "sha256": "e90b786a6b3cb9e029b9fc3f6c2f23f3eecadb601fe70641b7f008746c0e2df8",
+        "board": "horizontal_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1101
+      }
+    ],
+    "p2_r11_regressions": [
+      {
+        "path": "runs/routing-p2-single-bore/horizontal_single_bore-tabletop-n81-agy-r11-regression-r01/routing_receipt.json",
+        "sha256": "07fce81916b84cc7ba3f22d2741b95bf39f4fc3d02a317304fdb5da466743fb4",
+        "board": "horizontal_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1
+      },
+      {
+        "path": "runs/routing-p2-single-bore/up30_single_bore-tabletop-n81-agy-r11-regression-r01/routing_receipt.json",
+        "sha256": "f6f730440580f29a9fcdb89d4ec504b27f4972973dc299ca68614314efbd292d",
+        "board": "up30_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.0235
+      }
+    ],
+    "p2_archived_tilt_and_boundary": [
+      {
+        "path": "runs/routing-p2-single-bore/up15-tabletop-n81-agy-r4-r03/routing_receipt.json",
+        "sha256": "a6bfab84720891c1e4cfb4514284cbf9711cc2a93895f2a7bcb31d7fe2a64d7b",
+        "board": "up15_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1365
+      },
+      {
+        "path": "runs/routing-p2-single-bore/outward15-tabletop-n81-agy-r4-r03/routing_receipt.json",
+        "sha256": "df13a13d6907a3aba148f272b59d983f619ca5e1c1065087d143aea08e81bae6",
+        "board": "outward15_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 2,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1162
+      },
+      {
+        "path": "runs/routing-p2-single-bore/up45-tabletop-n81-agy-r4-r01/routing_receipt.json",
+        "sha256": "fb69126840ba3edcb6a89643b42b024dd5f46e3d2db7e046af8dfdc458a5b0fd",
+        "board": "up45_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 0,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.0324
+      },
+      {
+        "path": "runs/routing-p2-single-bore/down15-tabletop-n81-agy-r4-r01/routing_receipt.json",
+        "sha256": "024916b7015777f43f708af6f2fe66c71c1d2a3223bb21f39492e7aa7a9fc683",
+        "board": "down15_single_bore",
+        "start_mode": "tabletop",
+        "node_count": 81,
+        "successes": 0,
+        "episodes": 2,
+        "peak_480hz_segment_penetration_mm": 0.1014
+      }
+    ],
+    "p3": {
+      "nominal_and_directed": [
+        {
+          "path": "runs/routing-p3-eval/agy-r11-verify/nominal-r02/routing_receipt.json",
+          "sha256": "81c7f7bdc4244e118bbf3b5e78fb71acb8450c4360c3d4b907ce6c59a1c19a96",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0962
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-verify/positive-y-seed-2026120207-r02/routing_receipt.json",
+          "sha256": "e1c27fe0a8993efd0db9f9295dab02b7f6707f9c5eadb7483d30f42c716942cf",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.077
+        }
+      ],
+      "formal_result": {
+        "path": "runs/routing-p3-eval/agy-r11-jitter-formal/result.json",
+        "sha256": "bc37d58c7e27cc23d748a52cd5f92a26377cca69aac23f98f2b70636585869c1"
+      },
+      "jitter": {
+        "distribution": "uniform_xy_disk",
+        "radius_mm": 2.0,
+        "fixture_poses_fixed": true,
+        "paired_r10_seeds": "2026120203 through 2026120217",
+        "planned_cuda_gpus": [
+          0,
+          2
+        ]
+      },
+      "formal_metrics": {
+        "board": "one_peg_one_bore",
+        "start_mode": "tabletop",
+        "nodes": 81,
+        "episodes": 30,
+        "successes": 26,
+        "success_rate": 0.8666666666666667,
+        "wilson_95_ci": [
+          0.703186733179637,
+          0.9469034451594526
+        ],
+        "passed": true,
+        "minimum_successes": 23,
+        "paired_r10_seeds": "2026120203 through 2026120217",
+        "successful_hold_min_s": 0.5,
+        "successful_hold_max_s": 0.5,
+        "failure_counts": {
+          "right_jaws_loaded_during_bypass_release": 4
+        },
+        "failure_stages": {
+          "thread_bypass": 4
+        },
+        "successful_pull_average_mm": 37.55257692307693,
+        "successful_pull_min_mm": 34.026,
+        "peak_penetration_mm_all_trials": 0.0967,
+        "peak_penetration_mm_successes": 0.0967,
+        "total_native_seconds": 6415.554999999999
+      },
+      "formal_native_receipts": [
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_01/routing_receipt.json",
+          "sha256": "9924b41ecaa4a8a9c63224fbbf5f5a667151d1ae07672977a21ff17e87edce2f",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0794
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_02/routing_receipt.json",
+          "sha256": "f5744b75c24e594f87b3a9e4364fb76f5752d296c8f7c6e105dbd860b3e25bd1",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0949
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_03/routing_receipt.json",
+          "sha256": "05dff413cb42c3921c90035b698599edca93aa2c549562205e21f602627e09e9",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0816
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_04/routing_receipt.json",
+          "sha256": "f09777b3e024567242a72d17c84c6f7a2c7672d4ee39bb70e28b529976cc1aa0",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0761
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_05/routing_receipt.json",
+          "sha256": "fa1e763bb92e565a00516c81e858dd7451f283b3eafbd6380d726761eb2dfb61",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0846
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_06/routing_receipt.json",
+          "sha256": "45de58830f7d98fc4e80415c7f0b2d50fc7708e7d9548f25194bdf4957be0c44",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0815
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_07/routing_receipt.json",
+          "sha256": "9ea01b8598a8cbc046aa787ee6a07bc3689ca72b8c00810f2a8fab06e49d1e98",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0801
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_08/routing_receipt.json",
+          "sha256": "e723a29771fcf0192f46a9a49c483a9350ccfb0804310980e65bff0a3ca11969",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 1,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0729
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_09/routing_receipt.json",
+          "sha256": "9daa6a192067f3f21688b8a2924effa9bdabdd609feaf369e7701f8881cd71f3",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0761
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_10/routing_receipt.json",
+          "sha256": "e81cefd8e1ca9820f9b1ad284f30e3fb22e239de11cdc99cb44c8464470fc78a",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 1,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0725
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_11/routing_receipt.json",
+          "sha256": "5d202b346feb990e0d7cf7a1c478b9d9cff1313230047a081a0d8cebcaaa2532",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0776
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_12/routing_receipt.json",
+          "sha256": "2f40489b063888264d72b8a3b571697c09944d402dc08a9c810f90fd5d7ead44",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0967
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_13/routing_receipt.json",
+          "sha256": "5c9bd68cee803b5fdd6a5c6363d77b45adf5f0ed38c728aba9ceb155f88563a8",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 0,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0099
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_14/routing_receipt.json",
+          "sha256": "8f49fe9f802b81eed1929d4eae5722723faa3bbf58859f18265dc0d5d50a2386",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0731
+        },
+        {
+          "path": "runs/routing-p3-eval/agy-r11-jitter-formal/pair_15/routing_receipt.json",
+          "sha256": "7932a6a8b4bf1146c28fc3da0e6d13a256fbf25b3c0804abd441e7faf739bde9",
+          "board": "one_peg_one_bore",
+          "start_mode": "tabletop",
+          "node_count": 81,
+          "successes": 2,
+          "episodes": 2,
+          "peak_480hz_segment_penetration_mm": 0.0961
+        }
+      ]
+    }
   }
 }

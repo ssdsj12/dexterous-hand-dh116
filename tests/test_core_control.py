@@ -565,3 +565,1043 @@ def test_power_palm_acquisition_delays_thumb_and_reopens_only_unseated_hand():
     _, goal = NativeTensorPhysicsRuntime._power_palm_command(runtime, policy, halted, held, anchor)
     torch.testing.assert_close(goal[0, 0], open_goal[0, 0])
     torch.testing.assert_close(goal[0, 1], anchor[0, 1])
+
+@pytest.fixture
+def horizontal_routing_handoff():
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['horizontal_single_bore']
+    bore = board.bores[0].bore
+    center = np.asarray(bore.center_m)
+    forward = bore.frame[:, 1]
+    positions = np.stack((center - 0.5 * forward, center - 0.06 * forward))
+    poses = np.column_stack((positions, np.tile([1.0, 0.0, 0.0, 0.0], (2, 1))))
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='airborne', wire_length_m=1.0,
+        wire_radius_m=0.005, anchor_poses_wxyz=poses,
+        initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+    )
+    pads = {side: dict(base_pos=pos, base_rot=np.eye(3), pocket=pos, thumb=pos, index=pos, palm=pos)
+            for side, pos in zip(('left', 'right'), positions, strict=True)}
+    contacts = dict(fixture_loads_n={}, table_n=0.0, left_total_n=0.75, right_thumb_n=0.0,
+                    right_index_n=0.0, right_thumb_station_m=None, right_index_station_m=None)
+    expert.ledger.set_initial_anchors(0.45, 0.95)
+    wire = center + np.linspace(-0.95, 0.035, 41)[:, None] * forward + 0.001 * bore.frame[:, 0]
+    return expert, bore, pads, contacts, wire
+
+
+@pytest.mark.parametrize('stage', ('thread_bypass', 'thread_receive'))
+def test_routing_handoff_holds_last_left_target_when_crossing_leaves_aperture(stage, horizontal_routing_handoff):
+    import numpy as np
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.ledger.begin_planned_release(kind='bore_exit_handoff:bore_0', sim_time_s=0.0,
+                                        left_force_n=0.75, exposed_m=0.025)
+    expert._enter(stage, 0.0, pads)
+
+    prior_target = expert.step(0.05, wire, pads, contacts)[0][0].copy()
+    assert not np.array_equal(prior_target, pads['left']['base_pos'])
+
+    outside = wire + 0.045 * bore.frame[:, 0]
+    held_target = expert.step(0.10, outside, pads, contacts)[0][0]
+    np.testing.assert_array_equal(held_target, prior_target)
+
+
+
+
+@pytest.mark.parametrize('node_count', [41, 81])
+def test_routing_table_pickup_turns_above_the_wire_before_closing(horizontal_routing_handoff, node_count):
+    import numpy as np
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    flat_wire = np.column_stack((
+        np.full(node_count, 0.430),
+        np.linspace(-0.5, 0.5, node_count),
+        np.full(node_count, expert.table_top_z + expert.wire_radius_m),
+    ))
+    thumb = 1 if node_count == 41 else 0
+    thumb_step = 0.0012 if node_count == 41 else 0.0015
+    expert._enter('pickup_descend', 0.0, pads)
+
+    pre_pos, pre_rot, pre_q = (v.copy() for v in expert.step(1.2, flat_wire, pads, contacts))
+    closing_pos, closing_rot, closing_q = (v.copy() for v in expert.step(2.1, flat_wire, pads, contacts))
+    sliding_wire = flat_wire + np.array([0.025, 0.0, 0.0])
+    at_wire_pos, at_wire_rot, at_wire_q = (v.copy() for v in expert.step(2.75, sliding_wire, pads, contacts))
+    np.testing.assert_allclose(at_wire_pos[1, :2], closing_pos[1, :2])
+    pickup_y_offset = 0.02141920 if node_count == 41 else -0.00445264
+    selected_y = at_wire_pos[1, 1] - pickup_y_offset
+    assert np.min(np.abs(flat_wire[:, 1] - selected_y)) < 1e-12
+    assert pre_pos[1, 2] > closing_pos[1, 2] + 0.040
+    assert closing_pos[1, 2] > at_wire_pos[1, 2]
+    np.testing.assert_allclose(pre_rot[1], closing_rot[1])
+    np.testing.assert_allclose(closing_rot[1], at_wire_rot[1])
+    assert pre_q[1, 2] < closing_q[1, 2] < at_wire_q[1, 2]
+    goal = [0.44546940, 0.03943490, 0.72175590] if node_count == 41 else [0.39708154, 0.02937113, 0.72271918]
+    np.testing.assert_allclose(at_wire_q[1, :3], goal)
+    np.testing.assert_allclose(at_wire_q[1, 3:], 0.026)
+    contacts.update(right_thumb_n=0.55, right_index_n=0.40)
+    _, _, preloaded_q = expert.step(3.0, flat_wire, pads, contacts)
+    thumb_at_lift = preloaded_q[1, thumb]
+    assert thumb_at_lift > at_wire_q[1, thumb]
+    assert expert.stage == 'pickup_descend'
+    expert._enter('pickup_raise_for_power', 3.0, pads)
+    settle_pos, _, settle_q = (v.copy() for v in expert.step(3.10, flat_wire, pads, contacts))
+    np.testing.assert_allclose(settle_pos[1], pads['right']['base_pos'])
+    assert settle_q[1, thumb] == pytest.approx(thumb_at_lift)
+    lifted_pos, _, lifted_q = expert.step(3.50, flat_wire, pads, contacts)
+    lift_m = 0.0015 if node_count == 41 else 0.00912
+    assert lifted_pos[1, 2] == pytest.approx(pads['right']['base_pos'][2] + lift_m)
+    lift_thumb_step = 0.0018 if node_count == 41 else thumb_step
+    assert lifted_q[1, thumb] == pytest.approx(thumb_at_lift + lift_thumb_step)
+    np.testing.assert_allclose(lifted_q[1, 3:], 0.026)
+    raised_wire = flat_wire + np.array([0.0, 0.0, 0.0325])
+    _, _, raised_q = (v.copy() for v in expert.step(4.0, raised_wire, pads, contacts))
+    assert expert.stage == 'airborne_power_wrap'
+    contacts.update(left_total_n=0.0, right_thumb_n=3.5, right_index_n=3.5)
+    _, _, hold_q = (v.copy() for v in expert.step(4.20, raised_wire, pads, contacts))
+    np.testing.assert_array_equal(hold_q[0], raised_q[0])
+    np.testing.assert_array_equal(hold_q[1], raised_q[1])
+    contacts.update(right_thumb_n=0.5, right_index_n=0.5)
+    _, _, grip_q = expert.step(4.25, raised_wire, pads, contacts)
+    assert (grip_q[1, 1:3] > hold_q[1, 1:3]).all()
+
+    index_limit = 0.790 if node_count == 41 else 0.780
+    expert.right_pinch_close_rad[2] = index_limit
+    contacts.update(right_thumb_n=3.5, right_index_n=0.4)
+    _, _, late_q = (v.copy() for v in expert.step(4.80, raised_wire, pads, contacts))
+    assert late_q[1, 2] > index_limit
+    contacts['right_index_n'] = 3.5
+    _, _, settled_q = expert.step(4.82, raised_wire, pads, contacts)
+    np.testing.assert_array_equal(settled_q[1], late_q[1])
+
+
+def test_routing_peg_tabletop_tracks_material_stations_through_xy_shift(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, TABLETOP_PINCH_OFFSET_M, plan_board_route
+
+    _, _, base_pads, base_contacts, _ = horizontal_routing_handoff
+    board = preset_routing_boards()['one_peg_one_bore']
+    wire = np.column_stack((np.full(81, 0.585), np.linspace(-0.5, 0.5, 81), np.full(81, 0.305)))
+
+    def pickup(shift):
+        pads = {side: {k: v + shift if v.shape == (3,) else v.copy() for k, v in hand.items()}
+                for side, hand in base_pads.items()}
+        positions = [pads[side]['base_pos'] for side in ('left', 'right')]
+        poses = np.column_stack((positions, np.tile([1.0, 0.0, 0.0, 0.0], (2, 1))))
+        expert = SingleLaneRoutingExpert(
+            0, board, plan_board_route(board), start_mode='tabletop', wire_length_m=1.0,
+            wire_radius_m=0.005, anchor_poses_wxyz=poses,
+            initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+        )
+        shifted_wire = wire + shift
+        contacts = dict(base_contacts, right_thumb_n=0.6, right_index_n=0.6,
+                        right_thumb_station_m=0.6375, right_index_station_m=0.6375)
+        pickup_targets = expert.step(2.75, shifted_wire, pads, contacts)[0][1].copy()
+        np.testing.assert_allclose(pickup_targets - TABLETOP_PINCH_OFFSET_M[0], shifted_wire[51], atol=1e-12)
+        expert._enter('pickup_raise_for_power', 3.0, pads)
+        expert.step(3.10, shifted_wire, pads, contacts)
+        bowed = shifted_wire.copy()
+        bowed[:, 1] += np.linspace(0.002, 0.007, 81)
+        bowed[:, 2] += np.linspace(0.010, 0.046, 81)
+        standby = expert.step(3.70, bowed, pads, contacts)[0][0].copy()
+        bowed[:, 2] += 0.018
+        expert.step(3.75, bowed, pads, contacts)
+        assert expert.stage == 'airborne_power_wrap'
+        probe = shifted_wire[35] + [0.010, 0.0005, 0.0]
+        probe[2] = 0.38
+        span = bowed[-1] - bowed[0]
+        station = ((probe - bowed[0]) @ span) / (span @ span)
+        assert expert.table_pickup_left_station == pytest.approx(station)
+        return standby
+
+    np.testing.assert_allclose(pickup(np.array([0.0010, 0.0018, 0.0])) - pickup(np.zeros(3)),
+                               [0.0010, 0.0018, 0.0], atol=1e-12)
+
+
+def test_routing_tabletop_handoff_requires_measured_co_lift(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.rl.routing import DT_CTRL, polyline_material_xyz
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.table_pickup_left_station = 0.43
+    wire[:, 2] = expert.table_top_z + 0.04
+    pads['left']['pocket'] = polyline_material_xyz(wire, 0.43, expert.wire_length_m)
+    pads['left']['active_q_rad'] = np.array([1.31, 0.97, 1.00, 1.00, 1.03, 0.98])
+    contacts.update(left_palm_n=0.10, left_loaded_digits=2, left_station_m=0.43,
+                    right_thumb_n=1.2, right_index_n=1.2, right_thumb_station_m=0.70,
+                    table_n=25.4)
+    expert._enter('airborne_power_wrap', 0.0, pads)
+
+    for window in range(1, 85):
+        expert.step(window * DT_CTRL, wire, pads, contacts)
+    assert expert.stage == 'airborne_power_wrap'
+    assert not expert.ledger.planned_release_active
+
+    contacts.update(table_n=0.2, left_total_n=55.0)
+    for window in range(85, 97):
+        expert.step(window * DT_CTRL, wire, pads, contacts)
+    assert expert.stage == 'airborne_power_wrap'
+
+    contacts['left_total_n'] = 0.75
+    for window in range(97, 110):
+        expert.step(window * DT_CTRL, wire, pads, contacts)
+    assert expert.stage == 'dual_handoff_lift'
+    assert not expert.ledger.planned_release_active
+    np.testing.assert_allclose(expert.left_hold_rad, [1.31, 0.974, 1.008, 1.008, 1.038, 0.988])
+
+    start_s = expert.stage_enter_s
+    for window in range(1, 63):
+        expert.step(start_s + window * DT_CTRL, wire, pads, contacts)
+    assert not expert.ledger.planned_release_active
+
+    raised = np.array([0.0, 0.0, 0.069])
+    for side in pads.values():
+        side['base_pos'] = side['base_pos'] + raised
+        side['pocket'] = side['pocket'] + raised
+    contacts.update(right_thumb_n=0.0, right_index_n=0.0, left_loaded_digits=1)
+    for window in range(63, 77):
+        expert.step(start_s + window * DT_CTRL, wire + raised, pads, contacts)
+    assert expert.stage == 'dual_handoff_lift'
+    assert not expert.ledger.planned_release_active
+
+    contacts['left_loaded_digits'] = 2
+    for window in range(77, 88):
+        expert.step(start_s + window * DT_CTRL, wire + raised, pads, contacts)
+        if expert.stage == 'terminal_regrasp':
+            break
+    assert expert.stage == 'terminal_regrasp'
+    assert expert.ledger.planned_release_active
+    _, _, targets = expert.step(expert.stage_enter_s + DT_CTRL, wire + raised, pads, contacts)
+    np.testing.assert_array_equal(targets[0], expert.left_hold_rad)
+
+
+
+@pytest.mark.parametrize('relative_z, admissible', [(-0.030, True), (-0.240, False)])
+def test_routing_terminal_airborne_checks_the_local_grasp_geometry(
+    horizontal_routing_handoff, relative_z, admissible,
+):
+    import numpy as np
+
+    from dh116.rl.routing import WIDE_RELEASE_PINCH_RAD, R_SEND_Y_QUAT_WXYZ, TERMINAL_AIR_AXIS_LOCAL
+    from dh116.rl.routing import _quat_wxyz_to_rotmat, _rot_between
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    wire[:, 2] = 0.390
+    wire[[0, -1], 2] = expert.table_top_z + expert.wire_radius_m
+    contacts['table_n'] = 0.05
+    pads['right']['base_pos'] = np.array([0.505, 0.420, 0.490])
+    expert._enter('terminal_regrasp', 0.0, pads)
+    pads['right']['base_pos'] = np.array([0.590, 0.435, 0.620])
+    nominal = _quat_wxyz_to_rotmat(R_SEND_Y_QUAT_WXYZ)
+    expected_rotation = _rot_between(nominal @ TERMINAL_AIR_AXIS_LOCAL[1], [0, 1, 0], max_rad=np.pi) @ nominal
+    pads['right']['base_rot'] = expected_rotation
+    pads['right']['active_q_rad'] = WIDE_RELEASE_PINCH_RAD.copy()
+    pads['right']['collision_points_w'] = pads['right']['base_pos'] + np.array([[0.0, 0.0, relative_z]])
+
+    _, rotation, q = expert.step(2.85, wire, pads, contacts)
+    np.testing.assert_allclose(rotation[1], expected_rotation, atol=1e-10)
+    np.testing.assert_array_equal(q[1], WIDE_RELEASE_PINCH_RAD)
+    assert (expert.terminal_airborne_pinch is True) == admissible
+
+    if admissible:
+        contacts.update(right_thumb_n=0.25, right_index_n=0.25)
+        _, _, q = expert.step(3.60, wire, pads, contacts)
+        np.testing.assert_array_equal(q[1], WIDE_RELEASE_PINCH_RAD)
+        assert expert.terminal_close_s == 0.0
+
+
+def test_routing_tabletop_accepts_measured_power_when_right_unloads(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.rl.routing import DT_CTRL, polyline_material_xyz
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.table_pickup_left_station = 0.43
+    wire = np.linspace(wire[0], wire[-1], 81)
+    wire[:, 2] = expert.table_top_z + 0.05
+    expert.table_pickup_anchor = (0.64, polyline_material_xyz(wire, 0.64, expert.wire_length_m))
+    pads['left']['pocket'] = polyline_material_xyz(wire, 0.43, expert.wire_length_m)
+    pads['left']['active_q_rad'] = np.array([1.31, 0.97, 1.00, 1.00, 1.03, 0.98])
+    contacts.update(left_total_n=1.6, left_palm_n=0.8, left_loaded_digits=2, left_station_m=0.43,
+                    right_thumb_n=0.0, right_index_n=0.0,
+                    left_digit_loads_n=(0.4, 0.4, 0.0, 0.0, 0.0))
+
+    expert._enter('airborne_power_wrap', 0.0, pads)
+    expert.table_power_close_s = 0.5
+    for window in range(10):
+        expert.step(0.7 + window * DT_CTRL, wire, pads, contacts)
+
+    assert expert.stage == 'dual_handoff_lift'
+    assert expert.ledger.right_station_m == 0.64
+    assert not expert.ledger.planned_release_active
+
+    captured = expert.left_hold_rad.copy()
+    contacts.update(left_loaded_digits=1, left_digit_loads_n=(0.4, 0.0, 0.0, 0.0, 0.0))
+    _, _, targets = expert.step(expert.stage_enter_s + DT_CTRL, wire, pads, contacts)
+    assert targets[0, 2] > captured[2]
+    np.testing.assert_array_equal(targets[0, [0, 1, 3, 4, 5]], captured[[0, 1, 3, 4, 5]])
+
+
+def test_routing_tabletop_lift_preserves_the_reacquired_pinch(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.rl.routing import TABLETOP_PINCH_CLOSED_RAD
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.tabletop_right_pivot = np.array([0.032, -0.063, 0.127])
+    expert.right_pinch_close_rad = TABLETOP_PINCH_CLOSED_RAD[1].copy()
+    expert._enter('whole_wire_lift', 0.0, pads)
+    contacts.update(right_thumb_n=3.5, right_index_n=3.5)
+
+    contacts.update(right_thumb_n=1.7, right_index_n=1.5)
+    for window in range(1, 12):
+        _, rotation, joints = expert.step(window / 60, wire, pads, contacts)
+        np.testing.assert_array_equal(joints[1], TABLETOP_PINCH_CLOSED_RAD[1])
+    np.testing.assert_allclose(rotation[1], pads['right']['base_rot'])
+
+    contacts.update(right_thumb_n=0.40, right_index_n=0.35)
+    _, _, joints = expert.step(0.20, wire, pads, contacts)
+    assert (joints[1, 1:3] > TABLETOP_PINCH_CLOSED_RAD[1, 1:3]).all()
+    np.testing.assert_array_equal(joints[1, [0, 3, 4, 5]], TABLETOP_PINCH_CLOSED_RAD[1, [0, 3, 4, 5]])
+    left_station_m, right_station_m = 0.47125, 0.9125
+    expert.ledger.set_initial_anchors(left_station_m, right_station_m)
+    expert._enter('thread_send', 0.0, pads)
+    contacts.update(right_thumb_n=1.7, right_index_n=1.5)
+    expert.step(0.0, wire, pads, contacts)
+    carried_q = expert.right_pinch_close_rad.copy()
+    contacts.update(right_thumb_n=1.19, right_index_n=1.08)
+    positions, _, joints = expert.step(0.20, wire, pads, contacts)
+    np.testing.assert_array_equal(joints[1], carried_q)
+    nominal = positions[1].copy()
+    drift = np.array([0.0003, 0.0, -0.0004])
+    positions, _, joints = expert.step(0.20, wire + drift, pads, contacts)
+    np.testing.assert_allclose(positions[1] - nominal, 0.85 * drift, atol=1e-12)
+    np.testing.assert_array_equal(joints[1], carried_q)
+    expert.step(3.20, wire, pads, contacts)
+    span = np.linalg.norm(expert.send_r_pocket_cmd - expert.send_l_pocket_cmd)
+    assert span <= right_station_m - left_station_m - 0.010 + 1e-12
+    assert (np.asarray(bore.center_m) - expert.send_r_pocket_cmd) @ bore.frame[:, 1] >= 0.080
+
+
+def test_routing_airborne_transfer_preserves_measured_pinch(horizontal_routing_handoff):
+    import numpy as np
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.air_regrasp_pivots = np.array([[0.003, -0.010, -0.020], [0.028, -0.043, 0.116]])
+    expert.ledger.set_initial_anchors(0.481, 0.925)
+    captured_q = np.array([0.453, 0.233, 0.807, 1.15, 1.15, 1.15])
+    expert.right_pinch_close_rad = captured_q.copy()
+    expert._enter('whole_wire_lift', 0.0, pads)
+    contacts.update(right_thumb_n=0.8, right_index_n=0.7)
+
+    _, _, targets = expert.step(0.35, wire, pads, contacts)
+    np.testing.assert_array_equal(targets[1], captured_q)
+    assert expert.tabletop_right_pivot is None
+
+
+def test_routing_coarse_airborne_tip_correction_is_not_cancelled_by_grip(
+    horizontal_routing_handoff,
+):
+    import numpy as np
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.air_regrasp_pivots = np.array([[0.003, -0.010, -0.020], [0.028, -0.043, 0.116]])
+    expert.ledger.set_initial_anchors(0.468, 0.925)
+    wire[:, 1] = np.linspace(bore.center_m[1] - 0.95, bore.center_m[1] - 0.020, len(wire))
+    wire[:, 2] = bore.center_m[2] + 0.017
+    wire[-4:, 2] = bore.center_m[2] + np.linspace(0.017, -0.009, 4)
+    contacts.update(right_thumb_n=0.8, right_index_n=0.7)
+    expert._enter('thread_send', 0.0, pads)
+
+    expert.step(0.0, wire, pads, contacts)
+    expert.step(1.05, wire, pads, contacts)
+    assert expert.send_l_trim_radial[1] > 0.002
+    assert expert.feed_insertion_m == 0.0
+
+    from scipy.spatial.transform import Rotation
+    from dh116.rl.routing import _coaxial_entry_rot
+
+    aligned_wrist = Rotation.from_rotvec(np.array([0.398, 0.0, -0.011])).as_matrix()
+    aligned_wrist = aligned_wrist @ _coaxial_entry_rot(bore.frame[:, 1])
+    pads['right']['base_rot'] = aligned_wrist
+    expert.cmd_rot[1] = aligned_wrist
+    previous_target = expert.cmd_pos[1].copy()
+    wire[-4:, 2] = bore.center_m[2] + np.linspace(0.006, 0.0005, 4)
+    position, rotation, _ = expert.step(1.10, wire, pads, contacts)
+    np.testing.assert_allclose(rotation[1], aligned_wrist, atol=1e-12)
+    np.testing.assert_allclose(position[1], previous_target, atol=1e-12)
+    assert expert.feed_insertion_m == 0.0
+
+    expert.step(1.49, wire, pads, contacts)
+    assert expert.feed_insertion_m > 0.0
+
+
+def test_routing_loaded_receiver_does_not_sweep_a_threaded_wire(horizontal_routing_handoff):
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.terminal_airborne_pinch = True
+    contacts.update(right_thumb_n=0.0, right_index_n=0.5)
+    expert.ledger.begin_planned_release(
+        kind='bore_exit_handoff:bore_0', sim_time_s=0.0, left_force_n=0.75, exposed_m=0.030,
+    )
+    expert._enter('thread_receive', 0.0, pads)
+
+    expert.step(0.20, wire, pads, contacts)
+    expert.step(2.82, wire, pads, contacts)
+    assert expert.done
+    assert expert.failure_reason == 'thread_receive_failed_while_threaded'
+    assert expert.recovery_attempts == []
+
+
+def test_routing_tabletop_regrasp_trims_only_the_missing_jaw(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.rl.routing import DT_CTRL, TABLETOP_PINCH_CLOSED_RAD
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    wire[:, 2] = expert.table_top_z + 0.05
+    wire[-1, 2] = expert.table_top_z + expert.wire_radius_m
+    contacts.update(right_thumb_n=0.17, right_index_n=0.02, table_n=0.10)
+    expert._enter('terminal_regrasp', 0.0, pads)
+    expert.terminal_airborne_pinch = False
+    expert.terminal_approach_s = 1.45
+    expert.terminal_close_s = 0.48
+    position, _, _ = expert.step(3.45, wire, pads, contacts)
+    pads['right']['base_pos'] = position[1].copy()
+    _, _, q = expert.step(3.45 + DT_CTRL, wire, pads, contacts)
+    closed = TABLETOP_PINCH_CLOSED_RAD[1]
+    assert closed[2] < q[1, 2] <= closed[2] + 0.020
+    np.testing.assert_array_equal(q[1, [0, 1, 3, 4, 5]], closed[[0, 1, 3, 4, 5]])
+    assert expert.dwell == 0
+
+
+def test_routing_bypass_clears_jaws_before_rising(horizontal_routing_handoff):
+    import numpy as np
+    from dh116.rl.routing import OPEN_PINCH_RAD, RIGHT_PINCH_POCKET_LOCAL_M, WIDE_RELEASE_PINCH_RAD
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.ledger.begin_planned_release(kind='bore_exit_handoff:bore_0', sim_time_s=0.0,
+                                        left_force_n=0.75, exposed_m=0.025)
+    expert.bypass_start_pocket = pads['right']['pocket'].copy()
+    expert.bypass_start_rot = np.eye(3)
+    expert._enter('thread_bypass', 0.0, pads)
+    contacts['right_index_n'] = 0.1
+    _, _, q_open = expert.step(0.31, wire, pads, contacts)
+    np.testing.assert_array_equal(q_open[1], OPEN_PINCH_RAD)
+    assert expert.bypass_unclamped_s is None
+
+    contacts['right_index_n'] = 0.0
+    _, _, q_open = expert.step(0.33, wire, pads, contacts)
+    np.testing.assert_array_equal(q_open[1], WIDE_RELEASE_PINCH_RAD)
+    assert q_open[1, 0] > OPEN_PINCH_RAD[0]
+    np.testing.assert_array_equal(q_open[1, 1:], OPEN_PINCH_RAD[1:])
+    assert expert.bypass_unclamped_s == 0.33
+    positions, rotations, _ = expert.step(0.43, wire, pads, contacts)
+    pocket = positions[1] + rotations[1] @ RIGHT_PINCH_POCKET_LOCAL_M
+    delta = (pocket - expert.bypass_start_pocket) @ bore.frame
+    assert delta[0] > 0.010
+    assert delta[2] < 0.0
+
+
+def test_routing_bypass_keeps_left_target_when_bore_carries_load(horizontal_routing_handoff):
+    import numpy as np
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.ledger.begin_planned_release(kind='bore_exit_handoff:bore_0', sim_time_s=0.0,
+                                        left_force_n=0.75, exposed_m=0.025)
+    expert._enter('thread_bypass', 0.0, pads)
+    target = expert.step(0.05, wire, pads, contacts)[0][0].copy()
+    contacts['fixture_loads_n']['bore_0'] = 0.08
+    np.testing.assert_array_equal(expert.step(0.10, wire, pads, contacts)[0][0], target)
+
+    contacts['fixture_loads_n']['bore_0'] = 0.0
+    assert not np.array_equal(expert.step(0.15, wire, pads, contacts)[0][0], target)
+
+
+def test_routing_segment_bypass_retreats_before_reopening_blocked_jaws(
+    horizontal_routing_handoff, monkeypatch
+):
+    import numpy as np
+    from dh116.rl import routing
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.segment_contact = True
+    expert.right_meshes = ({},)
+    monkeypatch.setattr(routing, '_select_bypass_offset', lambda *args, **kwargs: None)
+    expert.ledger.begin_planned_release(kind='bore_exit_handoff:bore_0', sim_time_s=0.0,
+                                        left_force_n=0.75, exposed_m=0.025)
+    expert.bypass_start_pocket = pads['right']['pocket'].copy()
+    expert.bypass_start_rot = np.eye(3)
+    expert._enter('thread_bypass', 0.0, pads)
+    poses = np.zeros((1, 7))
+    contacts['right_index_n'] = 0.04
+    _, _, q = expert.step(0.34, wire, pads, contacts, right_mesh_poses=poses)
+    assert q[1, 2] == routing.OPEN_PINCH_RAD[2]
+    assert expert.bypass_unclamped_s is None
+
+    contacts['right_index_n'] = 0.0
+    positions, rotations, q = expert.step(0.35, wire, pads, contacts, right_mesh_poses=poses)
+    start = positions[1] + rotations[1] @ routing.RIGHT_PINCH_POCKET_LOCAL_M
+    positions, rotations, q = expert.step(0.47, wire, pads, contacts, right_mesh_poses=poses)
+    pocket = positions[1] + rotations[1] @ routing.RIGHT_PINCH_POCKET_LOCAL_M
+    assert (pocket - start) @ bore.frame[:, 1] < -0.007
+    assert q[1, 2] == routing.OPEN_PINCH_RAD[2]
+    assert expert.bypass_unclamped_s is None
+    _, _, q = expert.step(0.62, wire, pads, contacts, right_mesh_poses=poses)
+    assert q[1, 2] == routing.OPEN_PINCH_RAD[2]
+
+    pads['right']['pocket'] = start - 0.018 * bore.frame[:, 1]
+    _, _, q = expert.step(0.63, wire, pads, contacts, right_mesh_poses=poses)
+    assert q[1, 2] < routing.OPEN_PINCH_RAD[2]
+    assert np.all(q[1, 3:] < routing.OPEN_PINCH_RAD[3:])
+    assert expert.stage == 'thread_bypass'
+    assert not expert.recovery_attempts
+
+
+def test_routing_bypass_chooses_an_escape_away_from_wire():
+    import numpy as np
+    from dh116.rl.routing import _select_bypass_offset
+
+    grid = np.linspace(-0.10, 0.10, 101)
+    x, y, z = np.meshgrid(grid, grid, grid, indexing='ij', sparse=True)
+    sdf = np.sqrt(x**2 + y**2 + z**2) - 0.006
+    pose = np.array([-0.014, 0.0, -0.011, 1.0, 0.0, 0.0, 0.0])
+    mesh = dict(values=sdf, origin=np.full(3, -0.10), spacing=0.002)
+    wire = np.array([[0.0, -0.02, 0.0], [0.0, 0.02, 0.0]])
+    offset = _select_bypass_offset(wire, np.eye(3), 0.005, (mesh,), (pose,))
+    assert offset[0] < 0.0
+
+
+def test_routing_hold_cannot_clear_prior_wall_penetration(horizontal_routing_handoff):
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    contacts.update(right_thumb_n=0.5, right_index_n=0.5, table_n=0.0)
+    expert._enter('thread_pull', 0.0, pads)
+    expert.exposed_before_pull_m = 0.001
+    bore = next(iter(expert.bores_by_id.values()))
+    expert.note_sdk_bore_sample(wire + 0.003 * bore.frame[:, 0])
+    assert expert.peak_bore_sdk_penetration_m > 0.00015
+    expert.dwell = 29
+    expert.step(1.20, wire, pads, contacts)
+    assert expert.pulled_extension_m >= 0.026
+    assert expert.dwell == 0
+    assert not expert.success
+
+
+def test_routing_airborne_hold_cannot_erase_prior_table_support(horizontal_routing_handoff):
+    from dh116.rl.routing import DT_CTRL
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    contacts.update(right_thumb_n=0.5, right_index_n=0.5, table_n=0.2)
+    expert._enter('thread_pull', 0.0, pads)
+    expert.exposed_before_pull_m = 0.001
+    expert.step(1.20, wire, pads, contacts)
+    contacts['table_n'] = 0.0
+    expert.dwell = 29
+    expert.step(1.20 + DT_CTRL, wire, pads, contacts)
+    assert not expert.success
+    assert expert.dwell == 0
+
+
+def test_routing_stops_insertion_and_waits_for_stable_release(horizontal_routing_handoff):
+    import numpy as np
+    from dh116.rl.routing import DT_CTRL
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert._enter('thread_send', 0.0, pads)
+    expert.send_r_pocket_cmd = np.asarray(bore.center_m) - 0.080 * bore.frame[:, 1]
+    expert.send_l_pocket_cmd = pads['left']['pocket'].copy()
+    expert.send_rot_cmd = np.eye(3)
+    expert.feed_insertion_m = 0.046
+    contacts.update(right_thumb_n=0.5, right_index_n=0.5)
+
+    rubbing = wire + 0.0023 * bore.frame[:, 0]
+    for window in range(6):
+        expert.step(2.20 + window * DT_CTRL, rubbing, pads, contacts)
+    assert expert.stage == 'thread_send'
+    assert expert.dwell == 0
+
+    insertion = expert.feed_insertion_m
+    for window in range(5):
+        expert.step(2.30 + window * DT_CTRL, wire, pads, contacts)
+        assert expert.feed_insertion_m == insertion
+        assert expert.stage == 'thread_send'
+    expert.step(2.30 + 5 * DT_CTRL, wire, pads, contacts)
+    assert expert.stage == 'thread_bypass'
+    assert expert.ledger.planned_release_active
+
+
+def test_routing_segment_readout_preserves_native_normal_load():
+    from dh116.physics.solver import segment_flat_cuda_pair_capture
+
+    vectors = torch.zeros((2, 12), dtype=torch.float32)
+    vectors[:, 3] = 1.0
+    vectors[:, 6] = torch.tensor([0.5, 0.75])
+    node = torch.zeros((1, 2, 3))
+    node[0, :, 0] = vectors[:, 6]
+    forces = torch.zeros((1, 2, 6))
+    forces[0, :, 0] = -vectors[:, 6]
+    raw = {
+        'schema': 'dh116.sdf_pair_segment_cuda.v1', 'segment_mesh_id': 0,
+        'native_normal_force_gpu': torch.tensor([0.65, 0.875]),
+        'indices_gpu': torch.tensor([[0, 0, 0, 0], [0, 0, 1, 1]], dtype=torch.int32),
+        'vectors_gpu': vectors, 'lane_meta_gpu': torch.tensor([[0, 0, 4, 2]], dtype=torch.int32),
+        'node_forces_gpu': node, 'mesh_wrenches_gpu': forces,
+        'num_envs': 1, 'mesh_count': 2, 'substeps': 1,
+        'owner_time_s_before': 0.25, 'owner_time_s_after': 0.25,
+    }
+    layout = dict(n=1, vertices=2, meshes=2, substeps=1, device=torch.device('cpu'),
+                  expected_owner_time_s=0.25, strict_audit=True)
+    packet = segment_flat_cuda_pair_capture(raw, segment_mesh_id=0, **layout)
+    torch.testing.assert_close(packet['normal_force'], torch.tensor([0.65, 0.75]).double())
+    with pytest.raises(ValueError, match='segment mesh'):
+        segment_flat_cuda_pair_capture(raw, segment_mesh_id=1, **layout)
+    raw['native_normal_force_gpu'][0] = float('nan')
+    with pytest.raises(ValueError, match='finite nonnegative'):
+        segment_flat_cuda_pair_capture(raw, segment_mesh_id=0, **layout)
+
+
+@pytest.mark.parametrize('board', ['up30_single_bore', 'one_peg_one_bore'])
+def test_routing_segment_probe_plans_a_single_bore_on_a_typed_board(monkeypatch, tmp_path, board):
+    from dh116.rl import routing
+
+    monkeypatch.setattr(routing, 'PROJECT_ROOT', tmp_path)
+    args = [
+        '--plan-only', '--board', board, '--start-mode', 'tabletop',
+        '--nodes', '81', '--num-envs', '2',
+        '--segment-contact-manifest', 'build/candidate.json', '--output', 'runs/plan',
+    ]
+    assert routing.run_routing_main(args) == 0
+    assert (tmp_path / 'runs/plan/route_plan.json').is_file()
+
+    args[2] = 'slalom_three_guided'
+    with pytest.raises(SystemExit) as error:
+        routing.run_routing_main(args)
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize('inclined', [True, False])
+def test_routing_can_back_out_of_a_missed_inclined_bore(horizontal_routing_handoff, inclined):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, bore, pads, contacts, _ = horizontal_routing_handoff
+    if inclined:
+        bore = preset_routing_boards()['up15_single_bore'].bores[0].bore
+        expert.bores_by_id['bore_0'] = bore
+    center = np.asarray(bore.center_m)
+    e0, forward = bore.frame[:, 0], bore.frame[:, 1]
+    wire = center + np.linspace(-0.970, 0.030, 81)[:, None] * forward + 0.012 * e0
+    expert.start_mode = 'tabletop'
+    expert.air_regrasp_pivots = np.zeros((2, 3))
+    expert.ledger.set_initial_anchors(0.481, 0.925)
+    contacts.update(right_thumb_n=0.5, right_index_n=0.8)
+    expert._enter('thread_send', 0.0, pads)
+    expert.step(0.0, wire, pads, contacts)
+    positions, _, _ = expert.step(1.05, wire, pads, contacts)
+
+    if inclined:
+        shifted = positions - np.stack((expert.send_l_pocket_cmd, expert.send_r_pocket_cmd))
+        assert expert.feed_insertion_m == pytest.approx(-0.050 / 60)
+        assert shifted[:, 2] == pytest.approx([0.0, 0.0], abs=1e-12)
+        np.testing.assert_allclose(shifted @ forward, [expert.feed_insertion_m] * 2, atol=1e-12)
+        aligned_wire = wire - 0.046 * forward - 0.011 * e0
+        expert.step(1.07, aligned_wire, pads, contacts)
+        progressed = expert.feed_insertion_m
+        expert.step(1.09, aligned_wire + 0.005 * forward, pads, contacts)
+        assert expert.feed_insertion_m > progressed
+    else:
+        assert expert.feed_insertion_m == 0.0
+
+
+def test_routing_up30_measured_staging_leaves_room_for_the_slipped_tail(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, _, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['up30_single_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.ledger.set_initial_anchors(0.481, 0.925)
+    right, left = expert._bore_staging_pockets(
+        bore, pads['right']['pocket'], pads['left']['pocket'], right_station_m=0.925,
+    )
+
+    tip_overhang_m = 1.0 - 0.8625
+    assert (right - np.asarray(bore.center_m)) @ bore.frame[:, 1] + tip_overhang_m <= -0.012
+    assert left[2] >= 0.550
+    assert np.linalg.norm(right - left) <= 0.925 - 0.481 - 0.010 + 1e-12
+
+
+def test_routing_up30_retains_entry_pitch_while_the_wire_is_threaded(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['up30_single_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    wire = np.asarray(bore.center_m) + np.linspace(-0.970, 0.030, 81)[:, None] * bore.frame[:, 1]
+    expert.start_mode = 'tabletop'
+    expert.air_regrasp_pivots = np.zeros((2, 3))
+    expert.ledger.set_initial_anchors(0.481, 0.925)
+    contacts.update(right_thumb_n=0.5, right_index_n=0.6)
+    expert._enter('thread_send', 0.0, pads)
+    expert.step(0.0, wire, pads, contacts)
+
+    entry_rotation = np.array([0.62, 0.0, 0.0])
+    expert.send_rot_vec = entry_rotation.copy()
+    expert.step(1.1, wire, pads, contacts)
+
+    np.testing.assert_array_equal(expert.send_rot_vec, entry_rotation)
+
+
+def test_routing_peg_seat_requires_live_fixture_support(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    _, _, pads, contacts, _ = horizontal_routing_handoff
+    board = preset_routing_boards()['one_peg_one_bore']
+    peg = board.pegs[0]
+    positions = np.stack([pads[side]['base_pos'] for side in ('left', 'right')])
+    poses = np.column_stack((positions, np.tile([1.0, 0.0, 0.0, 0.0], (2, 1))))
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='tabletop', wire_length_m=1.0,
+        wire_radius_m=0.005, anchor_poses_wxyz=poses,
+        initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+    )
+    expert.air_regrasp_pivots = np.zeros((2, 3))
+    contacts.update(right_thumb_n=0.6, right_index_n=0.6,
+                    right_thumb_station_m=0.875, right_index_station_m=0.8875)
+    expert.ledger.set_initial_anchors(0.481, 0.925)
+    expert._enter('route_peg', 0.0, pads)
+    expert.peg_seat_start_s = 1.2
+    center = np.array(peg.center_m)
+    center[2] += peg.radius_m + 0.004
+    wire = center + np.linspace(-0.65, 0.35, 81)[:, None] * np.array([0.0, 1.0, 0.0])
+
+    for window in range(192, 212):
+        wrist, _, _ = expert.step(window / 60, wire, pads, contacts)
+    bore_x = board.bores[0].bore.center_m[0]
+    assert wrist[0, 0] == pytest.approx(0.482)
+    assert wrist[1, 0] == pytest.approx(bore_x - 0.009)
+    assert wrist[0, 1] == pytest.approx(0.045)
+    assert 0.505 <= wrist[0, 2] <= 0.525
+    assert expert.peg_compliance_latest[peg.slot]['passed']
+    assert expert.stage == 'route_peg'
+    assert not expert.completed_pegs
+
+    contacts['fixture_loads_n'][peg.slot] = 0.04
+    contacts['right_index_station_m'] = 0.925
+    for window in range(212, 224):
+        wrist, _, _ = expert.step(window / 60, wire, pads, contacts)
+    assert expert.stage == 'route_peg'
+    assert 0.382 <= wrist[1, 1] < 0.385
+    assert 0.710 < wrist[1, 2] <= 0.718
+
+    contacts['right_index_station_m'] = 0.9125
+    for window in range(224, 236):
+        expert.step(window / 60, wire, pads, contacts)
+    assert expert.completed_pegs == [peg.slot]
+    assert expert.stage == 'thread_send'
+    assert expert.ledger.right_station_m == pytest.approx(0.89375)
+    assert expert.ledger.rollback_or_slip_events[-1]['previous_station_m'] == 0.925
+
+
+def test_routing_up30_does_not_lift_the_wire_with_a_loaded_releasing_palm(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['up30_single_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.terminal_airborne_pinch = True
+    wire = np.asarray(bore.center_m) + np.linspace(-0.970, 0.030, 81)[:, None] * bore.frame[:, 1]
+    contacts['right_other_n'] = 0.20
+    expert.ledger.begin_planned_release(kind='bore_exit_handoff:bore_0', sim_time_s=0.0,
+                                        left_force_n=0.75, exposed_m=0.025)
+    expert._enter('thread_bypass', 0.0, pads)
+    left_target = expert.cmd_pos[0].copy()
+
+    positions, _, _ = expert.step(0.15, wire, pads, contacts)
+
+    np.testing.assert_array_equal(positions[0], left_target)
+    assert expert.bypass_unclamped_s is None
+
+
+def test_routing_up30_delays_the_palm_relief_until_both_jaws_unload(horizontal_routing_handoff, monkeypatch):
+    import numpy as np
+
+    import dh116.rl.routing as routing
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import RIGHT_PINCH_POCKET_LOCAL_M
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['up30_single_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.terminal_airborne_pinch = True
+    wire = np.asarray(bore.center_m) + np.linspace(-0.970, 0.030, 81)[:, None] * bore.frame[:, 1]
+    contacts.update(right_thumb_n=0.20, right_other_n=0.20)
+    expert._enter('thread_bypass', 0.0, pads)
+    start = pads['right']['pocket']
+    e0, e2 = bore.frame[:, 0], bore.frame[:, 2]
+    positions, rotations, _ = expert.step(0.30, wire, pads, contacts)
+    np.testing.assert_allclose(positions[1] + rotations[1] @ RIGHT_PINCH_POCKET_LOCAL_M, start + 0.003 * e2)
+
+    contacts['right_thumb_n'] = 0.0
+    expert.step(0.32, wire, pads, contacts)
+    positions, rotations, _ = expert.step(0.62, wire, pads, contacts)
+    np.testing.assert_allclose(
+        positions[1] + rotations[1] @ RIGHT_PINCH_POCKET_LOCAL_M,
+        start + 0.003 * e0 + 0.007 * e2,
+    )
+    wrist = positions[1].copy()
+    positions, rotations, _ = expert.step(0.90, wire, pads, contacts)
+    np.testing.assert_allclose(positions[1], wrist, atol=1e-12)
+    np.testing.assert_allclose(rotations[1] @ bore.frame[:, 1], bore.frame[:, 1], atol=1e-12)
+    assert np.trace(rotations[1]) == pytest.approx(1 + 2 * np.cos(np.deg2rad(6)))
+    contacts['right_residual_contact'] = {
+        'mesh': 'right.base_link', 'node': 67, 'mesh_load_n': 0.20,
+        'normal_on_wire_world': [0.0, 0.0, -1.0],
+    }
+    expert.bypass_fixtures = ({},)
+    poses = np.zeros((0, 7))
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: -0.001)
+    positions, _, _ = expert.step(0.94, wire, pads, contacts, right_mesh_poses=poses)
+    np.testing.assert_allclose(positions[1], wrist, atol=1e-12)
+    assert expert.bypass_normal_stroke is None
+
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    expert.step(0.96, wire, pads, contacts, right_mesh_poses=poses)
+    positions, _, _ = expert.step(1.27, wire, pads, contacts, right_mesh_poses=poses)
+    np.testing.assert_allclose(positions[1], wrist + [0.0, 0.0, 0.010], atol=1e-12)
+    assert expert.bypass_normal_stroke['clearance_m'] == pytest.approx(0.002)
+    assert expert.bypass_unclamped_s is None
+    assert not expert.done
+
+    contacts.update(right_other_n=0.0, right_residual_contact=None)
+    expert.right_meshes = ({},)
+    monkeypatch.setattr(routing, '_select_bypass_offset', lambda *args, **kwargs: None)
+    positions, _, _ = expert.step(1.30, wire, pads, contacts, right_mesh_poses=poses)
+    np.testing.assert_allclose(positions[1], wrist + [0.0, 0.0, 0.010], atol=1e-12)
+    assert expert.bypass_first_full_unload['total_n'] == 0.0
+    assert expert.bypass_backoff_start_s is None
+
+
+def test_routing_peg_bypass_opens_thumb_before_total_unload(horizontal_routing_handoff, monkeypatch):
+    import numpy as np
+
+    import dh116.rl.routing as routing
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.terminal_airborne_pinch = True
+    wire = np.asarray(bore.center_m) + np.linspace(-0.955, 0.045, 81)[:, None] * bore.frame[:, 1]
+    expert._enter('thread_bypass', 0.0, pads)
+    contacts.update(right_thumb_n=0.20, right_index_n=0.0, right_other_n=0.20)
+    _, _, q = expert.step(0.35, wire, pads, contacts)
+    assert q[1, 0] > routing.OPEN_PINCH_RAD[0]
+    assert q[1, 2] < 0.20
+    assert expert.bypass_unclamped_s is None
+
+    contacts['right_thumb_normal_on_wire_world'] = [-0.6, -0.8, 0.0]
+    contacts['right_residual_contact'] = {
+        'mesh': 'right.base_link', 'node': 70, 'mesh_load_n': 0.20,
+        'normal_on_wire_world': [0.0, 0.0, -1.0],
+    }
+    expert.bypass_fixtures = ({},)
+    poses = np.zeros((0, 7))
+    pads['right']['active_q_rad'] = np.array([0.62, 0.015, 0.25, 1.15, 1.15, 1.15])
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    expert.step(0.60, wire, pads, contacts, right_mesh_poses=poses)
+    assert expert.bypass_normal_stroke is None
+    pads['right']['active_q_rad'][2] = 0.17
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: -0.001)
+    expert.step(0.70, wire, pads, contacts, right_mesh_poses=poses)
+    assert expert.bypass_normal_stroke is None
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args: 0.002)
+    expert.step(0.75, wire, pads, contacts, right_mesh_poses=poses)
+    offset = np.asarray(expert.bypass_normal_stroke['offset_m'])
+    assert np.linalg.norm(offset) == pytest.approx(0.010)
+    assert offset[2] > 0.0
+    assert offset @ contacts['right_thumb_normal_on_wire_world'] < 0.0
+    assert expert.bypass_unclamped_s is None
+    contacts.update(right_thumb_n=0.10, right_other_n=0.20)
+    expert.step(1.10, wire, pads, contacts, right_mesh_poses=poses)
+    followups = expert.bypass_normal_stroke['followups']
+    np.testing.assert_allclose(followups[0]['offset_m'], offset)
+    contacts['right_thumb_n'] = 0.0
+    expert.step(1.45, wire, pads, contacts, right_mesh_poses=poses)
+    assert followups[1]['offset_m'] == [0.0, 0.0, 0.010]
+    expert.step(1.85, wire, pads, contacts, right_mesh_poses=poses)
+    assert len(followups) == 3
+    assert followups[2]['clearance_m'] == pytest.approx(0.002)
+    expert.step(2.20, wire, pads, contacts, right_mesh_poses=poses)
+    assert len(followups) == 3
+    assert expert.bypass_unclamped_s is None
+
+
+def test_routing_segment_jitter_is_seeded_bounded_and_planar():
+    import numpy as np
+
+    from dh116.rl.routing import _routing_piece_xy_offsets
+
+    xy = _routing_piece_xy_offsets(32, 2026120201, 2.0)
+    np.testing.assert_array_equal(_routing_piece_xy_offsets(32, 2026120201, 2.0), xy)
+    np.testing.assert_array_equal(xy[:, 2], 0.0)
+    assert (np.linalg.norm(xy, axis=1) <= 0.002).all()
+    assert len(np.unique(xy, axis=0)) == 32
+    assert not np.array_equal(_routing_piece_xy_offsets(32, 2026120202, 2.0), xy)
+
+
+def test_routing_peg_pull_lifts_a_table_supported_tail_before_hold(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore']
+    bore = expert.board_spec.bores[0].bore
+    peg = expert.board_spec.pegs[0]
+    expert.bores_by_id['bore_0'] = bore
+    expert.pegs_by_id[peg.slot] = peg
+    expert.completed_pegs = [peg.slot]
+    expert.peg_left_pivot = np.array([0.018, -0.027, 0.032])
+    expert._enter('thread_pull', 0.0, pads)
+    wire = np.asarray(bore.center_m) + np.linspace(-0.920, 0.080, 81)[:, None] * bore.frame[:, 1]
+    wire[:, 2] = np.interp(wire[:, 1], [-0.5, peg.center_m[1], bore.center_m[1], 0.55],
+                          [expert.table_top_z + expert.wire_radius_m, 0.603, bore.center_m[2], bore.center_m[2]])
+    wire[0, 2] = expert.table_top_z + expert.wire_radius_m
+    expert.exposed_before_pull_m = 0.03
+    contacts.update(left_total_n=2.0, right_thumb_n=1.0, right_index_n=1.0, table_n=0.05)
+    start = expert.stage_origin_pos[0, 2] - expert.origin_xyz[2]
+    positions, _, _ = expert.step(0.50, wire, pads, contacts)
+    assert positions[0, 2] > start
+    for window in range(31, 123):
+        positions, rotations, _ = expert.step(window / 60.0, wire, pads, contacts)
+    origin_rotation = expert.stage_origin_rot[0]
+    lifted_tangent = (rotations[0] @ origin_rotation.T) @ -bore.frame[:, 1]
+    assert lifted_tangent[2] > 0.08
+    pocket_offset = rotations[0] @ expert.peg_left_pivot
+    original_pocket_z = start + (origin_rotation @ expert.peg_left_pivot)[2]
+    assert positions[0, 2] + pocket_offset[2] - original_pocket_z == pytest.approx(0.060)
+    held_rotation = rotations[0].copy()
+    wire[wire[:, 1] < -0.1, 2] += 0.008
+    contacts['table_n'] = 0.0
+    positions, rotations, _ = expert.step(123 / 60.0, wire, pads, contacts)
+    np.testing.assert_array_equal(rotations[0], held_rotation)
+
+
+def test_routing_lowers_peg_transfer_without_retracting_the_right_grip(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    _, _, pads, contacts, _ = horizontal_routing_handoff
+    board = preset_routing_boards()['one_peg_one_bore']
+    pads['right']['base_pos'] = np.array([0.475, 0.385, 0.710])
+    positions = np.stack([pads[side]['base_pos'] for side in ('left', 'right')])
+    poses = np.column_stack((positions, np.tile([1.0, 0.0, 0.0, 0.0], (2, 1))))
+    q = np.array([[0.0] * 6, [0.450, 0.235, 0.810, 1.150, 1.150, 1.150]])
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='tabletop', wire_length_m=1.0,
+        wire_radius_m=0.005, anchor_poses_wxyz=poses, initial_q_active=q, origin_xyz=np.zeros(3),
+    )
+    expert.completed_pegs = ['peg_0']
+    expert.subgoal_idx = 1
+    expert.air_regrasp_pivots = np.zeros((2, 3))
+    expert.ledger.set_initial_anchors(0.481, 0.8625)
+    expert.right_pinch_close_rad = q[1].copy()
+    contacts.update(right_thumb_n=0.5, right_index_n=0.6,
+                    right_thumb_station_m=0.8500, right_index_station_m=0.8750)
+    wire = np.column_stack((np.full(81, 0.47), np.linspace(-0.466, 0.534, 81), np.full(81, 0.70)))
+    expert._enter('thread_send', 0.0, pads)
+    expert.step(0.0, wire, pads, contacts)
+
+    target, _, joints = expert.step(0.50, wire, pads, contacts)
+    assert target[1, 1] > 0.385
+    assert 0.680 < target[1, 2] < 0.710
+    peg_yz = np.asarray(board.pegs[0].center_m[1:])
+    assert np.linalg.norm(target[1, 1:] - peg_yz) == pytest.approx(
+        np.linalg.norm(positions[1, 1:] - peg_yz)
+    )
+    assert np.all(joints[1] >= q[1])
+    assert joints[1, 1] > q[1, 1]
+
+    # A pitched cable can move the contacts apart even while both pads carry force.
+    wire[:, 2] -= 0.14 * (wire[:, 1] - 0.40)
+    contacts['right_index_station_m'] = 0.8875
+    _, rotations, _ = expert.step(0.50 + 1.0 / 60.0, wire, pads, contacts)
+    assert expert.peg_transfer_pause is None
+
+    contacts['right_index_station_m'] = 0.90
+    _, rotations, _ = expert.step(0.50 + 2.0 / 60.0, wire, pads, contacts)
+    assert expert.peg_transfer_pause['motion_s'] == pytest.approx(0.50 + 1.0 / 60.0)
+    tangent = np.array([0.0, 1.0, -0.14]) / np.hypot(1.0, 0.14)
+    np.testing.assert_allclose(rotations[1] @ [0.0, 1.0, 0.0], tangent, atol=1e-12)
+
+    contacts['right_index_station_m'] = 0.875
+    wire[:, 2] -= 0.22 * (wire[:, 1] - 0.40)
+    tangent = np.array([0.0, 1.0, -0.36]) / np.hypot(1.0, 0.36)
+    target, rotations, before_feed = expert.step(2.90, wire, pads, contacts)
+    assert target[1, 2] >= board.bores[0].bore.center_m[2] + 0.047
+    assert target[0, 2] == pytest.approx(positions[0, 2])
+    np.testing.assert_allclose(rotations[1] @ [0.0, 1.0, 0.0], tangent, atol=1e-12)
+    saved_fingers = before_feed[1].copy()
+
+    _, rotations, feed = expert.step(3.30, wire, pads, contacts)
+    assert np.linalg.norm(rotations[1] - np.eye(3)) > 0.10
+    assert np.all(feed[1] >= saved_fingers)
+    assert feed[1, 1] > saved_fingers[1]
+
+    # A long terminal tail can require more than 70 mm of feed.
+    bore = board.bores[0].bore
+    wire_at_bore = np.asarray(bore.center_m) + np.linspace(-0.988, 0.012, 81)[:, None] * bore.frame[:, 1]
+    expert.feed_insertion_m = 0.070
+    expert.send_l_pocket_cmd[1] = 0.109
+    target, _, _ = expert.step(3.35, wire_at_bore, pads, contacts)
+    assert 0.070 < expert.feed_insertion_m <= 0.125
+    assert target[0, 1] == pytest.approx(board.pegs[0].center_m[1] - 0.065)
+
+    contacts.update(right_thumb_n=0.05, right_index_n=0.8)
+    _, _, grasp = expert.step(3.37, wire_at_bore, pads, contacts)
+    assert 0.448 <= grasp[1, 0] < 0.450
+    assert grasp[1, 2] >= saved_fingers[2]
+    expert.peg_send_thumb_trim_rad = 0.070
+    _, _, grasp = expert.step(3.39, wire_at_bore, pads, contacts)
+    assert grasp[1, 0] < 0.380
+    contacts['right_thumb_n'] = 0.5
+
+    # Delay the pre-alignment with a measured wide grip and leave time for feeding.
+    expert._enter('thread_send', 10.0, pads)
+    contacts['right_index_station_m'] = 0.90
+    for k in range(448):
+        expert.step(10.0 + k / 60.0, wire, pads, contacts)
+    assert expert.stage == 'thread_send'
+    assert not expert.recovery_attempts
+    for k in range(448, 692):
+        expert.step(10.0 + k / 60.0, wire, pads, contacts)
+    assert expert.recovery_attempts[0]['sim_time_s'] == pytest.approx(21.5)

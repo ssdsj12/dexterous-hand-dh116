@@ -631,6 +631,10 @@ def contact_links(values):
     thumb = {f'{side}.{link}' for side in scene_reset__SIDES for link in POWER_THUMB_LINKS}
     if names == original | thumb:
         return (*PADS, 'base_link', PROXIMAL_LINK, *POWER_THUMB_LINKS)
+    routing_extra = ('finger21_link', 'finger22_link', 'finger31_link', 'finger32_link', 'finger41_link', 'finger42_link', 'finger51_link')
+    enclosure = {f'{side}.{link}' for side in scene_reset__SIDES for link in routing_extra}
+    if names == original | thumb | enclosure:
+        return (*PADS, 'base_link', PROXIMAL_LINK, *POWER_THUMB_LINKS, *routing_extra)
     raise ValueError('both hands must bind the same pad, palm and phalanx layout')
 
 def verify_drive_readback(stiffness, damping, effort, parameters=None):
@@ -901,7 +905,7 @@ scene_valid__SIDES = ('left', 'right')
 
 from dh116.hand.kinematics import PASSIVE_VELOCITY_MIN_RAD_S, passive_velocity_limit
 
-def _verify_velocity_readback(velocity, names, instances, passive_limit):
+def _verify_velocity_readback(velocity, names, instances, passive_limit, *, mount_contract=None):
     from dh116.env.contracts import linea_coupl__ACTIVE as ACTIVE
     from dh116.env.contracts import JOINTS
     from dh116.hand.kinematics import veloc_limit__ACTIVE_VELOCITY_LIMIT_RAD_S as ACTIVE_VELOCITY_LIMIT_RAD_S
@@ -918,7 +922,7 @@ def _verify_velocity_readback(velocity, names, instances, passive_limit):
     expected_by_joint = {
         **dict.fromkeys(JOINTS, passive_velocity_limit(passive_limit)),
         **dict.fromkeys(ACTIVE, ACTIVE_VELOCITY_LIMIT_RAD_S),
-        **dict.fromkeys(JOINT_NAMES, WRIST['velocity_limit_m_s']),
+        **dict.fromkeys(JOINT_NAMES, (mount_contract or WRIST)['velocity_limit_m_s']),
         **dict.fromkeys(ANGULAR_JOINT_NAMES, ROTATION_CONTRACT['velocity_limit_rad_s']),
     }
     expected = load_param__np.asarray([expected_by_joint[name] for name in names])
@@ -928,13 +932,13 @@ def _verify_velocity_readback(velocity, names, instances, passive_limit):
         raise ValueError(f'simulator velocity limits differ at row {row}, {names[joint]}: '
                          f'{velocity[row, joint]} read, {expected[joint]} configured')
 
-def velocity_limits_readback(hands, *, instances, passive_limit=PASSIVE_VELOCITY_MIN_RAD_S):
+def velocity_limits_readback(hands, *, instances, passive_limit=PASSIVE_VELOCITY_MIN_RAD_S, mount_contract=None):
     """Verify configured speed ceilings against every native articulation row."""
     samples = []
     for hand in hands:
         names = tuple(hand.joint_names)
         velocity = hand.root_physx_view.get_dof_max_velocities().detach().cpu().numpy()
-        _verify_velocity_readback(velocity, names, instances, passive_limit)
+        _verify_velocity_readback(velocity, names, instances, passive_limit, mount_contract=mount_contract)
         samples.append(dict(joint_names=list(names), max_velocity=velocity[0].tolist()))
     if not samples:
         raise ValueError('at least one native hand is required for velocity readback')
@@ -1200,19 +1204,20 @@ def author_scene(sim, args, original_layout, sources, prefix, origin):
     for side in ('left', 'right'):
         pose = layout['hand_roots'][side].copy()
         pose[2] += 0.04
-        cfg = ArticulationCfg(prim_path=f'{prefix}/{side}Hand', spawn=sim_utils.UsdFileCfg(usd_path=sources[side], activate_contact_sensors=True, rigid_props=sim_utils.RigidBodyPropertiesCfg(disable_gravity=True), articulation_props=sim_utils.ArticulationRootPropertiesCfg(fix_root_link=True, enabled_self_collisions=False, solver_position_iteration_count=args.position_iterations, solver_velocity_iteration_count=getattr(args, 'velocity_iterations', 4))), init_state=ArticulationCfg.InitialStateCfg(pos=tuple(pose[:3]), rot=tuple(pose[3:]), joint_pos=dict(zip(scene_autho__JOINTS, map(float, expand(layout['active_joints'][side]))))), actuators={'active': ImplicitActuatorCfg(joint_names_expr=list(scene_autho__ACTIVE), stiffness=10.0, damping=0.2, effort_limit_sim=(getattr(args, 'load_parameters', None) or scene_autho__LEGACY_LOAD_PARAMETERS).effort_limit_nm, velocity_limit_sim=ACTIVE_VELOCITY_LIMIT_RAD_S), 'passive': ImplicitActuatorCfg(joint_names_expr=[n for n in scene_autho__JOINTS if n not in scene_autho__ACTIVE], stiffness=0.0, damping=0.0, effort_limit_sim=0.0, velocity_limit_sim=passive_velocity_limit(getattr(args, 'passive_velocity_limit_rad_s', PASSIVE_VELOCITY_MIN_RAD_S)))})
+        cfg = ArticulationCfg(prim_path=f'{prefix}/{side}Hand', spawn=sim_utils.UsdFileCfg(usd_path=sources[side], activate_contact_sensors=True, rigid_props=sim_utils.RigidBodyPropertiesCfg(disable_gravity=True), articulation_props=sim_utils.ArticulationRootPropertiesCfg(fix_root_link=True, enabled_self_collisions=False, solver_position_iteration_count=args.position_iterations, solver_velocity_iteration_count=getattr(args, 'velocity_iterations', 4))), init_state=ArticulationCfg.InitialStateCfg(pos=tuple(pose[:3]), rot=tuple(pose[3:]), joint_pos=dict(zip(scene_autho__JOINTS, map(float, expand(layout['active_joints'][side]))))), actuators={'active': ImplicitActuatorCfg(joint_names_expr=list(scene_autho__ACTIVE), stiffness=float(getattr(args, 'active_stiffness', 10.0)), damping=0.2, effort_limit_sim=(getattr(args, 'load_parameters', None) or scene_autho__LEGACY_LOAD_PARAMETERS).effort_limit_nm, velocity_limit_sim=ACTIVE_VELOCITY_LIMIT_RAD_S), 'passive': ImplicitActuatorCfg(joint_names_expr=[n for n in scene_autho__JOINTS if n not in scene_autho__ACTIVE], stiffness=0.0, damping=0.0, effort_limit_sim=0.0, velocity_limit_sim=passive_velocity_limit(getattr(args, 'passive_velocity_limit_rad_s', PASSIVE_VELOCITY_MIN_RAD_S)))})
         if getattr(args, 'palm_transport', 'fixed_pose') == 'driven_carriage':
             from dh116.hand.kinematics import JOINT_NAMES
-            from dh116.hand.kinematics import palm_mount__CONTRACT as WRIST
+            from dh116.hand.kinematics import palm_mount__CONTRACT as _DEFAULT_WRIST
             from dh116.hand.kinematics import ANGULAR_JOINT_NAMES
             from dh116.hand.kinematics import ROTATION_CONTRACT
+            WRIST = getattr(args, 'mount_contract', None) or _DEFAULT_WRIST
             cfg.actuators['wrist'] = ImplicitActuatorCfg(joint_names_expr=list(JOINT_NAMES), stiffness=WRIST['stiffness_n_m'], damping=WRIST['damping_n_s_m'], effort_limit_sim=WRIST['effort_limit_n'], velocity_limit_sim=WRIST['velocity_limit_m_s'])
             if getattr(args, 'free_wrist_grasp', False):
                 cfg.actuators['wrist_rotation'] = ImplicitActuatorCfg(joint_names_expr=list(ANGULAR_JOINT_NAMES), stiffness=ROTATION_CONTRACT['stiffness_nm_rad'], damping=ROTATION_CONTRACT['damping_nms_rad'], effort_limit_sim=ROTATION_CONTRACT['effort_limit_nm'], velocity_limit_sim=ROTATION_CONTRACT['velocity_limit_rad_s'])
         hands.append(_author_cfg(cfg))
         if getattr(args, 'palm_transport', 'fixed_pose') == 'driven_carriage':
             from dh116.hand.kinematics import author_mount
-            author_mount(sim.stage, f'{prefix}/{side}Hand', rotation=bool(getattr(args, 'free_wrist_grasp', False)))
+            author_mount(sim.stage, f'{prefix}/{side}Hand', rotation=bool(getattr(args, 'free_wrist_grasp', False)), mount_contract=getattr(args, 'mount_contract', None))
         if hand_material is not None:
             (paths, binding_report) = bind_hand_materials(sim.stage, f'{prefix}/{side}Hand', hand_material, hand_profile['hand_contact_material'], pad_material)
             hand_colliders[side] = paths

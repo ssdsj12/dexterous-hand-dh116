@@ -71,6 +71,15 @@ palm_mount__CONTRACT = dict(
     reset='teleport_anchor_and_zero_carriage',
     qualification='diagnostic_candidate',
 )
+ROUTING_MOUNT_CONTRACT = dict(
+    palm_mount__CONTRACT,
+    version='driven_wrist_carriage_routing_v1',
+    effort_limit_n=150.0,
+    velocity_limit_m_s=0.25,
+    limit_m=0.42,
+    tracking_guard_m=0.008,
+    linear_speed_guard_m_s=0.30,
+)
 WRIST_ANGULAR = ('wrist_roll', 'wrist_pitch', 'wrist_yaw')
 ROTATION_CONTRACT = dict(version='external_wrist_rotation_v1', motion='intrinsic_XYZ_revolute_drives', angle_limit_rad=palm_mount__math.pi / 2, stiffness_nm_rad=40.0, damping_nms_rad=4.0, effort_limit_nm=2.0, velocity_limit_rad_s=1.0, calibration_status='simulation_estimate', mechanism='external_support_not_DH116_finger_dof', usd_angle_unit='degree', readback_angle_unit='rad')
 
@@ -88,7 +97,8 @@ def _owned(value):
         value = value.detach().cpu().numpy()
     return joint_targe_readb__np.array(value, copy=True)
 
-def author_mount(stage, hand_path, rotation=False):
+def author_mount(stage, hand_path, rotation=False, *, mount_contract=None):
+    mount_cfg = palm_mount__CONTRACT if mount_contract is None else mount_contract
     from pxr import Gf
     from pxr import UsdGeom
     from pxr import UsdPhysics
@@ -128,15 +138,15 @@ def author_mount(stage, hand_path, rotation=False):
         j = joint_type.Define(stage, hand_path + '/' + name)
         j.CreateBody0Rel().SetTargets([links[i]])
         j.CreateBody1Rel().SetTargets([links[i + 1]])
-        limit = palm_mount__math.degrees(ROTATION_CONTRACT['angle_limit_rad']) if angular else palm_mount__CONTRACT['limit_m']
+        limit = palm_mount__math.degrees(ROTATION_CONTRACT['angle_limit_rad']) if angular else mount_cfg['limit_m']
         j.CreateAxisAttr(axis)
         j.CreateLowerLimitAttr(-limit)
         j.CreateUpperLimitAttr(limit)
         drive = UsdPhysics.DriveAPI.Apply(j.GetPrim(), 'angular' if angular else 'linear')
         drive.CreateTypeAttr('force')
-        drive.CreateStiffnessAttr(ROTATION_CONTRACT['stiffness_nm_rad'] if angular else palm_mount__CONTRACT['stiffness_n_m'])
-        drive.CreateDampingAttr(ROTATION_CONTRACT['damping_nms_rad'] if angular else palm_mount__CONTRACT['damping_n_s_m'])
-        drive.CreateMaxForceAttr(ROTATION_CONTRACT['effort_limit_nm'] if angular else palm_mount__CONTRACT['effort_limit_n'])
+        drive.CreateStiffnessAttr(ROTATION_CONTRACT['stiffness_nm_rad'] if angular else mount_cfg['stiffness_n_m'])
+        drive.CreateDampingAttr(ROTATION_CONTRACT['damping_nms_rad'] if angular else mount_cfg['damping_n_s_m'])
+        drive.CreateMaxForceAttr(ROTATION_CONTRACT['effort_limit_nm'] if angular else mount_cfg['effort_limit_n'])
         j.CreateLocalPos0Attr(Gf.Vec3f(0))
         j.CreateLocalPos1Attr(Gf.Vec3f(0))
         j.CreateLocalRot0Attr(Gf.Quatf(1))

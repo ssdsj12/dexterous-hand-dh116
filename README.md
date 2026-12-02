@@ -23,6 +23,7 @@ bash scripts/python.sh -B -m pytest -q tests
 | scripts/train_teacher.py | 无相机 Teacher PPO、控制窗验证、冻结 Actor 的原生双目回放 |
 | scripts/train_student.py | 封存数据的状态监督/BC，保留独立初态持出与准入 |
 | scripts/run_student.py | Actor-only双RGB部署推理 |
+| scripts/run_routing.py | 柔性线缆布线原生闭环专家运行与批量评测入口 |
 
 构建使用vendor/ropesim和当前源码；build/scene_bundle保存真实SDF、完整凸包与独立的计划初态/实测Reset，不上传原始数据。新克隆需配置经过SHA核验的本地输入，不会自动伪造几何或监督。
 
@@ -98,6 +99,104 @@ bash scripts/python.sh -B scripts/train_teacher.py \
 
 测试覆盖PPO/Adam/RNG恢复、原网络数值基线、4096样本KL、局部Reset隔离、真实flat接触规约、1µm守卫和SDF边界回退、Student信息隔离及固定双RGB时序合同。
 
+## 柔性线缆布线
+
+### 首版交付与物理规格
+
+Isaac 原生闭环专家能够在已知治具位姿下，从无端支架的桌面起手，完成固定板一柱一孔 `one_peg_one_bore` 的取线、坐钉、穿孔、出口换手及拉穿保持。单孔另复现水平、上倾 15°、上倾 30°和外偏 15°。成功以实际出口接夹后净拉穿至少 **26 mm**、连续保持至少 **0.500 s**、前序过钉合规与 480 Hz 峰值段扫穿透不超过 **0.15 mm** 判定。
+
+| 项目 | 首版验证配方 |
+|---|---|
+| 线缆 | 长 **1.0 m**、直径 **10 mm**、弯曲刚度 **EI = 0.009 N·m²**。采用 **81 节点**，标称相邻间距 **12.5 mm** |
+| 孔套 | **16 mm** 净孔、**4 mm** 轴向薄壁，线与孔理论单侧间隙 **3 mm**。带入口倒角的水密网格用于烘焙 DeformX SDF，PhysX 使用保留孔腔的凸扇区碰撞 |
+| 时钟与运行 | **480 Hz** 物理、**60 Hz** 控制，**0 次 PPO 更新**。表中原生进程均正常关闭并自然退出 **0** |
+
+同一根 1 m 线在 41 节点下的标称间距为 25 mm。41 与 81 节点均通过空中水平孔对照，同轮桌面水平孔对照分别为 0/2 和 2/2。首版因此采用 81 节点，并在相邻节点之间做连续线段扫掠。
+
+### 模块与闭环状态机
+
+| 模块 | 职责 |
+|---|---|
+| `src/dh116/physics/bore.py` | 构建水密带孔网格与凸扇区，烘焙并复测孔口 SDF。提供相邻节点线段的扫掠检测，由运行时每个 480 Hz 物理步采样 |
+| `src/dh116/env/routing.py`、`configs/tasks/routing.json` | 构建无端支架桌面、固定板及孔套和绕线柱。在 USD 和求解器中核对未使用治具槽的隔离。提供六种单孔和一柱一孔配方 |
+| `src/dh116/rl/routing.py`、`scripts/run_routing.py` | 读取实测手部、线缆和接触状态，执行分阶段闭环专家。提供场景规划、原生运行、试验参数和逐组回执 |
+
+一柱一孔的桌面主路径包含 11 个阶段。
+
+~~~text
+pickup_descend → pickup_raise_for_power → airborne_power_wrap
+  → dual_handoff_lift → terminal_regrasp → whole_wire_lift
+  → route_peg → thread_send → thread_bypass → thread_receive → thread_pull
+~~~
+
+右手先下探并捏住线，左手在局部离桌后接稳并包握。双臂共抬后，右手在空中重抓线尾。整线离桌后坐钉并送线，右手卸载绕到孔口另一侧，重新夹持并拉穿保持。单孔走相应子路径。 `RoutingAnchorLedger` 记录左右手的材料站位、计划松开及新锚点，出口接夹驻留合格后登记换手。
+
+### 关键工程改动
+
+1. **桌面起抓和交接。** 将右手 `finger11`、`finger12` 和 `finger21` 的实测阻尼从 **0.20** 提高到 **0.70 N·m·s/rad**。包络切入时维持单调保压，左掌承载确认后双臂共抬。
+2. **空中重抓。** 实测右手碰撞网格相对桌面的净空，满足条件后切入 `R_SEND_Y_QUAT_WXYZ`，再根据线尾位置和切向重抓。
+3. **出口绕孔。** 上倾 30° 和一柱一孔使用实测接触法向的反向撤离方向。每段平移检查桌面、孔套及在用治具的净空，全手载荷低于 **0.015 N** 后才进入绕行。
+4. **坐钉和送线。** 使绕线路径靠近孔的纵向平面，左手坐钉位内收后移，并限制前送，给 `+X` 钉端留出防滑脱余量。一柱一孔最大送线行程为 **125 mm**，保留右手夹点与孔心之间的 10 mm 轴向进给余量。
+5. **抖动对齐。** 右指绑定实测节点 51，左掌以节点 35 注册查询框，随弯曲线缆连续投影，接管时锁存实测材料站位。半径 2 mm 的桌面平移下，R10 的 **19** 个前段失败样本全部越过起抬与包络交接。沿用同批种子的完整回合成绩从 **9/30** 提升到 **26/30**。
+
+### P1–P3 原生验收
+
+| 阶段与用例 | 结果 | 480 Hz 峰值段扫穿透 |
+|---|---|---:|
+| P1 Gate 1A，水平孔空中，41 节点 | **2/2** | 0.0132 mm |
+| P1 Gate 1A，水平孔空中，81 节点 | **2/2** | 0.1033 mm |
+| P1 Gate 1B，水平孔桌面，41 / 81 节点对照 | **0/2** / **2/2** | 81 节点 0.1101 mm |
+| P2 桌面水平孔 `horizontal_single_bore` | **2/2** | 0.1000 mm |
+| P2 桌面上倾 15° `up15_single_bore` | **2/2**，历史复现回执 | 0.1365 mm |
+| P2 桌面上倾 30° `up30_single_bore` | **2/2** | 0.0235 mm |
+| P2 桌面外偏 15° `outward15_single_bore` | **2/2**，历史复现回执 | 0.1162 mm |
+| P2 桌面上倾 45° `up45_single_bore` | **0/2**，边界归档 | 0.0324 mm |
+| P2 桌面下倾 15° `down15_single_bore` | **0/2**，边界归档 | 0.1014 mm |
+| P3 一柱一孔桌面，标称 | **2/2** | 0.0962 mm |
+| P3 一柱一孔桌面，+Y 定向扰动 | **2/2** | 0.0770 mm |
+| P3 一柱一孔桌面，30 次正式抖动 | **26/30（86.7%）** | **0.0967 mm** |
+
+正式评测达到按成功次数定义的 **23/30** 门槛，Wilson 95% 置信区间为 **70.3%–94.7%**。成功回合平均净拉穿 **37.553 mm**、最小 **34.026 mm**，均连续保持 **0.500 s**。四次失败均在 `thread_bypass`。15 组各运行两路，由 GPU 0 和 2 执行。沿用 R10 种子 `2026120203` 至 `2026120217`，两手和线在半径 **2 mm** 的桌面圆盘内共同偏移，治具固定。
+
+历史三抓法的 **49 个顶层字段**与当期布线 `routing_native_r11` 分区登记。P1、P2 和 P3 的每份回执、源码及求解器身份可按 SHA-256 核验。[布线及历史资格登记](configs/runtime/readiness.json)
+
+~~~text
+routing_source_sha256: d2ccd86fec34a521b8d8c0cf5f89a60bd5e749e3430cc3947f3e968c1590d6ff
+ropesim_binary_sha256: 79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5
+~~~
+
+### 快速复现与回归
+
+下例在本项目目录和经核验的 Isaac/CUDA 环境下执行。原生复现需要本地 SHA 绑定的段接触候选 manifest、求解器及配套资格回执。发布分支提供入口和回执索引，复现所需构建和运行产物由本地环境提供。每次原生调用执行一组两路，选择当前空闲 GPU，并使用新的输出目录。
+
+~~~bash
+cd /mnt/mydisk/xk/dh116
+routing_manifest=build/bore-segment-contact-r19/routing_manifest.json
+
+bash scripts/python.sh scripts/run_routing.py \
+  --board horizontal_single_bore --start-mode tabletop --nodes 81 \
+  --num-envs 2 --trials 1 --max-windows 2040 --gpu 0 --outer-timeout-s 720 \
+  --segment-contact-manifest "$routing_manifest" \
+  --output runs/routing-repro-horizontal
+
+bash scripts/python.sh scripts/run_routing.py \
+  --board one_peg_one_bore --start-mode tabletop --nodes 81 \
+  --num-envs 2 --trials 1 --max-windows 2400 --gpu 2 --outer-timeout-s 720 \
+  --segment-contact-manifest "$routing_manifest" \
+  --output runs/routing-repro-one-peg-one-bore
+
+bash scripts/python.sh -B -m pytest -q tests
+git diff --check
+~~~
+
+复现正式抖动设置时，对一柱一孔命令逐组增加 `--jitter-mm 2.0 --seed <seed>` 并分配独立输出目录。原生摘要为各输出目录内的 `routing_receipt.json`。本次全量 CPU/CUDA 回归为 **319 passed**。
+
+### 边界与后续路线
+
+- **边界姿态**：上倾 45° 的归档样本卡在重新夹持恢复，下倾 15° 的样本卡在孔出口接夹。正式一柱一孔的四次失败均因绕孔前全手残余载荷仍高于卸载门槛。
+- **P4 感知与规格扩展**：对照真值与双目估计的孔心、孔轴和线缆中心线，逐项验证线长、直径与 EI 的变化，以及更复杂固定板的复现范围。
+- **P5 学习评测**：在线比较闭环专家和 Fixture-Aware PIGNN 修正，用已核验轨迹对照 Student 的 BC 与 BC＋DAgger，并分别在留出的治具和线材上评测。
+
 ## 源码树
 
 ~~~text
@@ -111,12 +210,14 @@ src/dh116/env/__init__.py
 src/dh116/env/cameras.py
 src/dh116/env/contracts.py
 src/dh116/env/lifecycle.py
+src/dh116/env/routing.py
 src/dh116/env/scene.py
 src/dh116/hand/__init__.py
 src/dh116/hand/articulation.py
 src/dh116/hand/kinematics.py
 src/dh116/hand/safety.py
 src/dh116/physics/__init__.py
+src/dh116/physics/bore.py
 src/dh116/physics/diagnostics.py
 src/dh116/physics/geometry.py
 src/dh116/physics/runtime.py
@@ -129,11 +230,14 @@ src/dh116/rl/device.py
 src/dh116/rl/ppo.py
 src/dh116/rl/qualification.py
 src/dh116/rl/reward.py
+src/dh116/rl/routing.py
 src/dh116/rl/student_data.py
 src/dh116/rl/student_model.py
 src/dh116/rl/teacher.py
 src/dh116/rl/training.py
 ~~~
+
+布线配方位于 `configs/tasks/routing.json`，由布线场景构建和原生入口共同读取。
 
 ## 数据和发布
 
