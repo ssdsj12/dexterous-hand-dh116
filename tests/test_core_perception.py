@@ -1530,3 +1530,333 @@ def test_v6_masks_and_runtime_accept_uint8_without_changing_float():
     expected = estimate.estimate(view.float().mul_(1. / 255.), other.float().mul_(1. / 255.))
     assert len(actual) == 2
     assert [lane.as_dict() for lane in actual] == [lane.as_dict() for lane in expected]
+
+
+
+def test_v7_low_slope_uses_anchor_calibrated_disparity_without_overriding_steep_geometry():
+    import numpy as np
+
+    from dh116.physics.routing_perception import _dlo_v7_blend_disparity
+
+    columns = np.array([42.5, 51.5, 60.5, 69.5, 78.5, 160.5, 169.5])
+    slopes = np.array([.70, .40, .60, .03, .90, .0, .0])
+    geometry = np.array([18., 18., 18., np.nan, 21., np.nan, np.nan])
+    learned = np.array([17., 17., 17., 17., 30., 19., 19.])
+    quality = np.array([.95, .95, .95, .95, .90, .95, 0.])
+    texture = np.full_like(geometry, np.nan)
+    result = _dlo_v7_blend_disparity(columns, slopes, geometry, learned, quality, texture, (8., 40.))
+    np.testing.assert_allclose(result[:5], [18., 18., 18., 18., 21.], atol=.05)
+    np.testing.assert_allclose(result[5], 19.)
+    assert np.isnan(result[6])
+
+
+def test_v7_near_horizontal_depth_requires_two_supported_eyes():
+    import torch
+
+    from dh116.physics.routing_perception import _dlo_v7_ridge_depth
+
+    height, width = 12, 20
+    disparity = torch.full((1, 2, height, width), 3.75)
+    ridges = torch.empty((1, 2, width, 2))
+    ridges[..., 0] = 6.5
+    ridges[..., 1] = .99
+    flow = _dlo_v7_ridge_depth(disparity, ridges, (2., 10.))
+    torch.testing.assert_close(flow[0, 5:, 0], torch.full((width - 5,), 3.75))
+    assert not flow[0, :4, 1].any()
+    assert (flow[0, 5:, 1] >= .9).all()
+    ridges[0, 1, :, 1] = 0.
+    assert not _dlo_v7_ridge_depth(disparity, ridges, (2., 10.))[..., 1].any()
+
+
+
+def test_v7_recovers_textureless_horizontal_wire_with_reciprocal_native_disparity():
+    import numpy as np
+
+    from dh116.physics.routing_perception import _RectifiedPair, _dlo_v6_wire
+
+    h, w = 72, 120
+    k = [[100., 0., 60.], [0., 100., 36.], [0., 0., 1.]]
+    l, r = np.eye(4), np.eye(4)
+    r[0, 3] = .08
+    pair = _RectifiedPair(StereoCalibration(k, k, l, r, w, h, .08))
+    ridges = np.zeros((2, w, 2))
+    ridges[..., 0] = 35.5
+    ridges[0, 23:100, 1] = .99
+    ridges[1, 13:90, 1] = .99
+    learned = np.column_stack((np.full(w, 10.), ridges[0, :, 1]))
+    no_texture = np.full(w, -1.)
+    no_tip = (None, 0., None)
+    fit = _dlo_v6_wire(pair, (4., 18.), ridges, no_texture, h, no_tip,
+                       np.zeros((2, 2)), False, np.zeros(2), learned=learned, source_version=7)
+    assert fit.valid and len(fit.points_m) >= 20 and not fit.tip_valid
+    np.testing.assert_allclose(fit.points_m[:, 2], .8, atol=.001)
+    fit_without_depth = _dlo_v6_wire(pair, (4., 18.), ridges, no_texture, h, no_tip,
+                                     np.zeros((2, 2)), False, np.zeros(2), source_version=6)
+    assert not fit_without_depth.valid
+
+
+def test_v7_foreground_match_refines_known_native_disparity():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet
+
+    values = torch.rand((2, 6, 40, 48), generator=torch.Generator().manual_seed(30))
+    values[:, -1] = 0.
+    values[:, -1, 19:22, 10:34] = 1.
+    stereo = torch.stack((values, values.roll(-8, dims=-1)), dim=1)
+    seeds = torch.tensor([[[27., 20.]], [[22., 20.]]]).expand(2, 5, 2)[None].expand(2, 2, 5, 2)
+    confidence = torch.ones((2, 2, 5))
+    model = StereoDLOFixtureNet(version=7)
+    refined, support = model._refine_v7_epipolar(stereo, seeds, confidence)
+    disparity = refined[:, 0, :, 0] - refined[:, 1, :, 0]
+    torch.testing.assert_close(disparity, torch.full_like(disparity, 8.), atol=.20, rtol=0.)
+    torch.testing.assert_close(refined[:, 0, :, 1], refined[:, 1, :, 1])
+    assert (support[..., 1] < .1).all()
+
+
+def test_v7_dense_disparity_requires_fused_stereo():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet
+
+    images = torch.randint(0, 256, (1, 2, 3, 48, 80), generator=torch.Generator().manual_seed(32),
+                           dtype=torch.uint8)
+    stereo = StereoDLOFixtureNet(version=7).eval()
+    mono = StereoDLOFixtureNet(version=7, fuse_epipolar=False).eval()
+    with torch.inference_mode():
+        matching = stereo.forward_half(images)
+        independent = mono.forward_half(images)
+        other = images.clone()
+        other[:, 1] = torch.roll(other[:, 1], 9, dims=-1)
+        changed = mono.forward_half(other)
+    assert matching["disparity"].shape == (1, 2, 48, 80)
+    assert matching["disparity"].dtype == torch.float32
+    assert matching["disparity"].isfinite().all()
+    assert "disparity" not in independent
+    torch.testing.assert_close(independent["wire"][:, 0], changed["wire"][:, 0], atol=0., rtol=0.)
+
+
+def test_v7_calibrated_translation_preserves_rectified_disparity_and_ignores_padding():
+    import torch
+    from scripts.train_stereo_dlo import _pair_translation
+
+    rgb = torch.arange(2 * 2 * 3 * 6 * 8).reshape(2, 2, 3, 6, 8).float()
+    wire = torch.zeros(2, 2, 6, 8)
+    wire[:, :, 2, 2:5] = 1
+    k = torch.eye(3).repeat(2, 2, 1, 1)
+    k[:, :, 0, 2] = 4
+    k[:, :, 1, 2] = 3
+    xy = torch.tensor([[[[4.5, 2.5], [7.5, .5]], [[2.5, 2.5], [5.5, .5]]]]).repeat(2, 1, 1, 1)
+    wire_xy = xy - .5
+    pose = torch.eye(4).repeat(2, 2, 1, 1)
+    tangent = torch.stack((wire, torch.zeros_like(wire)), dim=2)
+    targets = dict(wire=wire, reliability=wire.clone(), tangent=tangent, k=k, landmark_xy=xy,
+                   landmark_valid=torch.ones(xy.shape[:-1], dtype=torch.bool),
+                   wire_geometry_xy=wire_xy, disparity=wire * 2.,
+                   disparity_valid=wire.bool(), calibration_poses=pose)
+    offset = torch.tensor([[1, -1], [-2, 2]])
+    shifted_rgb, out = _pair_translation(rgb, targets, offset)
+
+    torch.testing.assert_close(shifted_rgb[0, :, :, 1, 4], rgb[0, :, :, 2, 3])
+    torch.testing.assert_close(shifted_rgb[0, :, :, 1, 0], rgb[0, :, :, 2, 0])
+    assert not out['pixel_valid'][0, 0, 1, 0] and not out['pixel_valid'][0, 0, -1].any()
+    assert not out['wire'][0, :, :, 0].any()
+    assert not out['disparity_valid'][0, :, :, 0].any()
+    torch.testing.assert_close(out['tangent'][0, :, :, 1, 4], tangent[0, :, :, 2, 3])
+    torch.testing.assert_close(out['disparity'][out['disparity_valid']],
+                               torch.full_like(out['disparity'][out['disparity_valid']], 2.))
+    torch.testing.assert_close(out['landmark_xy'], xy + offset[:, None, None])
+    torch.testing.assert_close(out['wire_geometry_xy'], wire_xy + offset[:, None, None])
+    new_k = k.clone()
+    new_k[:, :, :2, 2] += offset[:, None]
+    torch.testing.assert_close(out['k'], new_k)
+    torch.testing.assert_close(out['calibration_poses'], pose)
+    assert not out['landmark_valid'][0, :, 1].any()
+    assert out['landmark_valid'][0, :, 0].all()
+    assert out['landmark_map_valid'].shape == (2, 1, 3, 4)
+    assert not out['landmark_map_valid'][0, 0, :, 0].any()
+
+
+def test_v7_temporal_fixture_requires_certified_inliers_and_revises_early_cluster():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingBoreEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    tracker = RoutingStereoTemporalFilter(())
+    xyz = np.array([.35, .20, .80])
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None,
+                               False, False, 0., False, False, 'empty', 0.,
+                               source='bilateral_markerless_full_resolution_v7')
+    bore = RoutingBoreEstimate('bore_0', xyz, np.array([0., 1., 0.]), xyz, valid=True,
+                               confidence=.95, reprojection_rms_px=.20,
+                               source='bilateral_markerless_v7_bore_center')
+
+    def update(frame, shift=0., confidence=.95, error=.20, valid=True, trial=0):
+        center = xyz + [0., shift, 0.]
+        measured = replace(bore, center_m=center, entry_m=center, valid=valid,
+                           confidence=confidence, reprojection_rms_px=error)
+        result = tracker.update(RoutingStereoEstimate(wire, (measured,), 'calibrated'),
+                                timestamp_s=frame / 60., trial=trial)
+        return result.bores[0]
+
+    assert not update(0, confidence=.42).valid
+    assert not update(1, error=4.).valid
+    assert not update(2, .080).valid
+    provisional = update(3, .079)
+    assert provisional.valid and provisional.validation == 'provisional' and provisional.temporal_samples == 2
+    # Two later inliers do not retroactively change the first provisional result.
+    for frame, offset in enumerate((-.001, .003, -.002, .000, .001, .000), 4):
+        locked = update(frame, offset)
+    assert locked.valid and locked.validation == 'locked' and locked.temporal_samples == 6
+    np.testing.assert_allclose(locked.center_m, xyz, atol=.002)
+    np.testing.assert_allclose(provisional.center_m, xyz + [0., .0795, 0.], atol=.002)
+    assert locked.grid_cell is None and locked.axial_thickness_m is None
+    assert update(10, valid=False).validation == 'occluded'
+    assert not update(0, trial=1).valid
+
+
+def test_v7_temporal_tip_attenuates_sparse_ray_outlier_but_passes_supported_motion():
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    tracker = RoutingStereoTemporalFilter(())
+
+    def update(t, depth, ridge_depth):
+        points = np.array([[ridge_depth, .42, .55], [ridge_depth, .46, .55], [ridge_depth, .49, .55]])
+        tip = np.array([depth, .49, .55])
+        wire = RoutingWireEstimate(points, np.zeros(3, dtype=int), .07, tip, np.array([0., 1., 0.]),
+                                   True, True, .92, False, False, 'observed', .8,
+                                   tip_source='bilateral_supported_tip_landmark', tip_confidence=.98,
+                                   source='bilateral_markerless_full_resolution_v7')
+        obs = RoutingStereoEstimate(wire, (), 'calibrated', view_depth_axis_xyz=np.array([1., 0., 0.]))
+        return tracker.update(obs, timestamp_s=t, trial=0).wire
+
+    np.testing.assert_allclose(update(0., .40, .40).tip_m, [.40, .49, .55])
+    outlier = update(.30, .457, .40)
+    assert outlier.tip_valid and outlier.tip_source == 'measured_depth_damped'
+    assert .40 <= outlier.tip_m[0] < .420
+    moved = update(.45, .485, .485)
+    np.testing.assert_allclose(moved.tip_m, [.485, .49, .55])
+
+
+def test_v7_peg_lock_ignores_uncertified_endpoints_and_survives_occlusion():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingPegEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    tracker = RoutingStereoTemporalFilter(())
+    endpoints = np.array([[.33, .21, .64], [.43, .21, .64]])
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None,
+                               False, False, 0., True, False, 'empty', 0.,
+                               source='bilateral_markerless_full_resolution_v7')
+    peg = RoutingPegEstimate(endpoints, np.array([1., 0., 0.]), True,
+                             reason='observed_markerless_v7', confidence=.95, epipolar_error_px=.4)
+
+    def update(frame, measured):
+        obs = RoutingStereoEstimate(wire, (), 'calibrated', peg=measured)
+        return tracker.update(obs, timestamp_s=frame / 60., trial=0).peg
+
+    assert not update(0, replace(peg, epipolar_error_px=None)).valid
+    assert not update(1, peg).valid
+    provisional = update(2, peg)
+    assert provisional.reason == 'provisional_markerless_v7' and provisional.temporal_samples == 2
+    for frame in range(3, 6):
+        locked = update(frame, peg)
+    assert locked.reason == 'locked_markerless_v7' and locked.temporal_samples == 5
+    hidden = update(6, RoutingPegEstimate(reason='endpoints_not_visible'))
+    assert hidden.valid and hidden.reason == 'locked_markerless_v7'
+    np.testing.assert_array_equal(hidden.endpoints_m, locked.endpoints_m)
+
+
+
+def test_v7_native_estimator_decodes_batched_rgb_for_both_model_modes(tmp_path):
+    import numpy as np
+    import torch
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator, load_stereo_dlo
+    from dh116.physics.stereo_dlo_net import DLO_CHECKPOINT_SCHEMA_V7, StereoDLOFixtureNet
+
+    width, height = 80, 48
+    k = [[75., 0., 40.], [0., 75., 24.], [0., 0., 1.]]
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .08
+    cal = StereoCalibration(k, k, left, right, width, height, .08)
+    rgb = torch.randint(0, 256, (2, 3, height, width), generator=torch.Generator().manual_seed(32),
+                        dtype=torch.uint8)
+    for fused in (False, True):
+        model = StereoDLOFixtureNet(version=7, fuse_epipolar=fused).eval()
+        checkpoint = tmp_path / f'stereo-{fused}.pt'
+        torch.save(dict(model=model.state_dict(), schema=DLO_CHECKPOINT_SCHEMA_V7,
+                        fuse_epipolar=fused, input_shape=(height, width)), checkpoint)
+        model = load_stereo_dlo(checkpoint)
+        estimator = RoutedStereoEstimator(cal, far_m=1.8, markerless_model=model)
+        observations = estimator.estimate(rgb, rgb.roll(-9, dims=-1))
+        assert len(observations) == 2
+        for observation in observations:
+            assert observation.wire.source == 'bilateral_markerless_full_resolution_v7'
+            assert observation.bores[0].source == 'bilateral_markerless_v7_bore_center'
+            np.testing.assert_array_equal(observation.view_origin_xyz, [0., 0., 0.])
+
+
+def test_v7_mature_bore_lock_ignores_one_outlier_and_suspends_after_coherent_conflict():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingBoreEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    xyz = np.array([.35, .20, .80])
+    tracker = RoutingStereoTemporalFilter(())
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None,
+                               False, False, 0., True, False, 'empty', 0.,
+                               source='bilateral_markerless_full_resolution_v7')
+    bore = RoutingBoreEstimate('bore_0', xyz, valid=True, confidence=.95, reprojection_rms_px=.2,
+                               source='bilateral_markerless_v7_bore_center')
+
+    def update(frame, offset=0., depth=0.):
+        measured = replace(bore, center_m=xyz + [depth, offset, 0.])
+        obs = RoutingStereoEstimate(wire, (measured,), 'calibrated', view_depth_axis_xyz=np.array([1., 0., 0.]))
+        return tracker.update(obs, timestamp_s=frame / 60., trial=0).bores[0]
+
+    for frame in range(30):
+        locked = update(frame)
+    assert locked.valid and locked.validation == 'locked'
+    assert update(30, .080).valid
+    assert update(31, -.070).valid
+    assert update(32, .080).valid
+    assert update(33, .082).valid
+    conflict = update(34, .079)
+    assert not conflict.valid and conflict.validation == 'conflict_fallback'
+    np.testing.assert_array_equal(conflict.center_m, locked.center_m)
+    assert update(35).valid
+    for frame in range(36, 42):
+        retained = update(frame, depth=.055)
+        assert retained.valid and retained.validation == 'conflict'
+        np.testing.assert_array_equal(retained.center_m, locked.center_m)
+
+
+
+def test_v7_sparse_grid_sampler_matches_calibrated_pixel_gather():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import _sample_native
+
+    rng = torch.Generator().manual_seed(35)
+    views = torch.randn((2, 2, 5, 60, 80), generator=rng)
+    pixels = torch.rand((2, 2, 5, 9, 25, 2), generator=rng).mul_(84.).sub_(2.)
+    expected = _sample_native(views, pixels)
+    actual = _sample_native(views, pixels, use_grid=True)
+    torch.testing.assert_close(actual, expected, atol=5.e-5, rtol=1.e-5)

@@ -673,12 +673,65 @@ def balanced_appearance_order(profiles, rng):
     return rng.permutation(np.concatenate(balanced))
 
 
-def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, augment=False,
-                 strong_appearance=False, v5_geometry=False, v6_native=False):
+def _pair_translation(rgb, targets, offset):
+    """Translate both eyes and the calibrated labels on one shared integer grid."""
     import torch
 
+    batch, _, _, height, width = rgb.shape
+    source_x = torch.arange(width, device=rgb.device)[None, None, :] - offset[:, 0, None, None]
+    source_y = torch.arange(height, device=rgb.device)[None, :, None] - offset[:, 1, None, None]
+    valid = ((source_x >= 0) & (source_x < width) & (source_y >= 0) & (source_y < height))
+    source = (source_y.clamp(0, height - 1) * width + source_x.clamp(0, width - 1)).flatten(1)
+
+    def shift(tensor):
+        shape = tensor.shape
+        flat = tensor.reshape(batch, -1, height * width)
+        return flat.gather(-1, source[:, None].expand_as(flat)).reshape(shape)
+
+    result = dict(targets)
+    result['pixel_valid'] = valid[:, None]
+    # A coarse pixel is valid only if the corresponding native 2x2 block
+    # contains genuine samples rather than shifted RGB padding.
+    result['landmark_map_valid'] = (
+        valid[:, None, 0::2, 0::2] & valid[:, None, 1::2, 0::2]
+        & valid[:, None, 0::2, 1::2] & valid[:, None, 1::2, 1::2])
+    for key in ('wire', 'reliability', 'tangent', 'disparity', 'disparity_valid'):
+        if key in targets:
+            value = shift(targets[key])
+            mask = valid.reshape(batch, *((1,) * (value.ndim - 3)), height, width)
+            result[key] = value.masked_fill(~mask, 0)
+    result['wire_geometry_xy'] = targets['wire_geometry_xy'] + offset[:, None, None]
+    result['k'] = targets['k'].clone()
+    result['k'][:, :, :2, 2] += offset[:, None]
+    xy = targets['landmark_xy'] + offset[:, None, None]
+    upper = xy.new_tensor([width - .5, height - .5])
+    result['landmark_xy'] = xy
+    result['landmark_valid'] = targets['landmark_valid'] & ((xy >= .5) & (xy <= upper)).all(-1)
+    for key, scale, sigma in (('native_landmarks', 1, 1.5), ('landmarks', 2, 1.)):
+        coords = xy / scale - .5
+        x = torch.arange(width // scale, device=rgb.device) - coords[..., 0, None]
+        y = torch.arange(height // scale, device=rgb.device) - coords[..., 1, None]
+        mask = result['pixel_valid'] if scale == 1 else result['landmark_map_valid']
+        label = torch.exp(-.5 * (x[..., None, :].square() + y[..., :, None].square()) / sigma**2)
+        result[key] = label * mask[:, :, None] * result['landmark_valid'][..., None, None]
+    return shift(rgb), result
+
+
+def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, augment=False,
+                 strong_appearance=False, v5_geometry=False, v6_native=False,
+                 translate_native=False, include_wire_disparity=False):
+    import torch
+
+    indices = None
+
     def take(name):
-        return torch.from_numpy(np.array(data[name][ids], copy=True)).to(device)
+        nonlocal indices
+        source = data[name]
+        if torch.is_tensor(source):
+            if indices is None:
+                indices = torch.as_tensor(ids, device=source.device, dtype=torch.long)
+            return source.index_select(0, indices).to(device)
+        return torch.from_numpy(np.array(source[ids], copy=True)).to(device)
 
     h, w = data['rgb'].shape[-2:]
     coords = take('landmarks')
@@ -702,10 +755,12 @@ def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, au
         landmark_valid[:, :, 3] = visible_ring & inside & (optical[..., 2] > 0.)
         coords[:, :, 3] = torch.where(landmark_valid[:, :, 3, None], center_px, 0.)
         camera_depth[:, 3] = optical[:, 0, 2]
-    x = torch.arange(w, device=device) - coords[..., 0, None]
-    y = torch.arange(h, device=device) - coords[..., 1, None]
-    sigma = 1.5 if native else 1.2
-    landmarks = torch.exp(-.5 * (x[..., None, :].square() + y[..., :, None].square()) / sigma**2)
+    landmarks = None
+    if not translate_native:
+        x = torch.arange(w, device=device) - coords[..., 0, None]
+        y = torch.arange(h, device=device) - coords[..., 1, None]
+        sigma = 1.5 if native else 1.2
+        landmarks = torch.exp(-.5 * (x[..., None, :].square() + y[..., :, None].square()) / sigma**2)
     wire = take('wire').float()
     if not v5_geometry:
         cue, disparity_valid = take('disparity').float(), wire
@@ -743,7 +798,7 @@ def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, au
     targets = dict(wire=wire, reliability=take('reliability').float(),
                    tangent=take('tangent').float().div_(127.), landmarks=landmarks,
                    landmark_valid=landmark_valid, landmark_xy=coords + .5)
-    if v6_native:
+    if v6_native and not translate_native:
         # Draw each heatmap directly in its pixel-center convention.
         targets['native_landmarks'] = landmarks
         half_coords = .5 * (coords + .5) - .5
@@ -759,6 +814,14 @@ def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, au
         wire_optical = torch.einsum('beni,beij->benj', wire_xyz[:, None] - pose[:, :, None, :3, 3], pose[:, :, :3, :3])
         wire_pixels = torch.einsum('beij,benj->beni', intrinsic, wire_optical)
         targets['wire_geometry_xy'] = wire_pixels[..., :2] / wire_pixels[..., 2:3].clamp_min(.001) - .5
+    if include_wire_disparity:
+        cue = take('disparity').float()
+        valid = (wire > 0.) & torch.isfinite(cue) & (cue > 0.)
+        targets.update(disparity=torch.where(valid, cue, 0.), disparity_valid=valid)
+    if translate_native:
+        offset = torch.stack((torch.randint(-28, 29, (len(rgb),), device=device),
+                              torch.randint(-18, 19, (len(rgb),), device=device)), dim=1)
+        return _pair_translation(rgb, targets, offset)
     return rgb, targets
 
 
@@ -951,7 +1014,11 @@ def _v6_loss(model, prediction, targets, *, validation=False):
 
     inputs = {key: prediction[key].float()
               for key in ('wire', 'reliability', 'tangent', 'landmarks', 'landmark_xy')}
-    loss = stereo_dlo_loss(inputs, targets)
+    base_targets = {key: value for key, value in targets.items() if key != 'disparity'}
+    loss = stereo_dlo_loss(inputs, base_targets)
+    if 'disparity' in prediction and 'disparity' in targets:
+        wire_targets = {**targets, 'wire': targets['disparity_valid']}
+        loss = loss + .25 * metric_wire_depth_loss(prediction['disparity'], wire_targets, calibrate_pixels=True)
     truth = targets['landmark_xy']
     coarse = inputs['landmark_xy'].detach()
     if not validation:
@@ -966,7 +1033,13 @@ def _v6_loss(model, prediction, targets, *, validation=False):
     logits = prediction['native_landmarks'].float()
     target = targets['native_landmarks'] * targets['landmark_valid'][..., None, None]
     positive = (F.softplus(-logits) * target).sum() / target.sum().clamp_min(1.)
-    negative = (F.softplus(logits) * (1. - target)).mean()
+    penalty = F.softplus(logits) * (1. - target)
+    pixel_valid = targets.get('pixel_valid')
+    if pixel_valid is None:
+        negative = penalty.mean()
+    else:
+        support = pixel_valid[:, :, None].expand_as(penalty)
+        negative = (penalty * support).sum() / support.sum().clamp_min(1)
     if validation:
         native_classification = .08 * (positive + negative)
     else:
@@ -1021,12 +1094,13 @@ def fit(args):
     ds_manifest = validate_manifest(args.output)
     native = ds_manifest['schema'] == NATIVE_SCHEMA
     version = args.model_version or (2 if native else 1)
-    if native and version in (3, 4, 5, 6):
+    if native and version in (3, 4, 5, 6, 7):
         from dh116.physics.stereo_dlo_net import (
-            DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5, DLO_CHECKPOINT_SCHEMA_V6,
+            DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
+            DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7,
         )
         model_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
-                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6}[version]
+                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6, 7: DLO_CHECKPOINT_SCHEMA_V7}[version]
         if not ds_manifest.get('require_native_resolution'):
             raise ValueError('high-resolution training requires an auditable native-resolution dataset import')
     elif native and version == 2:
@@ -1035,17 +1109,18 @@ def fit(args):
     elif not native and version == 1:
         model_schema = DLO_CHECKPOINT_SCHEMA
     else:
-        raise ValueError('native splits require V2–V6, and constructed splits require V1')
+        raise ValueError('native splits require V2–V7, and constructed splits require V1')
     shape = [ds_manifest['height'], ds_manifest['width']]
     train_data = load_split(args.output, 'train', manifest=ds_manifest)
     val_data = load_split(args.output, 'validation', manifest=ds_manifest)
-    balanced = version in (4, 5, 6)
-    v5_geometry = version in (5, 6)
-    v6_native = version == 6
+    balanced = version in (4, 5, 6, 7)
+    v5_geometry = version in (5, 6, 7)
+    v6_native = version in (6, 7)
+    v7 = version == 7
     validation_profiles = selection = None
     if v6_native:
         if shape != [360, 480] or args.validation_extension is None:
-            raise ValueError('V6 fit requires native 480x360 RGB and the independent validation extension')
+            raise ValueError('V6/V7 fit requires native 480x360 RGB and the independent validation extension')
         validation_profiles, selection = _v6_validation_profiles(args.output, val_data, args.validation_extension)
     appearance = train_data.get('appearance_id')
     if balanced and (appearance is None or np.unique(appearance).size != len(STAGES)):
@@ -1080,12 +1155,14 @@ def fit(args):
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V4)
                 if v6_native:
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V5)
+                if v7:
+                    compatible.add(DLO_CHECKPOINT_SCHEMA_V6)
                 if warm['schema'] not in compatible:
                     raise ValueError(f'incompatible warm checkpoint for {kind}')
                 if v6_native and warm['schema'] != model_schema:
                     loaded = model.load_state_dict(transferred, strict=False)
                     if loaded.unexpected_keys or any(not key.startswith('native_') for key in loaded.missing_keys):
-                        raise ValueError(f'incompatible V6 warm transfer: {loaded}')
+                        raise ValueError(f'incompatible V{version} warm transfer: {loaded}')
                 else:
                     model.load_state_dict(transferred, strict=True)
             initialization = dict(schema=warm['schema'], checkpoint_sha256=sha(warm_path),
@@ -1094,6 +1171,16 @@ def fit(args):
                                   factorized_epipolar_layers=factorized, current_dataset_only=True)
         optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=8e-5)
         schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optim, args.epochs, eta_min=args.lr / 12.)
+        dense_wire = v7 and use_epipolar
+        batch_data = train_data
+        if args.cache_train_on_device:
+            if not v7 or not cuda:
+                raise ValueError('device input cache is available only for V7 CUDA fit')
+            keys = ('rgb', 'wire', 'reliability', 'tangent', 'landmarks', 'landmark_valid', 'poses', 'k',
+                    'calibration_baseline_m', 'landmark_depth_m', 'fixture_truth', 'wire_truth')
+            if dense_wire:
+                keys += ('disparity',)
+            batch_data = {key: torch.from_numpy(np.array(train_data[key], copy=True)).to(args.device) for key in keys}
         best = float('inf')
         checkpoint = args.output / f'{kind}.pt'
         begin = perf_counter()
@@ -1101,10 +1188,11 @@ def fit(args):
             model.train()
             order = balanced_appearance_order(appearance, rng) if balanced else rng.permutation(len(train_data['rgb']))
             for j in range(0, len(order), args.batch):
-                rgb, targets = tensor_batch(train_data, order[j:j + args.batch], args.device,
+                rgb, targets = tensor_batch(batch_data, order[j:j + args.batch], args.device,
                                             fixture_disparity=args.fixture_disparity or native,
                                             native=native, augment=native, strong_appearance=balanced,
-                                            v5_geometry=v5_geometry, v6_native=v6_native)
+                                            v5_geometry=v5_geometry, v6_native=v6_native,
+                                            translate_native=v7, include_wire_disparity=dense_wire)
                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and native and args.amp):
                     prediction = model(rgb)
                 if v6_native:
@@ -1145,7 +1233,8 @@ def fit(args):
                         for corpus, indices in groups:
                             for k in range(0, len(indices), args.batch):
                                 rgb, targets = tensor_batch(corpus, indices[k:k + args.batch], args.device,
-                                                            native=True, v5_geometry=True, v6_native=True)
+                                                            native=True, v5_geometry=True, v6_native=True,
+                                                            include_wire_disparity=dense_wire)
                                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and args.amp):
                                     score = _v6_loss(model, model(rgb), targets, validation=True)
                                 sums.append((float(score), len(rgb)))
@@ -1197,7 +1286,7 @@ def fit(args):
                                 initialization=initialization)
                 if native:
                     metadata.update(input_height=shape[0], input_width=shape[1], fit_scope_sha256=_native_fit_scope(ds_manifest))
-                if version in (3, 4, 5, 6):
+                if version in (3, 4, 5, 6, 7):
                     metadata.update(inference_amp='bfloat16', best_epoch=epoch + 1,
                                     checkpoint_selection=('appearance-macro paired-visible metric validation' if balanced
                                                           else 'fixed paired-visible metric validation'))
@@ -1207,10 +1296,15 @@ def fit(args):
                                     source_appearance_counts=ds_manifest['splits']['train']['appearance_frames'],
                                     training_epoch_exposures=len(order))
                 if v6_native:
-                    metadata.update(training_recipe='balanced-native-wire-and-paired-landmark-v6',
+                    metadata.update(training_recipe=(
+                                        'balanced-native-calibrated-translation-and-metric-v7' if v7
+                                        else 'balanced-native-wire-and-paired-landmark-v6'),
                                     validation_profiles=selection['profile_counts'],
                                     selection_validation_scope_sha256=selection['extension_source_sha256'],
                                     training_epochs_planned=args.epochs)
+                if v7:
+                    metadata.update(native_translation_xy_px=[28, 18], dense_wire_metric_supervised=dense_wire,
+                                    training_device_cache=args.cache_train_on_device)
                 if args.keep_validation_candidates:
                     candidates = args.output / 'validation-candidates'
                     candidates.mkdir(exist_ok=True)
@@ -1229,14 +1323,20 @@ def fit(args):
     receipt.write_text(json.dumps(run, indent=2) + '\n')
 
 
-def _metric(points_m, truth):
+def _metric(points_m, truth, *, return_projection=False):
     if points_m is None:
         return None
     segment = np.diff(truth, axis=0)
     length2 = np.maximum((segment * segment).sum(axis=-1), 1e-12)
     delta = points_m[:, None] - truth[None, :-1]
     along = np.clip((delta * segment).sum(-1) / length2, 0., 1.)
-    return float(1000 * np.linalg.norm(delta - along[..., None] * segment, axis=-1).min(-1).mean())
+    distance = np.linalg.norm(delta - along[..., None] * segment, axis=-1)
+    error = float(1000 * distance.min(-1).mean())
+    if not return_projection:
+        return error
+    nearest = distance.argmin(axis=1)
+    projection = truth[nearest] + along[np.arange(len(points_m)), nearest, None] * segment[nearest]
+    return error, projection
 
 
 def _percentiles(values):
@@ -1247,16 +1347,27 @@ def _percentiles(values):
 def _record_error(row, observation, truth, points):
     wire, peg = observation.wire, observation.peg
     bore = observation.bores[0] if observation.bores else None
+    v7_metrics = 'tip_depth_damped' in row
+    projection = None
     if wire.valid:
-        row['centerline'].append(_metric(wire.points_m, truth))
+        centerline = _metric(wire.points_m, truth, return_projection=v7_metrics)
+        if v7_metrics:
+            centerline, projection = centerline
+        row['centerline'].append(centerline)
         row['visible_length_m'].append(wire.visible_length_m)
     if wire.tip_valid:
         row['tip'].append(float(1000 * np.linalg.norm(wire.tip_m - truth[-1])))
+        if v7_metrics:
+            row['tip_depth_damped'] += int(wire.tip_source == 'measured_depth_damped')
     if peg is not None and peg.valid:
         row['peg'].append(float(1000 * np.linalg.norm(peg.center_m - points[:2].mean(axis=0))))
         row['peg_length'].append(float(1000 * abs(peg.length_m - np.linalg.norm(points[1] - points[0]))))
-        v6_peg_lock = peg.reason == 'locked_markerless_v6' and peg.temporal_samples >= 5
-        row['peg_locked'] += int(v6_peg_lock or peg.temporal_samples >= 7)
+        if v7_metrics:
+            locked = peg.reason == 'locked_markerless_v7' and peg.temporal_samples >= 5
+        else:
+            v6_lock = peg.reason == 'locked_markerless_v6' and peg.temporal_samples >= 5
+            locked = v6_lock or peg.temporal_samples >= 7
+        row['peg_locked'] += int(locked)
     if wire.valid and wire.tip_valid and peg is not None and peg.valid and bore is not None and bore.valid:
         row['fully_observed'] += 1
     if bore is not None and bore.valid:
@@ -1267,12 +1378,57 @@ def _record_error(row, observation, truth, points):
         center_lock = (getattr(bore, 'axis_source', None) == 'fixture_orientation_prior'
                        and bore.validation in ('locked', 'confirmed', 'occluded')
                        and bore.temporal_samples > 0)
-        row['bore_locked'] += int(center_lock or bore.temporal_samples >= 7)
+        if v7_metrics:
+            locked = (bore.temporal_samples >= 5
+                      and bore.validation in ('locked', 'confirmed', 'occluded', 'conflict'))
+        else:
+            locked = center_lock or bore.temporal_samples >= 7
+        row['bore_locked'] += int(locked)
+    return projection
 
 
-def _empty_metrics():
-    return dict(centerline=[], tip=[], peg=[], bore=[], visible_length_m=[],
-                peg_length=[], bore_thickness=[], peg_locked=0, bore_locked=0, fully_observed=0)
+def _record_ray_decomposition(rows, observation, wire_truth, fixture_truth, camera_origin, projection=None):
+    """Evaluation-only error parallel and perpendicular to the true left RGB ray."""
+    peg = observation.peg
+    bore = observation.bores[0] if observation.bores else None
+    estimates = (
+        ('centerline', observation.wire.points_m if projection is not None else None, projection),
+        ('tip', observation.wire.tip_m if observation.wire.tip_valid else None, wire_truth[-1]),
+        ('peg', peg.center_m if peg is not None and peg.valid else None, fixture_truth[:2].mean(0)),
+        ('bore', bore.center_m if bore is not None and bore.valid else None, fixture_truth[2:].mean(0)),
+    )
+    for name, estimate, truth in estimates:
+        if estimate is not None and name in rows:
+            true_points = np.atleast_2d(truth)
+            ray = true_points - camera_origin
+            length = np.linalg.norm(ray, axis=1)
+            valid = length > 1.e-9
+            if np.any(valid):
+                direction = ray[valid] / length[valid, None]
+                error = (np.atleast_2d(estimate)[valid] - true_points[valid]) * 1000.
+                depth = np.einsum('ij,ij->i', error, direction)
+                transverse = np.linalg.norm(error - depth[:, None] * direction, axis=1)
+                rows[name].append((float(depth.mean()), float(np.abs(depth).mean()), float(transverse.mean())))
+
+
+def _ray_decomposition(rows):
+    result = {}
+    for name, estimates in rows.items():
+        if estimates:
+            depth, absolute, transverse = np.array(estimates, dtype=float).T
+            result[name] = dict(signed_mean_mm=float(depth.mean()), absolute_mae_mm=float(absolute.mean()),
+                                transverse_mae_mm=float(transverse.mean()), valid_frames=len(depth))
+        else:
+            result[name] = dict(signed_mean_mm=None, absolute_mae_mm=None, transverse_mae_mm=None, valid_frames=0)
+    return result
+
+
+def _empty_metrics(*, v7_native=False):
+    row = dict(centerline=[], tip=[], peg=[], bore=[], visible_length_m=[],
+               peg_length=[], bore_thickness=[], peg_locked=0, bore_locked=0, fully_observed=0)
+    if v7_native:
+        row['tip_depth_damped'] = 0
+    return row
 
 
 def _means(metrics, frames):
@@ -1356,12 +1512,12 @@ def _exact_state_holdout_scope(output, manifest, audit):
 
 
 def _deployed_forward(model, views):
-    if model.version not in (3, 4, 5, 6):
+    if model.version not in (3, 4, 5, 6, 7):
         return model(views)
     import torch
 
     with torch.autocast(device_type=views.device.type, dtype=torch.bfloat16, enabled=views.is_cuda):
-        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6)))
+        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6, 7)))
 
 
 def evaluate(args):
@@ -1373,7 +1529,7 @@ def evaluate(args):
     from dh116.physics.vision import StereoCalibration
 
     cv2.setNumThreads(1)
-    if args.model_version in (4, 5, 6):
+    if args.model_version in (4, 5, 6, 7):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     native = manifest['schema'] == NATIVE_SCHEMA
@@ -1387,12 +1543,14 @@ def evaluate(args):
         checkpoint = (args.checkpoint_dir or args.output) / f'{kind}.pt'
         state = torch.load(checkpoint, weights_only=True, map_location='cpu')
         expected_schema = DLO_CHECKPOINT_SCHEMA_V2 if native else DLO_CHECKPOINT_SCHEMA
-        if native and args.model_version in (3, 4, 5, 6):
+        if native and args.model_version in (3, 4, 5, 6, 7):
             from dh116.physics.stereo_dlo_net import (
-                DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5, DLO_CHECKPOINT_SCHEMA_V6,
+                DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
+                DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7,
             )
             expected_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
-                               5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6}[args.model_version]
+                               5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6,
+                               7: DLO_CHECKPOINT_SCHEMA_V7}[args.model_version]
         fit_proof = (state.get('fit_scope_sha256') == _native_fit_scope(manifest) if native
                      else state.get('dataset_sha256') == ds_sha)
         if (state['schema'] != expected_schema or not fit_proof
@@ -1402,12 +1560,13 @@ def evaluate(args):
         model_selection[kind] = {field: state[field] for field in (
             'best_epoch', 'checkpoint_selection', 'initialization', 'fit_scope_sha256',
              'training_recipe', 'source_appearance_counts', 'training_epoch_exposures',
-            'selection_validation_scope_sha256', 'validation_profiles', 'training_epochs_planned') if field in state}
+            'selection_validation_scope_sha256', 'validation_profiles', 'training_epochs_planned',
+             'native_translation_xy_px', 'dense_wire_metric_supervised', 'training_device_cache') if field in state}
     retained, holdout_scope = (None, None)
     if args.state_overlap_audit is not None:
         retained, holdout_scope = _exact_state_holdout_scope(args.output, manifest, args.state_overlap_audit)
-    if args.model_version == 6 and (retained is None or args.eval_frames is not None):
-        raise ValueError('V6 final evaluation requires the complete exact-state holdout with its audit')
+    if args.model_version in (6, 7) and (retained is None or args.eval_frames is not None):
+        raise ValueError('V6/V7 final evaluation requires the complete exact-state holdout with its audit')
     on_cuda = torch.device(args.device).type == 'cuda'
     inventory = _gpu_processes() if on_cuda else []
     results = {}
@@ -1421,11 +1580,12 @@ def evaluate(args):
     with torch.inference_mode():
         for split in STAGES:
             data = load_split(args.output, split, manifest=manifest)
-            obs = {key: _empty_metrics() for key in ('color_markers', *models)}
+            obs = {key: _empty_metrics(v7_native=args.model_version == 7) for key in ('color_markers', *models)}
             timings = {key: [] for key in obs}
+            ray_audit = {key: {field: [] for field in ('centerline', 'tip', 'peg', 'bore')} for key in obs}
             temporal = {
-                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6))
-                for kind in models if args.model_version in (5, 6) or kind == 'stereo'
+                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6, 7))
+                for kind in models if args.model_version in (5, 6, 7) or kind == 'stereo'
             }
             indices = range(len(data['rgb'])) if retained is None else retained[split]
             if args.eval_frames is not None:
@@ -1433,7 +1593,7 @@ def evaluate(args):
             n = len(indices)
             first = indices[0]
             warmup = torch.from_numpy(np.array(data['rgb'][first:first+1])).to(args.device)
-            if args.model_version != 6:
+            if args.model_version not in (6, 7):
                 warmup = warmup.float().div_(255.)
             for model in models.values():
                 for _ in range(12):
@@ -1464,18 +1624,23 @@ def evaluate(args):
                 for kind, estimator in estimates.items():
                     begin = perf_counter()
                     rgb = torch.from_numpy(raw)
-                    if args.model_version != 6:
+                    if args.model_version not in (6, 7):
                         rgb = rgb.float().div_(255.)
                     detected = estimator.estimate(rgb[:, 0], rgb[:, 1])[0]
                     if kind in temporal:
                         detected = temporal[kind].update(detected, timestamp_s=float(data['frame'][frame_index]) / 60.,
                                                    trial=int(data['scene_id'][frame_index]))
                     timings[kind].append(1000 * (perf_counter() - begin))
-                    _record_error(obs[kind], detected, truth, xyz)
+                    projection = _record_error(obs[kind], detected, truth, xyz)
+                    if args.model_version == 7:
+                        _record_ray_decomposition(ray_audit[kind], detected, truth, xyz, poses[0, :3, 3], projection)
             results[split] = {key: dict(**_means(value, n), rgb_to_3d_ms=_percentiles(timings[key]))
                               for key, value in obs.items()}
+            if args.model_version == 7:
+                for key in obs:
+                    results[split][key]['left_camera_ray_error'] = _ray_decomposition(ray_audit[key])
             print(split, json.dumps(results[split], ensure_ascii=False), flush=True)
-    if args.model_version == 6 and on_cuda:
+    if args.model_version in (6, 7) and on_cuda:
         gpu_forward = _gpu_forward_conditions(args, models, manifest, retained)
         _write_forward_latency(args, torch, gpu_forward, holdout_scope, inventory)
         for split, latencies in gpu_forward.items():
@@ -1500,11 +1665,11 @@ def evaluate(args):
                   gpu_processes_before=inventory, gpu_processes_after=after, benchmark_pid=os.getpid(),
                   modes=dict(color_markers='original RGB thresholds and marker pose fitting',
                              single_view_heads=(f'independent per-eye neural heads with common V{args.model_version} reconstruction and lock'
-                                                if args.model_version in (5, 6) else
+                                                if args.model_version in (5, 6, 7) else
                                                 'shared independent per-eye neural heads and stereo triangulation'),
                              stereo='two-scale epipolar fusion and calibrated reconstruction with temporal lock'),
                   conditions=results, holdout_scope=holdout_scope)
-    if args.model_version == 6 and on_cuda:
+    if args.model_version in (6, 7) and on_cuda:
         report['gpu_forward_scope'] = 'CUDA events on uploaded uint8 RGB, including GPU normalization and model forward_half'
     if native:
         report['capture_exit_codes'] = {split: [row['exit_code'] for row in entry['native_captures']]
@@ -1530,9 +1695,9 @@ def _gpu_forward_conditions(args, models, manifest, retained):
         for split in STAGES:
             rgb = load_split(args.output, split, manifest=manifest)['rgb']
             rows = range(len(rgb)) if retained is None else retained[split]
-            rows = rows if args.model_version == 6 else rows[:120]
+            rows = rows if args.model_version in (6, 7) else rows[:120]
             views = torch.from_numpy(np.array(rgb[list(rows)], copy=True)).to(args.device)
-            if args.model_version != 6:
+            if args.model_version not in (6, 7):
                 views = views.float().div_(255.)
             record[split] = {}
             for kind, model in models.items():
@@ -1555,7 +1720,7 @@ def _write_forward_latency(args, torch, record, holdout_scope, inventory_before)
     inventory_after = _gpu_processes()
     admitted = bool(inventory_after) and all(
         row.split(',')[0].strip() == str(os.getpid()) for row in inventory_before + inventory_after)
-    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version == 6
+    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version in (6, 7)
                    else 'prepared normalized/calibrated RGB; native model output')
     report = dict(schema='dh116-stereo-dlo-forward-latency-v1', isolated_gpu=admitted, device=torch.cuda.get_device_name(),
                   dataset_manifest_sha256=sha(args.output / 'dataset/manifest.json'),
@@ -1573,7 +1738,7 @@ def benchmark(args):
 
     if torch.device(args.device).type != 'cuda':
         raise ValueError('forward latency benchmark requires a CUDA device')
-    if args.model_version in (4, 5, 6):
+    if args.model_version in (4, 5, 6, 7):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     retained, holdout_scope = (None, None)
@@ -1593,7 +1758,9 @@ def main():
     parser.add_argument('--native-root', type=Path)
     parser.add_argument('--native-size', type=_native_size, default=(NATIVE_WIDTH, NATIVE_HEIGHT))
     parser.add_argument('--require-native-resolution', action='store_true')
-    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6))
+    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6, 7))
+    parser.add_argument('--cache-train-on-device', action='store_true',
+                        help='Cache immutable V7 training arrays on the selected CUDA card.')
     parser.add_argument('--validation-extension', type=Path,
                         help='For a V6 fit, independent raw-native validation profiles and source digest proof.')
     parser.add_argument('--training-only', action='store_true')
@@ -1622,6 +1789,8 @@ def main():
         parser.error('positive sizes and step budgets are required')
     if args.allow_v2_transfer and (args.command != 'fit' or args.model_version != 3 or args.warm_checkpoints is None):
         parser.error('--allow-v2-transfer requires V3 fit with --warm-checkpoints')
+    if args.cache_train_on_device and (args.command != 'fit' or args.model_version != 7):
+        parser.error('--cache-train-on-device requires a V7 fit')
     if args.keep_validation_candidates and args.command != 'fit':
         parser.error('--keep-validation-candidates applies only to fit')
     args.output.mkdir(parents=True, exist_ok=True)

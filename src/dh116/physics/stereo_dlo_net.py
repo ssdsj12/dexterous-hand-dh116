@@ -15,6 +15,7 @@ DLO_CHECKPOINT_SCHEMA_V3 = 'dh116-stereo-dlo-fixture-v3'
 DLO_CHECKPOINT_SCHEMA_V4 = 'dh116-stereo-dlo-fixture-v4'
 DLO_CHECKPOINT_SCHEMA_V5 = 'dh116-stereo-dlo-fixture-v5'
 DLO_CHECKPOINT_SCHEMA_V6 = 'dh116-stereo-dlo-fixture-v6'
+DLO_CHECKPOINT_SCHEMA_V7 = 'dh116-stereo-dlo-fixture-v7'
 
 
 def _block(input_channels, output_channels, stride=1):
@@ -56,9 +57,15 @@ def _local_soft_argmax(heatmap, *, scale):
     return scale * (xy + .5), scores.gather(-1, peak[..., None]).squeeze(-1).sigmoid()
 
 
-def _sample_native(values, pixels):
+def _sample_native(values, pixels, *, use_grid=False):
     """Bilinear sample sparse full-resolution camera pixels, retaining float32 geometry."""
     batch, eyes, channels, height, width = values.shape
+    if use_grid:
+        xy = pixels.float()
+        xy = xy * xy.new_tensor([2. / width, 2. / height]) - 1.
+        sampled = F.grid_sample(values.flatten(0, 1).float(), xy.reshape(batch * eyes, 1, -1, 2),
+                                mode='bilinear', padding_mode='border', align_corners=False)
+        return sampled.reshape(batch, eyes, channels, *pixels.shape[2:-1])
     x, y = (pixels.float() - .5).reshape(batch * eyes, -1, 2).unbind(-1)
     x, y = x.clamp(0., width - 1.), y.clamp(0., height - 1.)
     left, top = x.floor().long(), y.floor().long()
@@ -73,9 +80,9 @@ def _sample_native(values, pixels):
     return (neighbors.float() * weights[:, None]).sum(-1).reshape(batch, eyes, channels, *pixels.shape[2:-1])
 
 
-def _keypoint_values(landmark_maps, pixels):
+def _keypoint_values(landmark_maps, pixels, *, use_grid=False):
     # Each sampled landmark uses its own heatmap channel.
-    return _sample_native(landmark_maps, pixels).diagonal(dim1=2, dim2=3).movedim(-1, 2)
+    return _sample_native(landmark_maps, pixels, use_grid=use_grid).diagonal(dim1=2, dim2=3).movedim(-1, 2)
 
 
 def _local_pixel_offsets(radius, device):
@@ -134,10 +141,10 @@ class StereoDLOFixtureNet(nn.Module):
         super().__init__()
         self.fuse_epipolar = bool(fuse_epipolar)
         self.version = version
-        if version in (3, 4, 5, 6):
+        if version in (3, 4, 5, 6, 7):
             self.input_shape = DLO_V3_INPUT_SHAPE
             self.inference_amp = 'bfloat16'
-        if version in (2, 3, 4, 5, 6):
+        if version in (2, 3, 4, 5, 6, 7):
             self._setup_native()
             return
         if version != 1:
@@ -164,12 +171,12 @@ class StereoDLOFixtureNet(nn.Module):
         self.quarter_res = nn.Sequential(_separable(32, 48, 2), _block(48, 48))
         self.eighth_res = nn.Sequential(_separable(48, 96, 2), _block(96, 96), _block(96, 96))
         if self.fuse_epipolar:
-            self.quarter_stereo = _EpipolarFusion(48, 16, lightweight=self.version in (3, 4, 5, 6))
-            self.eighth_stereo = _EpipolarFusion(96, 8, lightweight=self.version in (3, 4, 5, 6))
+            self.quarter_stereo = _EpipolarFusion(48, 16, lightweight=self.version in (3, 4, 5, 6, 7))
+            self.eighth_stereo = _EpipolarFusion(96, 8, lightweight=self.version in (3, 4, 5, 6, 7))
         self.decode_quarter = nn.Sequential(_separable(144, 48), _separable(48, 48))
         self.decode_half = nn.Sequential(_separable(80, 32), _separable(32, 32))
         self.head = nn.Conv2d(32, 10, 1)
-        if self.version == 6:
+        if self.version in (6, 7):
             self.native_full = nn.Sequential(nn.Conv2d(4, 16, 3, padding=1, bias=False), nn.SiLU())
             self.native_context = nn.Conv2d(32, 16, 1)
             self.native_residual = nn.Conv2d(16, 9, 1)
@@ -177,20 +184,50 @@ class StereoDLOFixtureNet(nn.Module):
             # A V5 warm start retains its coarse predictions while learning native detail.
             nn.init.zeros_(self.native_residual.weight)
             nn.init.zeros_(self.native_residual.bias)
+        if self.version == 7 and self.fuse_epipolar:
+            self.native_v7_disparity = nn.Conv2d(16, 1, 1)
+            self.native_v7_foreground = nn.Linear(5, 3)
+            self.native_v7_landmark_residual = nn.Sequential(
+                nn.Linear(27, 24), nn.SiLU(), nn.Linear(24, 3),
+            )
+            # Keep the correspondence prior at initialization. Only the sparse
+            # attention and residual heads learn how to correct it.
+            nn.init.zeros_(self.native_v7_disparity.weight)
+            nn.init.zeros_(self.native_v7_disparity.bias)
+            nn.init.zeros_(self.native_v7_foreground.weight)
+            nn.init.zeros_(self.native_v7_foreground.bias)
+            nn.init.zeros_(self.native_v7_landmark_residual[-1].weight)
+            nn.init.zeros_(self.native_v7_landmark_residual[-1].bias)
 
-    def _native_v6_output(self, decoded, features, intensity, *, with_landmark_coordinates):
+    def _native_v6_output(self, decoded, features, intensity, *, with_landmark_coordinates, coarse=()):
         half_logits = self.head(decoded)[:, :9]
         size = features.shape[-2:]
         context = F.interpolate(self.native_context(decoded), size=size, mode='bilinear', align_corners=False)
         fine = self.native_full(features)
         high = F.interpolate(half_logits, size=size, mode='bilinear', align_corners=False)
-        raster = (high + self.native_residual(F.silu(fine + context))).unflatten(0, (-1, 2))
+        native = F.silu(fine + context)
+        raster = (high + self.native_residual(native)).unflatten(0, (-1, 2))
         # Include measured gray texture so stereo refinement does not rely solely on learned descriptors.
         matching = torch.cat((intensity.to(fine), .5 * self.native_matching(fine).tanh()), dim=1)
         half_landmarks = half_logits.unflatten(0, (-1, 2))[:, :, 4:9]
         result = dict(wire=raster[:, :, 0], reliability=raster[:, :, 1], tangent=raster[:, :, 2:4],
                       landmarks=half_landmarks, native_landmarks=raster[:, :, 4:9],
                       native_features=matching.unflatten(0, (-1, 2)))
+        if self.version == 7 and self.fuse_epipolar:
+            # Keep the probability used by sparse tip attention in the GPU map.
+            result['native_features'] = torch.cat(
+                (result['native_features'], raster[:, :, :1].sigmoid()), dim=2,
+            )
+            # Stereo volume values are quarter/eighth-grid pixels. Convert the
+            # native residual and both priors into the same calibrated units.
+            half_prior = sum(
+                scale * F.interpolate(d.flatten(0, 1), size=half_logits.shape[-2:],
+                                      mode='bilinear', align_corners=False)
+                for scale, d in zip((3., 2.), coarse, strict=True)
+            )
+            prior = F.interpolate(half_prior, size=size, mode='bilinear', align_corners=False)
+            residual = 6. * self.native_v7_disparity(native).float().tanh()
+            result['disparity'] = (prior + residual)[:, 0].unflatten(0, (-1, 2)).clamp(.05, 70.)
         if with_landmark_coordinates:
             xy, confidence = _local_soft_argmax(half_landmarks, scale=2.)
             result.update(landmark_xy=xy, landmark_confidence=confidence)
@@ -198,19 +235,24 @@ class StereoDLOFixtureNet(nn.Module):
 
     def refine_landmarks(self, prediction, coarse_xy_full, *, return_support=False, return_semantic=False):
         """Refine native wire/fixture pixels via local evidence and rectified patch correlation."""
-        if self.version != 6:
-            raise ValueError('full-resolution landmark refinement requires V6 stereo')
+        if self.version not in (6, 7):
+            raise ValueError('full-resolution landmark refinement requires V6 or V7 stereo')
         maps = prediction['native_landmarks']
         seeds = coarse_xy_full.float()
         if seeds.shape != (*maps.shape[:3], 2):
             raise ValueError('landmark seeds must have shape [B, 2, 5, 2]')
         offsets = _local_pixel_offsets(3, seeds.device)
         search = seeds[..., None, :] + offsets
-        semantic = _keypoint_values(maps, search)
+        use_grid = self.version == 7 and not self.training and maps.is_cuda
+        semantic = _keypoint_values(maps, search, use_grid=use_grid)
         local_weights = (2. * semantic).softmax(-1)
         local_shift = (local_weights[..., None] * offsets).sum(-2)
         semantic_xy = seeds + local_shift
-        if self.fuse_epipolar:
+        if self.fuse_epipolar and self.version == 7:
+            confidence = _keypoint_values(maps, semantic_xy, use_grid=use_grid).sigmoid()
+            xy, support = self._refine_v7_epipolar(prediction['native_features'], semantic_xy, confidence,
+                                                  use_grid=use_grid)
+        elif self.fuse_epipolar:
             xy, support = self._refine_epipolar(prediction['native_features'], semantic_xy)
         else:
             xy = semantic_xy
@@ -253,13 +295,76 @@ class StereoDLOFixtureNet(nn.Module):
         support = torch.stack((peak, agreement_error, correction.abs()), dim=-1)
         return torch.stack((refined_x, centers[..., 1]), dim=-1), support
 
+    def _refine_v7_epipolar(self, descriptors, xy, semantic_confidence, *, use_grid=False):
+        """Foreground-weighted reciprocal 5x5 feature matching and subpixel residual."""
+        shared_row = xy[..., 1:2].mean(dim=1, keepdim=True).expand(-1, 2, -1, -1)
+        centers = torch.cat((xy[..., :1], shared_row), dim=-1)
+        offsets = torch.arange(-4, 5, device=xy.device, dtype=torch.float32)
+        signs = xy.new_tensor([1., -1.])
+        oriented = offsets[None] * signs[:, None]
+        shift_xy = torch.stack((oriented, torch.zeros_like(oriented)), dim=-1)
+        patch = _local_pixel_offsets(2, xy.device)
+        pixels = centers[..., None, None, :] + shift_xy[None, :, None, :, None, :] + patch
+        raw = _sample_native(descriptors, pixels, use_grid=use_grid).permute(0, 1, 3, 4, 5, 2)
+        features, wire = raw[..., :5], raw[..., 5]
+        # Learned sparse attention shares descriptors but distinguishes the
+        # wire, peg and bore families. The tip additionally requires cable
+        # foreground so a nearby hand edge does not dominate correlation.
+        family = torch.tensor([0, 1, 1, 2, 2], device=xy.device)
+        selectors = F.one_hot(family, num_classes=3).to(xy)
+        learned = (self.native_v7_foreground(features).float() * selectors[None, None, :, None, None]).sum(-1)
+        foreground = .15 + .85 * learned.sigmoid()
+        foreground = foreground * torch.where(
+            (family == 0)[None, None, :, None, None], .05 + .95 * wire, 1.,
+        )
+        left, right = features.unbind(1)
+        weight_l, weight_r = foreground.unbind(1)
+        center = offsets.numel() // 2
+
+        def correlation(reference, other, w_reference, w_other):
+            weights = (w_reference * w_other).sqrt()[..., None]
+            inverse_mass = 1. / weights.sum(-2, keepdim=True).clamp_min(.1)
+            mean_ref = (weights * reference).sum(-2, keepdim=True) * inverse_mass
+            mean_other = (weights * other).sum(-2, keepdim=True) * inverse_mass
+            ref, target = reference - mean_ref, other - mean_other
+            numerator = (weights * ref * target).sum((-2, -1))
+            energy_ref = (weights * ref.square()).sum((-2, -1))
+            energy_other = (weights * target.square()).sum((-2, -1))
+            energy = (energy_ref * energy_other).clamp_min(1.e-8).sqrt()
+            # Thin foreground with negligible texture retains its semantic ray.
+            coverage = (weights.mean((-2, -1)) / .14).clamp(0., 1.)
+            return (numerator / energy).clamp(-1., 1.) * coverage
+
+        l_cost = correlation(right[..., center:center + 1, :, :], left,
+                             weight_r[..., center:center + 1, :], weight_l)
+        r_cost = correlation(left[..., center:center + 1, :, :], right,
+                             weight_l[..., center:center + 1, :], weight_r)
+        delta_l = ((12. * l_cost).softmax(-1) * offsets).sum(-1)
+        delta_r = ((12. * r_cost).softmax(-1) * offsets).sum(-1)
+        peak = torch.minimum(l_cost.amax(-1), r_cost.amax(-1))
+        disagreement = (delta_l - delta_r).abs()
+        association = ((peak - .30) / .45).clamp(0., 1.) * (1. - .25 * disagreement).clamp(0., 1.)
+        correction = .5 * (delta_l + delta_r) * association
+        identity = torch.eye(5, device=xy.device, dtype=xy.dtype).expand(len(xy), -1, -1)
+        geometry = torch.stack(((xy[:, 0, :, 0] - xy[:, 1, :, 0]) / 48.,
+                                (xy[:, 0, :, 1] - xy[:, 1, :, 1]) / 4.), dim=-1)
+        descriptor = torch.cat((l_cost, r_cost, semantic_confidence.transpose(1, 2), geometry, identity), dim=-1)
+        local = self.native_v7_landmark_residual(descriptor).float().tanh()
+        midpoint_delta, disparity_delta, row_delta = local.unbind(-1)
+        correction = correction + .75 * disparity_delta
+        refined_x = centers[..., 0] + .5 * midpoint_delta[:, None] + .5 * correction[:, None] * signs[None, :, None]
+        refined_y = centers[..., 1] + .5 * row_delta[:, None]
+        support = torch.stack((peak, disagreement, correction.abs()), dim=-1)
+        return torch.stack((refined_x, refined_y), dim=-1), support
+
     def native_tip_support(self, prediction, refined_xy):
         """Local bilateral wire probability and neural tangent at the learned wire tip."""
         tip = refined_xy[:, :, 0:1].float()
         points = tip[..., None, :] + _local_pixel_offsets(1, tip.device)
         contour = torch.minimum(prediction['wire'], prediction['reliability'] + 2.)
-        prob = _sample_native(contour[:, :, None], points).amax(-1)[:, :, 0].sigmoid()
-        tangent = _sample_native(prediction['tangent'], tip)[..., 0]
+        use_grid = self.version == 7 and not self.training and contour.is_cuda
+        prob = _sample_native(contour[:, :, None], points, use_grid=use_grid).amax(-1)[:, :, 0].sigmoid()
+        tangent = _sample_native(prediction['tangent'], tip, use_grid=use_grid)[..., 0]
         return torch.cat((prob, tangent), dim=-1)
 
     def _native_output(self, paired, size, coarse, *, deploy_half=False, with_landmark_coordinates=True):
@@ -329,15 +434,15 @@ class StereoDLOFixtureNet(nn.Module):
 
     def forward_half(self, rgb, *, with_landmark_coordinates=True):
         """Half-grid maps, with independent peaks optional for V5 joint stereo decoding."""
-        if self.version not in (3, 4, 5, 6):
-            raise ValueError('half-grid inference requires V3–V6 stereo')
+        if self.version not in (3, 4, 5, 6, 7):
+            raise ValueError('half-grid inference requires V3–V7 stereo')
         return self._forward(rgb, deploy_half=True, with_landmark_coordinates=with_landmark_coordinates)
 
     def _forward(self, rgb, *, deploy_half, with_landmark_coordinates=True):
-        if self.version == 6 and rgb.dtype == torch.uint8:
+        if self.version in (6, 7) and rgb.dtype == torch.uint8:
             rgb = rgb.float().mul_(1. / 255.)
         if rgb.ndim != 5 or rgb.shape[1:3] != (2, 3) or not rgb.is_floating_point():
-            raise ValueError('stereo DLO input must be float [B, 2, 3, H, W] RGB (or uint8 in V6)')
+            raise ValueError('stereo DLO input must be float [B, 2, 3, H, W] RGB (or uint8 in V6/V7)')
         b, _, _, h, w = rgb.shape
         if min(h, w) < 16 or h % 8 or w % 8:
             raise ValueError('stereo DLO input spatial dimensions must be multiples of eight')
@@ -357,9 +462,10 @@ class StereoDLOFixtureNet(nn.Module):
             eighth = eighth.flatten(0, 1)
         decoded = self.decode_quarter(self._join(eighth, quarter))
         decoded = self.decode_half(self._join(decoded, half))
-        if self.version == 6:
+        if self.version in (6, 7):
+            coarse = (disparity4, disparity8) if self.version == 7 and self.fuse_epipolar else ()
             return self._native_v6_output(decoded, features, intensity,
-                                          with_landmark_coordinates=with_landmark_coordinates)
+                                          with_landmark_coordinates=with_landmark_coordinates, coarse=coarse)
         if self.version in (2, 3, 4, 5):
             coarse = (disparity4, disparity8) if self.fuse_epipolar else ()
             return self._native_output(decoded, (h, w), coarse, deploy_half=deploy_half,
@@ -377,9 +483,12 @@ class StereoDLOFixtureNet(nn.Module):
                     tangent=prediction[:, :, 2:4], landmarks=prediction[:, :, 4:9], disparity=disparity)
 
 
-def _balanced_binary(prediction, target):
-    positive = (F.softplus(-prediction) * target).sum() / target.sum().clamp_min(1.)
+def _balanced_binary(prediction, target, valid=None):
     negative_target = 1. - target
+    if valid is not None:
+        target = target * valid
+        negative_target = negative_target * valid
+    positive = (F.softplus(-prediction) * target).sum() / target.sum().clamp_min(1.)
     negative = (F.softplus(prediction) * negative_target).sum() / negative_target.sum().clamp_min(1.)
     return positive + negative
 
@@ -390,22 +499,33 @@ def stereo_dlo_loss(prediction, targets):
     reliability = targets['reliability'].to(prediction['wire'])
     tangent = F.normalize(targets['tangent'].to(prediction['tangent']), dim=2, eps=1e-4)
     predicted_tangent = F.normalize(prediction['tangent'], dim=2, eps=1e-4)
+    pixel_valid = targets.get('pixel_valid')
+    if pixel_valid is not None:
+        pixel_valid = pixel_valid.to(wire)
     tangent_support = wire * reliability
+    if pixel_valid is not None:
+        tangent_support = tangent_support * pixel_valid
     tangent_error = 1. - (predicted_tangent * tangent).sum(2).abs()
     tangent_loss = (tangent_error * tangent_support).sum() / tangent_support.sum().clamp_min(1.)
     landmarks = targets['landmarks'].to(prediction['landmarks'])
     landmark_valid = targets.get('landmark_valid')
     if landmark_valid is not None:
         landmarks = landmarks * landmark_valid[..., None, None].to(landmarks)
+    landmark_map_valid = targets.get('landmark_map_valid')
+    logits = prediction['landmarks']
+    if landmark_map_valid is not None:
+        landmark_map_valid = landmark_map_valid[..., None, :, :].bool()
+        landmarks = landmarks * landmark_map_valid
+        logits = logits.masked_fill(~landmark_map_valid, -1.e4)
     target_mass = landmarks.flatten(-2).sum(-1)
     distribution = landmarks.flatten(-2) / target_mass[..., None].clamp_min(1e-5)
-    spatial_loss = -(distribution * prediction['landmarks'].flatten(-2).log_softmax(-1)).sum()
+    spatial_loss = -(distribution * logits.flatten(-2).log_softmax(-1)).sum()
     spatial_loss = spatial_loss / (target_mass > 0.).sum().clamp_min(1)
     loss = (
-        _balanced_binary(prediction['wire'], wire)
-        + .45 * _balanced_binary(prediction['reliability'], reliability)
+        _balanced_binary(prediction['wire'], wire, pixel_valid)
+        + .45 * _balanced_binary(prediction['reliability'], reliability, pixel_valid)
         + .30 * tangent_loss
-        + .50 * _balanced_binary(prediction['landmarks'], landmarks)
+        + .50 * _balanced_binary(prediction['landmarks'], landmarks, landmark_map_valid)
         + .25 * spatial_loss
     )
     if 'landmark_xy' in prediction and 'landmark_xy' in targets:
@@ -418,6 +538,8 @@ def stereo_dlo_loss(prediction, targets):
     if 'disparity' in targets:
         truth = targets['disparity'].to(prediction['disparity'])
         support = targets.get('disparity_valid', tangent_support).to(truth)
+        if pixel_valid is not None and 'disparity_valid' in targets:
+            support = support * pixel_valid
         error = F.smooth_l1_loss(prediction['disparity'], truth, reduction='none', beta=1.)
         loss = loss + .20 * (support * error).sum() / support.sum().clamp_min(1.)
     return loss
