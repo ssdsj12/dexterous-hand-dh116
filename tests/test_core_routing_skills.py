@@ -500,7 +500,7 @@ def test_r21_guided_cuda_replay_uses_live_scene_in_the_decision_budget():
     from dh116.rl.cosserat_fgn import CosseratFGN
     from dh116.rl.routing_mpc import RoutingMPC
     from dh116.rl.routing_skills import (
-        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, _guided_cuda_payload, diffusion_sensor_state,
+        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, _guided_cuda_payload,
     )
 
     device = torch.device('cuda:0')
@@ -518,9 +518,8 @@ def test_r21_guided_cuda_replay_uses_live_scene_in_the_decision_budget():
     payloads = []
     for i in range(10):
         start = perf_counter()
-        scene = diffusion_sensor_state(observation)
         payload, _ = _guided_cuda_payload(
-            diffusion, mpc, scene, condition, controls, stage='thread_send', bore_index=0,
+            diffusion, mpc, observation, condition, controls, stage='thread_send', bore_index=0,
             active_pegs=(), expect_crossing=False, generator=torch.Generator(device=device).manual_seed(43),
         )
         payloads.append(payload.cpu())
@@ -852,3 +851,135 @@ def test_guided_compact_left_support_lifts_before_it_enters_the_fixture_envelope
     state['wrist_pos'][0, 0, 2] = .528
     fixtures[0, 1, 9] = .155
     assert not _guided_approach_commands(command, state, 0)[..., 14].any()
+
+
+
+def test_guided_ranks_padded_bore_witnesses_before_exact_guard(monkeypatch):
+    from test_core_cosserat_fgn import _state
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl import routing_skills as skills
+    from dh116.rl.routing_mpc import bore_sweep_sample_clear
+
+    class Actor:
+        action_layout = skills.LEGACY_ACTION_LAYOUT
+
+        def propose(self, _condition, **kwargs):
+            assert kwargs['physics_candidate']
+            return torch.zeros(7, skills.CHUNK_HORIZON, 24)
+
+    class MPC:
+        latency_limit_ms = 5000.
+        risk_aware = True
+        calibration = {}
+
+        def __init__(self):
+            from dh116.rl.cosserat_fgn import CosseratFGN
+
+            self.model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True)
+
+    # The actual cable is clear. The first padded forecast hits the bore wall,
+    # while the second proposal moves the same four ensemble members inward.
+    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
+    nodes = np.stack((np.full(81, .0027), np.linspace(-.015, .015, 81), np.zeros(81)), axis=-1)
+    moved = np.repeat(np.stack((nodes + [.0003, 0., 0.], nodes - [.0004, 0., 0.]))[:, None], 4, axis=1)
+    assert bore_sweep_sample_clear(nodes, moved.reshape(-1, 81, 3), (bore,), .005).all()
+    rows = np.zeros((2, 5 + skills.GUIDED_EXECUTION_WINDOWS * 24 + 4 * 81 * 3 * skills.GUIDED_EXECUTION_WINDOWS),
+                    dtype=np.float32)
+    rows[:, :3] = 1.
+    rows[:, 5 + 15] = [0.10, 0.20]
+    start = 5 + skills.GUIDED_EXECUTION_WINDOWS * 24
+    rows[:, start:start + 4 * 81 * 3] = moved.reshape(2, -1)
+    monkeypatch.setattr(skills, '_rank_diffusion_candidates', lambda *args, **kwargs: (torch.from_numpy(rows), .012))
+
+    exact_calls = []
+    prefilter_calls = []
+
+    def exact(action, forecast):
+        exact_calls.append((action[15], forecast.shape))
+        return None
+
+    def prefilter(forecasts):
+        prefilter_calls.append(forecasts.shape)
+        return bore_sweep_sample_clear(nodes, forecasts, (bore,), .0054)
+
+    raw = _state(81)
+    sensors = {key: value for key, value in raw.items()
+               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
+    result = skills.choose_diffusion(
+        Actor(), torch.zeros(1, skills.SKILL_CONDITION_SIZE), torch.eye(3), MPC(), sensors, np.zeros(24),
+        stage='thread_send', bore_index=0, guard=exact, mode='physics_guided_diffusion',
+        bore_prefilter=prefilter,
+    )
+    assert prefilter_calls == [(8, 81, 3)]
+    assert len(exact_calls) == 1
+    assert exact_calls[0][0] == pytest.approx(.20)
+    assert exact_calls[0][1] == (4, 81, 3)
+    assert result.applied and result.action[15] == pytest.approx(.20)
+
+
+
+def test_guided_graph_eager_fallback_builds_proximity_from_raw_sensors(monkeypatch):
+    from types import SimpleNamespace
+
+    from test_core_cosserat_fgn import _state
+    from dh116.rl import routing_skills as skills
+
+    class MissingGraph(dict):
+        def __contains__(self, key):
+            return True
+
+        def __getitem__(self, key):
+            return None
+
+    model = SimpleNamespace(action_dim=7)
+    model.propose = lambda *_args, **_kwargs: torch.zeros(7, skills.CHUNK_HORIZON, 7)
+
+    observed = []
+
+    def guidance(_model, sensors, _decode, **_kwargs):
+        observed.append(sensors)
+        return None
+
+    monkeypatch.setattr(skills, 'PhysicsGuidance', guidance)
+    monkeypatch.setattr(skills, '_rank_diffusion_candidates', lambda *_args, **_kwargs: (torch.zeros(2, 5), .01))
+    raw = _state(81)
+    sensors = {key: value for key, value in raw.items()
+               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
+    mpc = SimpleNamespace(model=None, guidance_graphs=MissingGraph(), calibration={})
+    basis = torch.eye(3)
+    controls = torch.zeros(24), basis, basis, basis
+    skills._guided_cuda_payload(
+        model, mpc, sensors, torch.zeros(1, skills.SKILL_CONDITION_SIZE), controls,
+        stage='thread_send', bore_index=0, active_pegs=(), expect_crossing=False, generator=None,
+    )
+    actual, = observed
+    expected = skills.diffusion_sensor_state(sensors)
+    assert actual.keys() == expected.keys()
+    assert 'pad_contact_proximity' not in sensors
+    for key in expected:
+        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+
+
+def test_guided_compact_rescue_certifies_a_right_only_escape():
+    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
+
+    stations = np.linspace(0., 1., 81)
+    nodes = np.column_stack((np.full(81, .002), stations - .9, np.zeros(81)))
+    grip = np.full(12, .12)
+    primitives = guided_shield_primitives(
+        grip, nodes, np.zeros_like(nodes), stations, left_grasp_s=.43, right_grasp_s=.85,
+        bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]), bore_lateral=np.array([1., 0., 0.]),
+        wrist_step_m=.25 / 60., bore_half_thickness_m=.002, compact_rescue_only=True,
+    )
+
+    def guard(command, forecast):
+        np.testing.assert_array_equal(command[:12], grip)
+        np.testing.assert_array_equal(command[12:15], np.zeros(3))
+        assert np.linalg.norm(command[15:18]) <= 1.
+        assert forecast.shape == (2, 81, 3)
+        return 'native_bore_sweep' if np.linalg.norm(command[15:18]) < .65 else None
+
+    chosen, reason, rejected = resolve_guided_action(primitives, guard)
+    assert reason.startswith('guided_shield_retreat_compact_')
+    assert np.any(chosen[15:18])
+    assert all(value == 'native_bore_sweep' for value in rejected.values())

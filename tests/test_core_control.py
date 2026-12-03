@@ -2272,3 +2272,127 @@ def test_r21_compact_seating_target_stays_rootward_of_centre():
     assert _compact_seat_depth(.420, nominal, .005) == pytest.approx(.45825)
     short = PegSpec('peg_0', (.435, .175, .578), .018, .030, 'above')
     assert .423 <= _compact_seat_depth(.405, short, .006) <= .447
+
+
+def test_routing_tabletop_pull_allows_only_the_free_tail_to_touch(horizontal_routing_handoff):
+    import numpy as np
+
+    expert, bore, pads, contacts, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.ledger.set_initial_anchors(0.462, 0.95)
+    expert._enter('thread_pull', 0.0, pads)
+    expert.exposed_before_pull_m = 0.003
+    contacts.update(right_thumb_n=0.5, right_index_n=0.5, table_n=0.0013,
+                    table_material_loads=((0.1, 0.0013),))
+    plane = expert.table_top_z + expert.wire_radius_m
+    wire[4, 2] = plane
+    expert.step(1.2, wire, pads, contacts)
+
+    assert expert.dwell == 1
+    audit = expert.summary()['pull_table_audit']
+    assert audit['peak_full_table_n'] == pytest.approx(0.0013)
+    assert audit['peak_free_tail_table_n'] == pytest.approx(0.0013)
+    assert audit['peak_working_table_n'] == 0.0
+    assert audit['min_working_clearance_mm'] > 0
+    assert audit['min_free_tail_clearance_mm'] == pytest.approx(0.0)
+
+    # A brief supported working segment during this actuator window breaks its hold.
+    expert.note_sdk_pull_table_sample(wire, table_material_loads=((0.462, 0.01),))
+    expert.step(1.3, wire, pads, contacts)
+    assert expert.dwell == 0
+    assert expert.summary()['pull_table_audit']['peak_working_table_n'] == pytest.approx(0.01)
+
+    # Even without a reported force, touching the table in the working segment fails.
+    wire[21, 2] = plane
+    expert.step(1.4, wire, pads, contacts)
+    assert expert.dwell == 0
+    assert expert.summary()['pull_table_audit']['min_working_clearance_mm'] == pytest.approx(0.0)
+
+
+def test_routing_pull_clearance_splits_at_the_interpolated_material_anchor():
+    import numpy as np
+
+    from dh116.rl.routing import _tabletop_pull_clearances
+
+    material = np.array([0.0, 0.35, 0.8, 1.0])
+    surface = 0.3
+    heights = np.array([0.3, 0.28, 0.334, 0.35])
+    work, tail = _tabletop_pull_clearances(heights, material, 0.575, surface)
+    assert work == pytest.approx(0.007)
+    assert tail == pytest.approx(-0.020)
+
+
+def test_guided_compact_bypass_completes_a_certified_vertical_stroke_before_retry(
+    horizontal_routing_handoff, monkeypatch,
+):
+    import numpy as np
+
+    import dh116.rl.routing as routing
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore_compact']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.segment_contact = True
+    expert.terminal_airborne_pinch = True
+    expert.guided_owned_stage = 'thread_send'
+    expert._enter('thread_bypass', 0.0, pads)
+    expert.bypass_fixtures = ({},)
+    expert.right_meshes = ({},)
+    expert.bypass_start_pocket = pads['right']['pocket'].copy()
+    positions = np.zeros((1, 7))
+    wire = np.asarray(bore.center_m) + np.linspace(-0.955, 0.045, 81)[:, None] * bore.frame[:, 1]
+    monkeypatch.setattr(routing, '_select_bypass_offset', lambda *args, **kwargs: None)
+    monkeypatch.setattr(routing, '_bypass_release_clearance', lambda *args, **kwargs: 0.002)
+
+    def wire_clearance(nodes, radius, meshes, poses, offsets):
+        support = (np.abs(offsets @ bore.frame[:, 0]) < 1e-12) & (offsets @ bore.frame[:, 2] > 0)
+        return np.where(support, 0.002, -0.001)
+
+    monkeypatch.setattr(routing, '_bypass_wire_clearance', wire_clearance)
+    expert.step(0.34, wire, pads, contacts, right_mesh_poses=positions)
+    motion = expert.bypass_separation_motion
+    assert motion is not None
+    assert motion['offset_m'] == pytest.approx((0.014 * bore.frame[:, 2]).tolist())
+    assert expert.bypass_backoff_start_s is None
+    expert.step(0.44, wire, pads, contacts, right_mesh_poses=positions)
+    assert expert.bypass_separation_motion is motion
+    assert expert.bypass_backoff_start_s is None
+
+
+def test_guided_compact_accepts_only_certified_outward_arc_after_local_clearance(
+    horizontal_routing_handoff, monkeypatch,
+):
+    import numpy as np
+
+    import dh116.rl.routing as routing
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore_compact']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.segment_contact = True
+    expert.terminal_airborne_pinch = True
+    expert.guided_owned_stage = 'thread_send'
+    expert._enter('thread_bypass', 0.0, pads)
+    expert.bypass_fixtures = ({},)
+    expert.right_meshes = ({},)
+    expert.bypass_start_pocket = pads['right']['pocket'].copy()
+    expert.bypass_separation_motion = dict(started_s=0.20, offset_m=[0.0, 0.0, 0.014])
+    wire = np.asarray(bore.center_m) + np.linspace(-0.955, 0.045, 81)[:, None] * bore.frame[:, 1]
+    measured = np.zeros((1, 7))
+    monkeypatch.setattr(routing, '_select_bypass_offset', lambda *args, **kwargs: None)
+    monkeypatch.setattr(routing, '_bypass_wire_clearance', lambda *args, **kwargs: np.full(len(args[4]), 0.002))
+    checks = []
+    def fixture_clearance(hand, poses, fixtures, delta, table, *, trajectory=(), samples_per_leg=17):
+        checks.append(samples_per_leg)
+        return 0.001 if samples_per_leg >= 65 and len(trajectory) == 2 else -0.001
+    monkeypatch.setattr(routing, '_bypass_release_clearance', fixture_clearance)
+
+    expert.step(0.80, wire, pads, contacts, right_mesh_poses=measured)
+    assert expert.bypass_unclamped_s is not None
+    assert expert.bypass_escape_offset.tolist() == pytest.approx([0.008, 0.0, 0.0])
+    assert expert.bypass_escape_lift_offset.tolist() == pytest.approx([0.008, 0.0, 0.050])
+    assert 65 in checks

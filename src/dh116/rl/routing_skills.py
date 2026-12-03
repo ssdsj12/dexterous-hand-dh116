@@ -79,7 +79,7 @@ def guided_hold_action(nominal, axis):
 
 def guided_shield_primitives(
     grip, nodes, velocity, material_s, *, left_grasp_s, right_grasp_s, bore_center, bore_axis,
-    wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, dt_s=1. / 60.,
+    wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, dt_s=1. / 60., compact_rescue_only=False,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -132,9 +132,29 @@ def guided_shield_primitives(
             ('guided_shield_retreat_side_negative', -.005, -side_step),
             ('guided_shield_retreat_axial', -.008, np.zeros(3)),
         ))
+        if compact_rescue_only:
+            # A short fixture can block the left wrist during coordinated
+            # retreat. Certify alternatives around the right wrist alone.
+            centered = -radial * min(1., .004 / max(length, 1.e-12))
+            moves = [
+                ('guided_shield_retreat_compact_center', 0., centered),
+                ('guided_shield_retreat_compact_back', -.003, centered),
+                ('guided_shield_retreat_compact_side_positive', -.003, 2. * side_step),
+                ('guided_shield_retreat_compact_side_negative', -.003, -2. * side_step),
+            ]
+            lateral = side if bore_lateral is None else np.asarray(bore_lateral, dtype=np.float64)
+            lateral = lateral - (lateral @ axis) * axis
+            lateral /= np.linalg.norm(lateral)
+            vertical = np.cross(lateral, axis)
+            for index, angle in enumerate(np.arange(16) * (np.pi / 8.)):
+                direction = np.cos(angle) * lateral + np.sin(angle) * vertical
+                moves.extend((
+                    (f'guided_shield_retreat_compact_radial_{index}', 0., .004 * direction),
+                    (f'guided_shield_retreat_compact_advance_{index}', .002, .003 * direction),
+                ))
         for reason, feed, offset_m in moves:
             right = offset_m + feed * axis
-            left = .65 * feed * axis
+            left = np.zeros(3) if compact_rescue_only else .65 * feed * axis
             # The calibrated wrist-speed limit bounds every one-window command.
             scale = min(1., wrist_step_m / max(np.linalg.norm(right), 1.e-12))
             right *= scale
@@ -145,7 +165,8 @@ def guided_shield_primitives(
             displacement = left + right_weight[:, None] * (right - left)
             forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
             yield reason, action, forecast
-    yield 'guided_shield_hold', hold, coast[None]
+    if not compact_rescue_only:
+        yield 'guided_shield_hold', hold, coast[None]
 
 
 def resolve_guided_action(primitives, physical_guard, *, prefilter=None):
@@ -892,7 +913,9 @@ def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_
            tuple((name, value.shape, value.dtype) for name, value in state.items()))
 
     def run(values, constants=None):
-        obs = dict(zip(state, values[:-6], strict=True))
+        # Capture proximity and anchor geometry with the policy. Only the raw
+        # measured tensors need copies between control windows.
+        obs = diffusion_sensor_state(dict(zip(state, values[:-6], strict=True)))
         cond, base, basis, hand, mount, sample = values[-6:]
 
         def decode(proposals):
@@ -953,7 +976,8 @@ def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_
 def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, stage, bore_index,
                      guard, project_chunk=None, decode_chunk=None, active_pegs=(), expect_crossing=False,
                      existing_anchor_drift=0., started_at=None, generator=None, deadline_ms=None,
-                     nominal_tensor=None, mode=None, decode_tensors=None, noisy_observation=False, prepare=False):
+                     nominal_tensor=None, mode=None, decode_tensors=None, noisy_observation=False, prepare=False,
+                     bore_prefilter=None):
     """Sample receding-horizon proposals and execute a guarded first control."""
     started_at = perf_counter() if started_at is None else started_at
     if deadline_ms is None:
@@ -964,10 +988,11 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         raise ValueError('an active bore skill is required for diffusion control')
     if guard is None:
         return RoutingChoice(nominal.copy(), 'native_guard_missing', (perf_counter() - started_at) * 1000)
-    if mode is not None:
-        fgn_state = diffusion_sensor_state(fgn_state)
     pure = mode == 'unguided_diffusion'
     guided = mode == 'physics_guided_diffusion'
+    use_graph = guided and condition.is_cuda and decode_tensors is not None
+    if mode is not None and not use_graph:
+        fgn_state = diffusion_sensor_state(fgn_state)
     compare_to_expert = not (pure or guided) and getattr(fgn_mpc.model, 'architecture', 'v1') == 'v2'
     sample_count = 6 if compare_to_expert or pure or guided else DIFFUSION_CANDIDATES
     count = sample_count + int(guided)
@@ -981,12 +1006,8 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
             controls = _guided_approach_commands(controls, fgn_state, bore_index)
         return controls if project_chunk is None else project_chunk(controls)
 
-    first = end = None
-    if condition.is_cuda:
-        first, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        first.record()
     if prepare:
-        if guided and condition.is_cuda and decode_tensors is not None:
+        if use_graph:
             for crossing in (False, True):
                 _guided_cuda_payload(
                     model, fgn_mpc, fgn_state, condition, decode_tensors, stage=stage,
@@ -995,8 +1016,12 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
                 )
         return RoutingChoice(nominal.copy(), 'guided_preflight', (perf_counter() - started_at) * 1000.)
 
+    first = end = None
+    if condition.is_cuda:
+        first, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        first.record()
     infer_started = perf_counter()
-    if mode == 'physics_guided_diffusion' and condition.is_cuda and decode_tensors is not None:
+    if use_graph:
         payload, uncertainty_limit = _guided_cuda_payload(
             model, fgn_mpc, fgn_state, condition, decode_tensors, stage=stage, bore_index=bore_index,
             active_pegs=tuple(active_pegs), expect_crossing=expect_crossing, generator=generator,
@@ -1030,7 +1055,22 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
     risk_value = spread_value = continuation = None
     command = nominal
     guard_reserve_ms = (4.0 if mode is not None else 2.0) if compare_to_expert else 0.0
-    for row in payload:
+    node_count = fgn_state['nodes_xyz'].shape[-2]
+    may_clear = np.ones(len(payload), dtype=bool)
+    if guided:
+        command_end = 5 + GUIDED_EXECUTION_WINDOWS * 24
+        ensemble_size = fgn_mpc.model.ensemble
+        forecast_end = command_end + ensemble_size * node_count * 3
+        if bore_prefilter is not None:
+            eligible = payload[:, :3].all(axis=1)
+            if fgn_mpc.risk_aware:
+                eligible &= (payload[:, 3] <= .70) & (payload[:, 4] <= uncertainty_limit)
+            if eligible.any():
+                forecasts = payload[eligible, command_end:forecast_end].reshape(-1, node_count, 3)
+                # A sampled witness rejects a proposal. Passing this pass never
+                # substitutes for the native continuous and wrist certificates.
+                may_clear[eligible] = bore_prefilter(forecasts).reshape(-1, ensemble_size).all(axis=1)
+    for row, has_no_witness in zip(payload, may_clear, strict=True):
         if (perf_counter() - started_at) * 1000. >= deadline_ms - guard_reserve_ms:
             reason = 'deadline'
             break
@@ -1050,11 +1090,10 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
             reason = 'uncertainty'
         elif fgn_mpc.risk_aware and risk_value > 0.70:
             reason = 'failure_risk'
+        elif not has_no_witness:
+            reason = 'padded_native_bore_sweep'
         else:
-            node_count = fgn_state['nodes_xyz'].shape[-2]
             if guided:
-                command_end = 5 + GUIDED_EXECUTION_WINDOWS * 24
-                forecast_end = command_end + fgn_mpc.model.ensemble * node_count * 3
                 actions = row[5:command_end].reshape(GUIDED_EXECUTION_WINDOWS, 24)
                 forecast = row[command_end:forecast_end].reshape(-1, node_count, 3)
                 displacements = row[forecast_end:].reshape(GUIDED_EXECUTION_WINDOWS - 1, -1, node_count, 3)

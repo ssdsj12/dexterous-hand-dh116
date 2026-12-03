@@ -216,10 +216,12 @@ def _select_bypass_offset(nodes, frame, radius, meshes, poses, *, extra_offset=N
     return None
 
 
-def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z, *, trajectory=()) -> float:
+def _bypass_release_clearance(
+    meshes, poses, fixtures, offset, table_z, *, trajectory=(), samples_per_leg=17,
+) -> float:
     """Sample the shortest fixture clearance during one translation of the open hand."""
     minimum = math.inf
-    fractions = np.linspace(0.0, 1.0, 17)[:, None, None]
+    fractions = np.linspace(0.0, 1.0, samples_per_leg)[:, None, None]
     for mesh, pose in zip(meshes, poses, strict=True):
         spacing = float(mesh['spacing'])
         grid = mesh['values']
@@ -239,7 +241,7 @@ def _bypass_release_clearance(meshes, poses, fixtures, offset, table_z, *, traje
             else:
                 end, orbit, cloud = waypoint, 0.0, world
             moved = (cloud + start + fractions * (end - start)).reshape(-1, 3)
-            hand_error = 1.75 * spacing + (np.linalg.norm(end - start) + orbit) / 32.0
+            hand_error = 1.75 * spacing + (np.linalg.norm(end - start) + orbit) / (2 * (samples_per_leg - 1))
             minimum = min(minimum, float(moved[:, 2].min() - table_z - hand_error))
             if minimum <= 0.0:
                 return minimum
@@ -915,6 +917,8 @@ def summarize_lane_contacts(
         left_loaded_digits = sum(1 for v in left_digit_loads if v >= 0.03)
 
         table_n, _ = group_force_and_station(('table',))
+        table_rows = (lane_meshes == mesh_to_idx.get('table', -1)) & (lane_nf > 0.0)
+        table_material_loads = tuple(zip(material[lane_nodes[table_rows]], lane_nf[table_rows], strict=True))
         fixture_loads = {}
         for f_slot in ('pegboard', 'peg_0', 'peg_1', 'peg_2', 'bore_0', 'bore_1'):
             if f_slot in mesh_to_idx:
@@ -938,9 +942,21 @@ def summarize_lane_contacts(
             'left_loaded_digits': left_loaded_digits,
             'left_digit_loads_n': tuple(left_digit_loads),
             'table_n': table_n,
+            'table_material_loads': table_material_loads,
             'fixture_loads_n': fixture_loads,
         })
     return out
+
+
+def _tabletop_pull_clearances(
+    heights: np.ndarray, material_s: np.ndarray, anchor_s: float, surface_z: float,
+) -> tuple[float, float | None]:
+    """Minimum cable surface height above the table on either side of the material anchor."""
+    split = int(np.searchsorted(material_s, anchor_s))
+    anchor_z = float(np.interp(anchor_s, material_s, heights))
+    work_z = min(anchor_z, float(heights[split:].min()))
+    tail_z = min(anchor_z, float(heights[:split].min())) if split else None
+    return work_z - surface_z, None if tail_z is None else tail_z - surface_z
 
 
 def _routing_path_length(pockets: np.ndarray, waypoint: np.ndarray | None) -> float:
@@ -1145,8 +1161,10 @@ class SingleLaneRoutingExpert:
         self.terminal_departure_clearance_m: float | None = None
         self.bypass_extra_index_opening = False
         self.bypass_backoff_start_s: float | None = None
+        self.bypass_from_guided_compact = False
         self.bypass_escape_start: np.ndarray | None = None
         self.bypass_escape_offset: np.ndarray | None = None
+        self.bypass_escape_lift_offset: np.ndarray | None = None
         self.locked_recv_pkt: np.ndarray | None = None
         self.pull_trim_radial = np.zeros(2, dtype=np.float64)
         self.pull_trim_left = np.zeros(2, dtype=np.float64)
@@ -1162,6 +1180,12 @@ class SingleLaneRoutingExpert:
         self.peak_exposed_m = 0.0
         self.pulled_extension_m = 0.0
         self.max_held_pull_s = 0.0
+        self.pull_table_window_violation = False
+        self.pull_table_audit = {
+            'sdk_samples': 0, 'control_samples': 0,
+            'peak_full_table_n': 0.0, 'peak_working_table_n': 0.0, 'peak_free_tail_table_n': 0.0,
+            'min_working_clearance_mm': None, 'min_free_tail_clearance_mm': None,
+        }
         self.min_bypass_clearance_m = float('inf')
         self.peak_bore_penetration_m = 0.0
         self.peak_bore_node_penetration_m = 0.0
@@ -1187,6 +1211,10 @@ class SingleLaneRoutingExpert:
         self.pinch_lost_windows = 0
 
     def _enter(self, next_stage: str, sim_time_s: float, pads: dict):
+        if next_stage == 'thread_bypass':
+            self.bypass_from_guided_compact = (
+                self.guided_owned_stage == 'thread_send' and self.board_spec.name == 'one_peg_one_bore_compact'
+            )
         self.guided_owned_stage = None
         self.stage = next_stage
         self.stage_enter_s = float(sim_time_s)
@@ -1207,6 +1235,8 @@ class SingleLaneRoutingExpert:
             self.terminal_close_s = 0.0
             self.terminal_airborne_pinch = None
             self.terminal_departure_clearance_m = None
+        elif next_stage == 'thread_pull':
+            self.pull_table_window_violation = False
         elif next_stage == 'route_peg':
             self.peg_span_right_station_m = None
             self.peg_seat_start_s = None
@@ -1250,6 +1280,7 @@ class SingleLaneRoutingExpert:
             self.bypass_backoff_start_s = None
             self.bypass_escape_start = None
             self.bypass_escape_offset = None
+            self.bypass_escape_lift_offset = None
         elif next_stage == 'thread_receive':
             self.receive_station_target_m = None
             self.receive_seat_s = 0.0
@@ -1488,6 +1519,37 @@ class SingleLaneRoutingExpert:
         self.frozen_pad_offset = None
         self._enter('regrasp_and_recover', sim_time_s, pads)
         return True
+
+    def note_sdk_pull_table_sample(
+        self, nodes: np.ndarray, *, table_material_loads, sdk_sample: bool = True,
+    ) -> None:
+        """Audit the physically measured work segment for each SDK step in a pull window."""
+        material_s = self.rest_material_s
+        if material_s is None:
+            material_s = np.linspace(0.0, self.wire_length_m, len(nodes))
+        anchor = self.ledger.left_station_m
+        # A missing or invalid anchor supplies no evidence that any contact belongs to a free tail.
+        boundary = anchor if anchor is not None and material_s[0] <= anchor <= material_s[-1] else material_s[0]
+        work_clear, tail_clear = _tabletop_pull_clearances(
+            nodes[:, 2], material_s, boundary, self.table_top_z + self.wire_radius_m,
+        )
+        work_n = 0.0
+        tail_n = 0.0
+        for station, force_n in table_material_loads:
+            if station < boundary:
+                tail_n += float(force_n)
+            else:
+                work_n += float(force_n)
+        self.pull_table_window_violation |= work_n > 0.0 or not work_clear > 0.0
+        audit = self.pull_table_audit
+        audit['sdk_samples' if sdk_sample else 'control_samples'] += 1
+        audit['peak_full_table_n'] = max(audit['peak_full_table_n'], work_n + tail_n)
+        audit['peak_working_table_n'] = max(audit['peak_working_table_n'], work_n)
+        audit['peak_free_tail_table_n'] = max(audit['peak_free_tail_table_n'], tail_n)
+        for name, value in (('min_working_clearance_mm', work_clear), ('min_free_tail_clearance_mm', tail_clear)):
+            if value is not None:
+                prior = audit[name]
+                audit[name] = 1000.0 * value if prior is None else min(prior, 1000.0 * value)
 
     def note_sdk_bore_sample(
         self, nodes_local_env: np.ndarray, *, sdk_step: int | None = None, sim_time_s: float | None = None,
@@ -3222,7 +3284,12 @@ class SingleLaneRoutingExpert:
                 # a verified swept retreat need not wait for the old target to settle.
                 released = self.bypass_thumb_opening and release_load < 0.015 and not digit_relief_active
                 backed_off = (open_pkt - pads_env['right']['pocket']) @ forward >= 0.016
-                if released and (self.bypass_backoff_start_s is None or backed_off):
+                local_stroke_active = (
+                    self.bypass_from_guided_compact and last_separation is not None
+                    and age - last_separation['started_s'] < 0.32
+                )
+                if released and not local_stroke_active and (self.bypass_backoff_start_s is None or backed_off):
+                    certified_lift_offset = None
                     if self.right_meshes:
                         if right_mesh_poses is None:
                             raise ValueError('measured right-hand mesh poses required for bypass')
@@ -3258,13 +3325,42 @@ class SingleLaneRoutingExpert:
                             extra_offset=extra_offset, fixture_clearance=fixture_clearance,
                         )
                         clearance_m = None if offset is None else (cleared[tuple(offset)] if self.bypass_fixtures else 0.003)
+                        if (offset is None and self.bypass_from_guided_compact and self.bypass_fixtures
+                                and last_separation is not None and age - self.bypass_last_clearance_check_s >= .12):
+                            self.bypass_last_clearance_check_s = age
+                            # The hand may have small positive clearance at the start.
+                            # Denser sampling reduces the certified covering radius.
+                            outward = .008 * e0
+                            lift = outward + .050 * e2
+                            lifted_poses = right_mesh_poses.copy()
+                            lifted_poses[:, :3] += outward
+                            outward_clear = _bypass_wire_clearance(
+                                physics_nodes, self.wire_radius_m, self.right_meshes, right_mesh_poses, outward[None],
+                            )[0]
+                            lift_clear = _bypass_wire_clearance(
+                                physics_nodes, self.wire_radius_m, self.right_meshes, lifted_poses, (lift - outward)[None],
+                            )[0]
+                            if min(outward_clear, lift_clear) > 0.0:
+                                dense_clearance = _bypass_release_clearance(
+                                    self.right_meshes, right_mesh_poses, self.bypass_fixtures, outward, self.table_top_z,
+                                    trajectory=(lift, (final_pocket - measured_pocket, measured_pocket, rel_rot)),
+                                    samples_per_leg=65,
+                                )
+                                if dense_clearance > 0.0:
+                                    offset, clearance_m, certified_lift_offset = outward, dense_clearance, lift
                         if offset is None:
                             clearance_blocker = 'fixture_sdf_overlap' if cleared else 'wire_sdf_overlap'
                             if (self.board_spec.name == 'one_peg_one_bore_compact' and len(separations) < 3
                                     and (last_separation is None or age - last_separation['started_s'] >= .32)):
                                 # Short supports can block the full arc at the release pose. Advance
                                 # only a cleared local stroke, then certify the full arc from its measured end.
-                                offsets = np.array([[14., 6.], [10., 12.], [6., 16.]]) @ frame[:, [0, 2]].T * .001
+                                if self.bypass_from_guided_compact:
+                                    # The loaded sending pose can clear vertically before the wrist turns.
+                                    # Do not drag the curled middle finger back along the exposed wire.
+                                    offsets = np.array([[0., 14.], [0., 6.], [-3., 8.], [3., 8.]])
+                                else:
+                                    offsets = np.array([[14., 6.], [10., 12.], [6., 16.]])
+                                offsets = offsets @ frame[:, [0, 2]].T * .001
                                 wire_gaps = _bypass_wire_clearance(
                                     nodes_local_env, self.wire_radius_m, self.right_meshes, right_mesh_poses, offsets,
                                 )
@@ -3274,7 +3370,10 @@ class SingleLaneRoutingExpert:
                                     )
                                     if wire_gap <= 0.0 or gap <= 0.0:
                                         continue
-                                    motion = dict(started_s=age, offset_m=delta.tolist(), fixture_clearance_m=gap,
+                                    local_offset = delta
+                                    if self.bypass_from_guided_compact:
+                                        local_offset = measured_pocket + delta - open_pkt
+                                    motion = dict(started_s=age, offset_m=local_offset.tolist(), fixture_clearance_m=gap,
                                                   wire_end_clearance_m=float(wire_gap), reason='compact_preclear')
                                     if separation is None:
                                         self.bypass_separation_motion = motion
@@ -3291,11 +3390,12 @@ class SingleLaneRoutingExpert:
                         self.bypass_unclamped_s = age
                         self.bypass_escape_start = pads_env['right']['pocket'].copy()
                         self.bypass_escape_offset = offset
+                        self.bypass_escape_lift_offset = certified_lift_offset
                         if steep_release or peg_release:
                             byp_r0 = pads_env['right']['base_rot'].copy()
                             self.bypass_start_rot = byp_r0
-                    elif (self.segment_contact and age >= 0.32 and self.bypass_backoff_start_s is None
-                          and self.bypass_normal_stroke is None):
+                    elif (self.segment_contact and age >= 0.32 and not self.bypass_from_guided_compact
+                          and self.bypass_backoff_start_s is None and self.bypass_normal_stroke is None):
                         self.bypass_backoff_start_s = age
                     elif self.bypass_backoff_start_s is not None:
                         # Open further once the measured wrist has cleared the ring and strut.
@@ -3328,6 +3428,8 @@ class SingleLaneRoutingExpert:
             escape_offset = self.bypass_escape_offset if self.bypass_escape_offset is not None else np.zeros(3)
             side_clear_pkt = escape_start + escape_offset
             retreat_pkt = side_clear_pkt - 0.015 * forward + (0.062 - escape_offset @ e2) * e2
+            if self.bypass_escape_lift_offset is not None:
+                retreat_pkt = escape_start + self.bypass_escape_lift_offset
             # Smoothstep peaks at 1.5 times the mean speed.
             lift_duration = max(0.12, 1.5 * np.linalg.norm(retreat_pkt - side_clear_pkt)
                                 / ROUTING_MOUNT_CONTRACT['velocity_limit_m_s'])
@@ -3638,6 +3740,17 @@ class SingleLaneRoutingExpert:
             peak_qualified = max(self.peak_bore_penetration_m, self.peak_bore_conservative_upper_m)
             penetration_ok = peak_qualified <= 0.00015
 
+            work_table_clear = contacts['table_n'] == 0.0
+            if self.start_mode == 'tabletop':
+                table_material_loads = contacts.get('table_material_loads')
+                if table_material_loads is None:
+                    table_material_loads = ((self.wire_length_m, contacts['table_n']),)
+                self.note_sdk_pull_table_sample(
+                    physics_nodes, table_material_loads=table_material_loads, sdk_sample=False,
+                )
+                work_table_clear = not self.pull_table_window_violation
+                self.pull_table_window_violation = False
+
             hold_ready = (
                 age >= 1.10
                 and physical['threaded']
@@ -3645,7 +3758,7 @@ class SingleLaneRoutingExpert:
                 and exit_pinch_ok
                 and left_ok
                 and prior_pegs_ok and prior_bores_ok
-                and contacts['table_n'] == 0.0
+                and work_table_clear
                 and not self.airborne_table_support_seen
                 and penetration_ok
             )
@@ -3677,8 +3790,8 @@ class SingleLaneRoutingExpert:
                     self.failure_reason = 'thread_end_retracted_during_pull'
                 elif not exit_pinch_ok:
                     self.failure_reason = f'exit_pinch_lost_during_pull:d={pocket_wire_dist*1000:.1f}mm'
-                elif peg_pull and contacts['table_n'] > 0.0:
-                    self.failure_reason = f'wire_table_supported_during_pull:{contacts["table_n"]:.4f}N'
+                elif not work_table_clear:
+                    self.failure_reason = 'working_wire_not_clear_of_table_during_pull'
                 else:
                     self.failure_reason = f'thread_extension_not_held:{ext_m * 1000:.2f}mm'
                 self.done = True
@@ -3811,6 +3924,7 @@ class SingleLaneRoutingExpert:
             'pulled_through_mm': round(1000.0 * self.pulled_extension_m, 3),
             'peak_exposed_mm': round(1000.0 * self.peak_exposed_m, 3),
             'max_held_pull_s': round(self.max_held_pull_s, 4),
+            'pull_table_audit': dict(self.pull_table_audit),
             'min_bypass_clearance_mm': None if not math.isfinite(self.min_bypass_clearance_m) else round(1000.0 * self.min_bypass_clearance_m, 3),
             'bypass_min_residual': self.bypass_min_residual,
             'bypass_controller': self.bypass_release.snapshot(),
@@ -3844,6 +3958,8 @@ class SingleLaneRoutingExpert:
             'bypass_backoff_start_s': self.bypass_backoff_start_s,
             'bypass_escape_offset_m': None if self.bypass_escape_offset is None
             else self.bypass_escape_offset.round(6).tolist(),
+            'bypass_escape_lift_offset_m': None if self.bypass_escape_lift_offset is None
+            else self.bypass_escape_lift_offset.round(6).tolist(),
             'peak_bore_node_penetration_mm': round(1000.0 * self.peak_bore_node_penetration_m, 4),
             'peg_contact_windows': dict(self.peg_contact_windows),
             'peg_seat_grip': self.peg_seat_grip,
@@ -4143,7 +4259,11 @@ class _RoutingStereo:
         )
         self.grid_priors = self.estimator.bore_priors
         self.temporal = tuple(
-            RoutingStereoTemporalFilter(self.grid_priors, wire_length_m=args.wire_length_m) for _ in origins
+            RoutingStereoTemporalFilter(
+                self.grid_priors, wire_length_m=args.wire_length_m,
+                markerless_fixture_consensus=getattr(markerless_model, 'version', 0) >= 4,
+            )
+            for _ in origins
         )
         self.student_calibration_sha256 = file_sha256(base_path)
 
@@ -4596,6 +4716,7 @@ def _exercise_routing_native(
 
     backend = load_candidate(profile)
     segment_mesh_id = None if args.segment_contact_manifest is None else mesh_names.index('bore_0')
+    table_mesh_id = mesh_names.index('table') if 'table' in mesh_names else None
     node_count = int(args.nodes)
     capacity = node_count * len(mesh_names) * ROD_SUBSTEPS
     env_origins_np = initial['env_origins'].double().cpu().numpy()
@@ -5510,6 +5631,10 @@ def _exercise_routing_native(
                                              < .5 * control_bore.axial_thickness_m),
                                         started_at=started, generator=skill_generator, mode=policy_mode,
                                         noisy_observation=skill_noise_cpu_rng is not None, prepare=preflight,
+                                        bore_prefilter=(lambda forecasts: bore_sweep_sample_clear(
+                                            nodes_env_i, forecasts, native_guard.bores,
+                                            native_guard.wire_radius_m + guided_bore_margin_m,
+                                        )) if guided_diffusion else None,
                                         decode_tensors=(nominal_dev, frame_dev, wrist_dev, anchor_dev)
                                         if spatial_skill else None,
                                     )
@@ -5561,7 +5686,7 @@ def _exercise_routing_native(
                                 cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
                                 expert.anchor_rot, wrist_rotations,
                             )
-                            primitives = guided_shield_primitives(
+                            build_primitives = partial(guided_shield_primitives,
                                 live_grip, nodes_env_i, nodes_vel[i], sensor_rest_s,
                                 left_grasp_s=expert.ledger.left_station_m,
                                 right_grasp_s=(None if rejected in ('contact_or_stage', 'invalid_visual_fixture')
@@ -5571,12 +5696,20 @@ def _exercise_routing_native(
                                                        if data_stage == 'thread_send' else 0.),
                                 wrist_step_m=DT_CTRL * wrist_rate,
                             )
-                            actions_24d[i], reason, physical_rejections = resolve_guided_action(
-                                primitives, partial(guard, bore_margin_m=0.),
-                                prefilter=lambda predictions: bore_sweep_sample_clear(
-                                    nodes_env_i, predictions, native_guard.bores, native_guard.wire_radius_m,
-                                ),
+                            physical_guard = partial(guard, bore_margin_m=0.)
+                            sweep_prefilter = partial(
+                                bore_sweep_sample_clear, nodes_env_i,
+                                bores=native_guard.bores, radius_m=native_guard.wire_radius_m,
                             )
+                            actions_24d[i], reason, physical_rejections = resolve_guided_action(
+                                build_primitives(), physical_guard, prefilter=sweep_prefilter,
+                            )
+                            if compact and reason == 'guided_shield_stop':
+                                actions_24d[i], reason, extra_rejected = resolve_guided_action(
+                                    build_primitives(compact_rescue_only=True), physical_guard,
+                                    prefilter=sweep_prefilter,
+                                )
+                                physical_rejections.update(extra_rejected)
                             counts = guided_lane_counts[i]['shield_physical_rejections']
                             for primitive, cause in physical_rejections.items():
                                 by_cause = counts.setdefault(primitive, {})
@@ -5666,6 +5799,10 @@ def _exercise_routing_native(
                 and sim_t >= 2.75 and any(not exp.done and exp.stage in pickup_stages for exp in experts)
             )
             pickup_captures = []
+            pull_table_lanes = [
+                i for i, expert in enumerate(experts)
+                if not expert.done and expert.start_mode == 'tabletop' and expert.stage == 'thread_pull'
+            ]
             for sdk_offset in range(SUBSTEPS_PER_CTRL):
                 cur_q_active = np.clip(cur_q_active + act_q * 2.0 * DT_PHYSX, q_lo[None, None, :], q_hi[None, None, :])
                 cur_pos_env = cur_pos_env + act_p * wrist_rate * DT_PHYSX
@@ -5737,6 +5874,19 @@ def _exercise_routing_native(
                             expert.note_sdk_bore_sample(
                                 sdk_nodes[i] - env_origins_np[i], sdk_step=sim.current_time_step_index,
                                 sim_time_s=sim_t + (sdk_offset + 1) * DT_PHYSX,
+                            )
+                    if pull_table_lanes:
+                        if table_mesh_id is None:
+                            raise RuntimeError('tabletop pull requires the measured table contact slot')
+                        table_rows = capture_last['indices'][:, 2] == table_mesh_id
+                        table_indices = capture_last['indices'][table_rows, :2].cpu().numpy()
+                        table_forces = np.maximum(capture_last['normal_force'][table_rows].cpu().numpy(), 0.0)
+                        for lane in pull_table_lanes:
+                            rows = table_indices[:, 0] == lane
+                            stations = rest_material_s[lane, table_indices[rows, 1]]
+                            experts[lane].note_sdk_pull_table_sample(
+                                sdk_nodes[lane] - env_origins_np[lane],
+                                table_material_loads=zip(stations, table_forces[rows] / ROD_SUBSTEPS, strict=True),
                             )
                     if record_traj:
                         for lane, expert in enumerate(experts):

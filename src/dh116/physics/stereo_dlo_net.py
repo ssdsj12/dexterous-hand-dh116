@@ -12,6 +12,7 @@ DLO_V3_INPUT_SHAPE = (360, 480)
 DLO_CHECKPOINT_SCHEMA = 'dh116-stereo-dlo-fixture-v1'
 DLO_CHECKPOINT_SCHEMA_V2 = 'dh116-stereo-dlo-fixture-v2'
 DLO_CHECKPOINT_SCHEMA_V3 = 'dh116-stereo-dlo-fixture-v3'
+DLO_CHECKPOINT_SCHEMA_V4 = 'dh116-stereo-dlo-fixture-v4'
 
 
 def _block(input_channels, output_channels, stride=1):
@@ -96,10 +97,10 @@ class StereoDLOFixtureNet(nn.Module):
         super().__init__()
         self.fuse_epipolar = bool(fuse_epipolar)
         self.version = version
-        if version == 3:
+        if version in (3, 4):
             self.input_shape = DLO_V3_INPUT_SHAPE
             self.inference_amp = 'bfloat16'
-        if version in (2, 3):
+        if version in (2, 3, 4):
             self._setup_native()
             return
         if version != 1:
@@ -126,8 +127,8 @@ class StereoDLOFixtureNet(nn.Module):
         self.quarter_res = nn.Sequential(_separable(32, 48, 2), _block(48, 48))
         self.eighth_res = nn.Sequential(_separable(48, 96, 2), _block(96, 96), _block(96, 96))
         if self.fuse_epipolar:
-            self.quarter_stereo = _EpipolarFusion(48, 16, lightweight=self.version == 3)
-            self.eighth_stereo = _EpipolarFusion(96, 8, lightweight=self.version == 3)
+            self.quarter_stereo = _EpipolarFusion(48, 16, lightweight=self.version in (3, 4))
+            self.eighth_stereo = _EpipolarFusion(96, 8, lightweight=self.version in (3, 4))
         self.decode_quarter = nn.Sequential(_separable(144, 48), _separable(48, 48))
         self.decode_half = nn.Sequential(_separable(80, 32), _separable(32, 32))
         self.head = nn.Conv2d(32, 10, 1)
@@ -136,8 +137,8 @@ class StereoDLOFixtureNet(nn.Module):
         half_logits = self.head(paired)
         half_landmarks = half_logits.unflatten(0, (-1, 2))[:, :, 4:9]
         xy, confidence = _local_soft_argmax(half_landmarks, scale=2.)
-        if self.version == 3:
-            return self._v3_output(half_logits, size, coarse, xy, confidence, deploy_half=deploy_half)
+        if self.version in (3, 4):
+            return self._half_grid_output(half_logits, size, coarse, xy, confidence, deploy_half=deploy_half)
         predictions = F.interpolate(half_logits, size=size, mode='bilinear', align_corners=False)
         predictions = predictions.unflatten(0, (-1, 2))
         if coarse:
@@ -154,7 +155,7 @@ class StereoDLOFixtureNet(nn.Module):
                     tangent=predictions[:, :, 2:4], landmarks=predictions[:, :, 4:9], disparity=disparity,
                     landmark_xy=xy, landmark_confidence=confidence)
 
-    def _v3_output(self, half_logits, size, coarse, xy, confidence, *, deploy_half):
+    def _half_grid_output(self, half_logits, size, coarse, xy, confidence, *, deploy_half):
         # Work in the landmark grid for inference, with disparity in the raster's
         # pixel units. Landmark locations remain in input-image pixel units.
         raster = half_logits.unflatten(0, (-1, 2))
@@ -187,9 +188,9 @@ class StereoDLOFixtureNet(nn.Module):
         return self._forward(rgb, deploy_half=False)
 
     def forward_half(self, rgb):
-        """V3 deployment maps on the half grid, with input-scale landmark locations."""
-        if self.version != 3:
-            raise ValueError('half-grid inference requires V3 stereo')
+        """Deployment maps on the half grid, with input-scale landmark locations."""
+        if self.version not in (3, 4):
+            raise ValueError('half-grid inference requires V3 or V4 stereo')
         return self._forward(rgb, deploy_half=True)
 
     def _forward(self, rgb, *, deploy_half):
@@ -214,7 +215,7 @@ class StereoDLOFixtureNet(nn.Module):
             eighth = eighth.flatten(0, 1)
         decoded = self.decode_quarter(self._join(eighth, quarter))
         decoded = self.decode_half(self._join(decoded, half))
-        if self.version in (2, 3):
+        if self.version in (2, 3, 4):
             coarse = (disparity4, disparity8) if self.fuse_epipolar else ()
             return self._native_output(decoded, (h, w), coarse, deploy_half=deploy_half)
         decoded = self.decode_fine(self._join(decoded, fine))

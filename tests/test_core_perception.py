@@ -1015,7 +1015,7 @@ def test_markerless_temporal_ridge_refines_only_consecutive_observations():
 
 
 
-@pytest.mark.parametrize("version", (2, 3))
+@pytest.mark.parametrize("version", (2, 3, 4))
 def test_markerless_native_has_subpixel_landmark_head_and_checkpoint(tmp_path, version):
     import torch
 
@@ -1023,13 +1023,14 @@ def test_markerless_native_has_subpixel_landmark_head_and_checkpoint(tmp_path, v
     from dh116.physics.stereo_dlo_net import (
         DLO_CHECKPOINT_SCHEMA_V2,
         DLO_CHECKPOINT_SCHEMA_V3,
+        DLO_CHECKPOINT_SCHEMA_V4,
         StereoDLOFixtureNet,
         stereo_dlo_loss,
     )
 
     model = StereoDLOFixtureNet(fuse_epipolar=True, version=version)
     weights_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
-    lower_limit = 1_500_000 if version == 3 else 2_000_000
+    lower_limit = 1_500_000 if version >= 3 else 2_000_000
     assert lower_limit <= weights_bytes <= 6_000_000
     rgb = torch.rand((1, 2, 3, 48, 64))
     result = model(rgb)
@@ -1046,7 +1047,7 @@ def test_markerless_native_has_subpixel_landmark_head_and_checkpoint(tmp_path, v
     assert torch.isfinite(loss)
     assert model.head.weight.grad is not None and model.head.weight.grad.abs().sum() > 0.
     path = tmp_path / "native-stereo.pt"
-    schema = DLO_CHECKPOINT_SCHEMA_V3 if version == 3 else DLO_CHECKPOINT_SCHEMA_V2
+    schema = {2: DLO_CHECKPOINT_SCHEMA_V2, 3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4}[version]
     torch.save(dict(schema=schema, fuse_epipolar=True,
                     input_shape=(48, 64), model=model.state_dict()), path)
     loaded = load_stereo_dlo(path)
@@ -1059,7 +1060,7 @@ def test_markerless_native_has_subpixel_landmark_head_and_checkpoint(tmp_path, v
     resized = stere_resol__resize_calibration(_routing_stereo_calibration(), 64, 48)
     estimator = RoutedStereoEstimator(resized, markerless_model=loaded)
     observations = estimator.estimate(rgb[:, 0], rgb[:, 1])
-    if version == 3:
+    if version >= 3:
         raster = stere_resol__resize_calibration(resized, 32, 24)
         assert observations[0].inference_calibration_sha256 == raster.sha256
         with torch.inference_mode(), torch.autocast(device_type="cpu", dtype=torch.bfloat16):
@@ -1141,3 +1142,86 @@ def test_native_metric_landmark_loss_triangulates_visible_calibrated_pairs():
     # the opaque near cylindrical side, while the front cap is directly visible.
     endpoints = np.array([[.5, 0., 1.], [.7, 0., 1.]])
     np.testing.assert_allclose(_peg_visible_surface_depth(endpoints, .016), [1., .984])
+
+
+
+def test_markerless_horizontal_ridge_refines_disparity_against_native_texture():
+    import cv2
+    import numpy as np
+    from dh116.physics.routing_perception import _dlo_refine_epipolar
+
+    height, width = 100, 180
+    x = np.arange(width, dtype=np.float32)
+    y = np.arange(height, dtype=np.float32)
+    true_disparity = 13.25
+    texture = np.sin(.45 * x) + .35 * np.sin(.87 * x) + .35 * np.cos(.18 * x)
+    source = (.35 + .15 * np.exp(-0.16 * (y[:, None] - 48.) ** 2) * texture).astype(np.float32)
+    target = cv2.warpAffine(source, np.array([[1., 0., -true_disparity], [0., 1., 0.]]),
+                            (width, height), flags=cv2.INTER_LINEAR)
+    target = .08 + .75 * target
+    left = np.column_stack((np.arange(45., 135., 6.), np.full(15, 48.5)))
+    coarse_right = left - [17., 0.]
+    refined, valid = _dlo_refine_epipolar(left, coarse_right, (source, target), (8., 26.))
+    assert valid.sum() >= 12
+    np.testing.assert_allclose((left - refined)[valid, 0], true_disparity, atol=.22)
+
+    flat = np.broadcast_to(np.exp(-.16 * (y[:, None] - 48.) ** 2), source.shape).astype(np.float32)
+    _, valid = _dlo_refine_epipolar(left, coarse_right, (flat, flat), (8., 26.))
+    assert not valid.any()
+
+
+
+def test_markerless_static_fixture_consensus_persists_with_early_spatial_outliers():
+    import numpy as np
+    from dh116.physics.routing_perception import (
+        BoreFitPrior, RoutingBoreEstimate, RoutingPegEstimate, RoutingStereoEstimate,
+        RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    prior = BoreFitPrior('bore_0', (0., 0., .8), measure_thickness=True)
+    filt = RoutingStereoTemporalFilter((prior,), markerless_fixture_consensus=True)
+    axis = np.array([0., 1., 0.])
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None, False,
+                               False, 0., False, False, 'test', 0.)
+
+    def obs(shift=0., valid=True):
+        center = np.array([shift, 0., .8])
+        bore = RoutingBoreEstimate('bore_0', center, axis, center - .004 * axis, valid=valid,
+                                   confidence=.84, axial_thickness_m=.008, reprojection_rms_px=.1)
+        peg = RoutingPegEstimate(np.array([[shift, -.1, .8], [shift + .085, -.1, .8]]),
+                                 np.array([1., 0., 0.]), valid=valid)
+        return RoutingStereoEstimate(wire, (bore,), 'test-calibration', peg)
+
+    for i, shift in enumerate((.05, -.043, 0., .001, -.001, 0., .002, -.002, 0.)):
+        fused = filt.update(obs(shift), timestamp_s=i / 60., trial=0)
+    assert fused.bores[0].temporal_samples == 7 and fused.peg.temporal_samples == 7
+    np.testing.assert_allclose(fused.bores[0].center_m, [0., 0., .8], atol=.0001)
+    np.testing.assert_allclose(fused.peg.center_m, [.0425, -.1, .8], atol=.0001)
+    hidden = filt.update(obs(valid=False), timestamp_s=.2, trial=0)
+    assert hidden.bores[0].valid and hidden.peg.valid
+    reset = filt.update(obs(valid=False), timestamp_s=0., trial=1)
+    assert not reset.bores[0].valid and not reset.peg.valid
+
+
+
+def test_markerless_bore_refines_both_landmarks_with_one_supported_stereo_shift():
+    import cv2
+    import numpy as np
+    from dh116.physics.routing_perception import _dlo_refine_bore_pair
+
+    width, height = 180, 100
+    x = np.arange(width, dtype=np.float32)
+    y = np.arange(height, dtype=np.float32)
+    texture = np.sin(.39 * x) + .41 * np.cos(.17 * x) + .3 * np.cos(.73 * x)
+    left_rgb = (.5 + .2 * np.exp(-.02 * (y[:, None] - 48) ** 2) * texture).astype(np.float32)
+    right_rgb = cv2.warpAffine(left_rgb, np.array([[1., 0., -13.25], [0., 1., 0.]]),
+                               (width, height), flags=cv2.INTER_LINEAR)
+    left = np.array([[77.5, 47.5], [78.5, 49.5]])
+    predicted_right = left - [16., 0.]
+    corrected = _dlo_refine_bore_pair(left, predicted_right, (left_rgb, right_rgb), (8., 26.))
+    np.testing.assert_allclose((left - corrected)[:, 0], 13.25, atol=.25)
+    np.testing.assert_allclose(corrected[1] - corrected[0], predicted_right[1] - predicted_right[0])
+    flat = np.full_like(left_rgb, .3)
+    np.testing.assert_array_equal(
+        _dlo_refine_bore_pair(left, predicted_right, (left_rgb, flat), (8., 26.)), predicted_right,
+    )

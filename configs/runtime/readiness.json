@@ -13708,5 +13708,1515 @@
       "test_files": 20,
       "locked_diffs": 0
     }
+  },
+  "routing_p4_p5_r27": {
+    "schema": "dh116-routing-p4-p5-r27-v1",
+    "guided_control": {
+      "summary": {
+        "path": "runs/routing-p5-learning/agy-r27/result.json",
+        "sha256": "250a9491be08713dd41d12135a73f759adc8628d75e3d8f1e5b1959dec975178"
+      },
+      "authority_stage": "thread_send",
+      "episode_count": 10,
+      "strict_autonomous_episodes": 7,
+      "learner_applied_windows": 1207,
+      "expert_fallback_windows": 0,
+      "tabletop_pull": {
+        "work_station_from": "left_anchor_material_station",
+        "work_clearance_m_gt": 0,
+        "work_table_load_n": 0,
+        "free_tail_contact_allowed": true,
+        "sdk_hz": 480
+      },
+      "isolated": [
+        {
+          "case": "long-clean",
+          "strict": 2,
+          "episodes": 2,
+          "physical_completed": 2,
+          "process_returncode": 0,
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+          "evidence": {
+            "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/isolated/long-clean/routing_receipt.json",
+            "sha256": "ca397a1d80c90e04e56a886bc694526b7f4d03d3669c732aeec995b3258a8db8"
+          },
+          "control": {
+            "learner_applied_windows": 160,
+            "shield_progress_windows": 91,
+            "shield_recenter_windows": 14,
+            "shield_retreat_windows": 0,
+            "shield_hold_windows": 0,
+            "shield_stop_windows": 0,
+            "expert_fallback_windows": 0,
+            "strict_autonomous_episodes": 2,
+            "active_decision_ms": {
+              "p50": 11.46688126027584,
+              "p95": 15.445506270043552,
+              "samples": 158
+            },
+            "authority_decision_ms": {
+              "p50": 9.136451873928308,
+              "p95": 15.005659312009811,
+              "samples": 265
+            }
+          },
+          "lanes": [
+            {
+              "env_id": 0,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 92.326,
+              "pulled_through_mm": 33.458,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.1363059407550935,
+              "peak_bore_conservative_upper_bound_mm": 0.149997984322303,
+              "pull_table_audit": {
+                "control_samples": 96,
+                "min_free_tail_clearance_mm": -0.001065731048577323,
+                "min_working_clearance_mm": 218.0707343499813,
+                "peak_free_tail_table_n": 0.04779527088006337,
+                "peak_full_table_n": 0.04779527088006337,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 768
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.15000000000000213,
+                "total_n": 0.0
+              }
+            },
+            {
+              "env_id": 1,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 98.869,
+              "pulled_through_mm": 34.305,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.1839566965462005,
+              "peak_bore_conservative_upper_bound_mm": 0.14999948483412978,
+              "pull_table_audit": {
+                "control_samples": 96,
+                "min_free_tail_clearance_mm": -0.001065731048577323,
+                "min_working_clearance_mm": 218.06250450927504,
+                "peak_free_tail_table_n": 0.04580288007855416,
+                "peak_full_table_n": 0.04580288007855416,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 768
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.16666666666666785,
+                "total_n": 0.0
+              }
+            }
+          ]
+        },
+        {
+          "case": "long-noisy",
+          "strict": 2,
+          "episodes": 2,
+          "physical_completed": 2,
+          "process_returncode": 0,
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+          "evidence": {
+            "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/isolated/long-noisy/routing_receipt.json",
+            "sha256": "185801b53e2b83dadac618f829e6bfa27067592434a0983842cb6b3811675c2c"
+          },
+          "control": {
+            "learner_applied_windows": 313,
+            "shield_progress_windows": 74,
+            "shield_recenter_windows": 38,
+            "shield_retreat_windows": 3,
+            "shield_hold_windows": 3,
+            "shield_stop_windows": 0,
+            "expert_fallback_windows": 0,
+            "strict_autonomous_episodes": 2,
+            "active_decision_ms": {
+              "p50": 11.067694053053856,
+              "p95": 14.218034129589794,
+              "samples": 213
+            },
+            "authority_decision_ms": {
+              "p50": 4.906263202428818,
+              "p95": 13.116625370457768,
+              "samples": 431
+            }
+          },
+          "lanes": [
+            {
+              "env_id": 0,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 100.142,
+              "pulled_through_mm": 35.69,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.435004391081356,
+              "peak_bore_conservative_upper_bound_mm": 0.1499999485575062,
+              "pull_table_audit": {
+                "control_samples": 96,
+                "min_free_tail_clearance_mm": -0.0009763240814142371,
+                "min_working_clearance_mm": 220.69085780339753,
+                "peak_free_tail_table_n": 0.04412524650494258,
+                "peak_full_table_n": 0.04412524650494258,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 768
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.15000000000000213,
+                "total_n": 0.0
+              }
+            },
+            {
+              "env_id": 1,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 91.283,
+              "pulled_through_mm": 31.8,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.349722526990121,
+              "peak_bore_conservative_upper_bound_mm": 0.1499956635567458,
+              "pull_table_audit": {
+                "control_samples": 95,
+                "min_free_tail_clearance_mm": -0.0010359287261896277,
+                "min_working_clearance_mm": 222.8797131084022,
+                "peak_free_tail_table_n": 0.04664164409041404,
+                "peak_full_table_n": 0.04664164409041404,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 760
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.16666666666666785,
+                "total_n": 0.0
+              }
+            }
+          ]
+        },
+        {
+          "case": "compact",
+          "strict": 2,
+          "episodes": 2,
+          "physical_completed": 2,
+          "process_returncode": 0,
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+          "evidence": {
+            "path": "build/r27-compact-arc-candidate/runs/routing-p5-learning/agy-r27/arc-candidate/compact/routing_receipt.json",
+            "sha256": "06588208dc9ed22b08562647150c82df59876950def776b4102184855bcf1dde"
+          },
+          "control": {
+            "learner_applied_windows": 459,
+            "shield_progress_windows": 95,
+            "shield_recenter_windows": 47,
+            "shield_retreat_windows": 1,
+            "shield_hold_windows": 0,
+            "shield_stop_windows": 0,
+            "expert_fallback_windows": 0,
+            "strict_autonomous_episodes": 2,
+            "active_decision_ms": {
+              "p50": 11.782216606661677,
+              "p95": 15.808056551031761,
+              "samples": 284
+            },
+            "authority_decision_ms": {
+              "p50": 4.881954053416848,
+              "p95": 14.007779862731681,
+              "samples": 602
+            }
+          },
+          "lanes": [
+            {
+              "env_id": 0,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 91.628,
+              "pulled_through_mm": 38.861,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.4405674230771925,
+              "peak_bore_conservative_upper_bound_mm": 0.14997935858682923,
+              "pull_table_audit": {
+                "control_samples": 96,
+                "min_free_tail_clearance_mm": -0.0011849403381281043,
+                "min_working_clearance_mm": 220.7515050577164,
+                "peak_free_tail_table_n": 0.0544099435210228,
+                "peak_full_table_n": 0.0544099435210228,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 768
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.1666666666666643,
+                "total_n": 0.002006665874638775
+              }
+            },
+            {
+              "env_id": 1,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 90.088,
+              "pulled_through_mm": 38.778,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 6.6150363489093085,
+              "peak_bore_conservative_upper_bound_mm": 0.1499972260829482,
+              "pull_table_audit": {
+                "control_samples": 95,
+                "min_free_tail_clearance_mm": -0.001244544982903495,
+                "min_working_clearance_mm": 221.50552715517952,
+                "peak_free_tail_table_n": 0.05620779873182375,
+                "peak_full_table_n": 0.05620779873182375,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 760
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.20000000000000284,
+                "total_n": 0.0
+              }
+            }
+          ]
+        },
+        {
+          "case": "soft-noisy",
+          "strict": 0,
+          "episodes": 2,
+          "physical_completed": 0,
+          "process_returncode": 0,
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+          "evidence": {
+            "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/isolated/soft-noisy/routing_receipt.json",
+            "sha256": "bb4f9b72031e68a394c571048c8efa76ca424a6cfe3ee1a0a9a5f17ff95adf8c"
+          },
+          "control": {
+            "learner_applied_windows": 0,
+            "shield_progress_windows": 0,
+            "shield_recenter_windows": 0,
+            "shield_retreat_windows": 0,
+            "shield_hold_windows": 0,
+            "shield_stop_windows": 0,
+            "expert_fallback_windows": 0,
+            "strict_autonomous_episodes": 0,
+            "active_decision_ms": {
+              "p50": null,
+              "p95": null,
+              "samples": 0
+            },
+            "authority_decision_ms": {
+              "p50": null,
+              "p95": null,
+              "samples": 0
+            }
+          },
+          "lanes": [
+            {
+              "env_id": 0,
+              "success": false,
+              "physical_task_completed": false,
+              "failure_reason": "tabletop_right_pinch_lost_during_power_entry",
+              "final_stage": "airborne_power_wrap",
+              "peak_exposed_mm": 0.0,
+              "pulled_through_mm": 0.0,
+              "max_held_pull_s": 0.0,
+              "max_left_anchor_slip_mm": null,
+              "peak_bore_conservative_upper_bound_mm": 0.0,
+              "pull_table_audit": {
+                "control_samples": 0,
+                "min_free_tail_clearance_mm": null,
+                "min_working_clearance_mm": null,
+                "peak_free_tail_table_n": 0.0,
+                "peak_full_table_n": 0.0,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 0
+              },
+              "bypass_first_full_unload": null
+            },
+            {
+              "env_id": 1,
+              "success": false,
+              "physical_task_completed": false,
+              "failure_reason": "peg_routing_failed:peg_0",
+              "final_stage": "route_peg",
+              "peak_exposed_mm": 0.0,
+              "pulled_through_mm": 0.0,
+              "max_held_pull_s": 0.0,
+              "max_left_anchor_slip_mm": 4.685290248346908,
+              "peak_bore_conservative_upper_bound_mm": 0.0,
+              "pull_table_audit": {
+                "control_samples": 0,
+                "min_free_tail_clearance_mm": null,
+                "min_working_clearance_mm": null,
+                "peak_free_tail_table_n": 0.0,
+                "peak_full_table_n": 0.0,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 0
+              },
+              "bypass_first_full_unload": null
+            }
+          ]
+        },
+        {
+          "case": "stiff-noisy",
+          "strict": 1,
+          "episodes": 2,
+          "physical_completed": 1,
+          "process_returncode": 0,
+          "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+          "evidence": {
+            "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/isolated/stiff-noisy/routing_receipt.json",
+            "sha256": "946578090b52553be639f69969399fc887615e584730b38067924417e8cc9415"
+          },
+          "control": {
+            "learner_applied_windows": 275,
+            "shield_progress_windows": 71,
+            "shield_recenter_windows": 23,
+            "shield_retreat_windows": 0,
+            "shield_hold_windows": 0,
+            "shield_stop_windows": 1,
+            "expert_fallback_windows": 0,
+            "strict_autonomous_episodes": 1,
+            "active_decision_ms": {
+              "p50": 11.010318994522095,
+              "p95": 13.985789520666001,
+              "samples": 179
+            },
+            "authority_decision_ms": {
+              "p50": 5.153883947059512,
+              "p95": 12.92632834520191,
+              "samples": 370
+            }
+          },
+          "lanes": [
+            {
+              "env_id": 0,
+              "success": true,
+              "physical_task_completed": true,
+              "failure_reason": null,
+              "final_stage": "thread_pull",
+              "peak_exposed_mm": 112.354,
+              "pulled_through_mm": 36.013,
+              "max_held_pull_s": 0.5,
+              "max_left_anchor_slip_mm": 7.55033044557718,
+              "peak_bore_conservative_upper_bound_mm": 0.1499987200961105,
+              "pull_table_audit": {
+                "control_samples": 95,
+                "min_free_tail_clearance_mm": -0.0006484985351495887,
+                "min_working_clearance_mm": 223.55814080227992,
+                "peak_free_tail_table_n": 0.02857459910834829,
+                "peak_full_table_n": 0.02857459910834829,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 760
+              },
+              "bypass_first_full_unload": {
+                "age_s": 0.10000000000000142,
+                "total_n": 0.0
+              }
+            },
+            {
+              "env_id": 1,
+              "success": false,
+              "physical_task_completed": false,
+              "failure_reason": "guided_shield_uncertified:native_bore_sweep_sample",
+              "final_stage": "thread_send",
+              "peak_exposed_mm": 31.881,
+              "pulled_through_mm": 0.0,
+              "max_held_pull_s": 0.0,
+              "max_left_anchor_slip_mm": 2.9679725587729022,
+              "peak_bore_conservative_upper_bound_mm": 0.14991583422761048,
+              "pull_table_audit": {
+                "control_samples": 0,
+                "min_free_tail_clearance_mm": null,
+                "min_working_clearance_mm": null,
+                "peak_free_tail_table_n": 0.0,
+                "peak_full_table_n": 0.0,
+                "peak_working_table_n": 0.0,
+                "sdk_samples": 0
+              },
+              "bypass_first_full_unload": null
+            }
+          ]
+        }
+      ],
+      "common_snapshot_strict_autonomous_episodes": 5,
+      "latest_per_scenario": {
+        "episodes": 10,
+        "strict_autonomous_episodes": 8,
+        "expert_fallback_windows": 0,
+        "all_authority_and_replan_p95_under_16p7_ms": true
+      },
+      "compact_before_arc": {
+        "case": "compact-primary-before-dense-arc",
+        "strict": 0,
+        "episodes": 2,
+        "physical_completed": 0,
+        "process_returncode": 0,
+        "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+        "evidence": {
+          "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/isolated/compact/routing_receipt.json",
+          "sha256": "f08c75b96535f69f1c916e3b6bcd2d45a5ebc023f9b2cefc132467dc702ab429"
+        },
+        "control": {
+          "learner_applied_windows": 251,
+          "shield_progress_windows": 90,
+          "shield_recenter_windows": 26,
+          "shield_retreat_windows": 0,
+          "shield_hold_windows": 0,
+          "shield_stop_windows": 0,
+          "expert_fallback_windows": 0,
+          "strict_autonomous_episodes": 0,
+          "active_decision_ms": {
+            "p50": 11.536131147295237,
+            "p95": 15.393191855400797,
+            "samples": 193
+          },
+          "authority_decision_ms": {
+            "p50": 9.277238976210356,
+            "p95": 14.185702847316861,
+            "samples": 367
+          }
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": false,
+            "physical_task_completed": false,
+            "failure_reason": "bypass_no_clear_wrist_path",
+            "final_stage": "thread_bypass",
+            "peak_exposed_mm": 50.404,
+            "pulled_through_mm": 0.0,
+            "max_held_pull_s": 0.0,
+            "max_left_anchor_slip_mm": 6.260012797561776,
+            "peak_bore_conservative_upper_bound_mm": 0.14999683551426532,
+            "pull_table_audit": {
+              "control_samples": 0,
+              "min_free_tail_clearance_mm": null,
+              "min_working_clearance_mm": null,
+              "peak_free_tail_table_n": 0.0,
+              "peak_full_table_n": 0.0,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 0
+            },
+            "bypass_first_full_unload": {
+              "age_s": 0.14999999999999858,
+              "total_n": 0.00048485572652343827
+            }
+          },
+          {
+            "env_id": 1,
+            "success": false,
+            "physical_task_completed": false,
+            "failure_reason": "bypass_no_clear_wrist_path",
+            "final_stage": "thread_bypass",
+            "peak_exposed_mm": 52.179,
+            "pulled_through_mm": 0.0,
+            "max_held_pull_s": 0.0,
+            "max_left_anchor_slip_mm": 6.333207192888768,
+            "peak_bore_conservative_upper_bound_mm": 0.14999752602425695,
+            "pull_table_audit": {
+              "control_samples": 0,
+              "min_free_tail_clearance_mm": null,
+              "min_working_clearance_mm": null,
+              "peak_free_tail_table_n": 0.0,
+              "peak_full_table_n": 0.0,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 0
+            },
+            "bypass_first_full_unload": {
+              "age_s": 0.1999999999999993,
+              "total_n": 0.0
+            }
+          }
+        ]
+      },
+      "soft_opposite_device_repeat": {
+        "case": "soft-opposite-device-repeat",
+        "strict": 1,
+        "episodes": 2,
+        "physical_completed": 1,
+        "process_returncode": 0,
+        "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+        "evidence": {
+          "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/repeat/soft-noisy/routing_receipt.json",
+          "sha256": "aa3df033775e8561676bbdf8523d375a5f88e879fbfd3dc2144860eae0b352ae"
+        },
+        "control": {
+          "learner_applied_windows": 93,
+          "shield_progress_windows": 55,
+          "shield_recenter_windows": 5,
+          "shield_retreat_windows": 0,
+          "shield_hold_windows": 1,
+          "shield_stop_windows": 0,
+          "expert_fallback_windows": 0,
+          "strict_autonomous_episodes": 1,
+          "active_decision_ms": {
+            "p50": 12.319969944655895,
+            "p95": 14.814457157626748,
+            "samples": 91
+          },
+          "authority_decision_ms": {
+            "p50": 9.479518048465252,
+            "p95": 12.912800232879817,
+            "samples": 154
+          }
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "peak_exposed_mm": 111.523,
+            "pulled_through_mm": 34.529,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 4.808528550941993,
+            "peak_bore_conservative_upper_bound_mm": 0.14999786503016815,
+            "pull_table_audit": {
+              "control_samples": 95,
+              "min_free_tail_clearance_mm": -0.001244544982903495,
+              "min_working_clearance_mm": 224.61142317422272,
+              "peak_free_tail_table_n": 0.05667495913803577,
+              "peak_full_table_n": 0.05667495913803577,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 760
+            },
+            "bypass_first_full_unload": {
+              "age_s": 0.10000000000000142,
+              "total_n": 0.0025021357090624662
+            }
+          },
+          {
+            "env_id": 1,
+            "success": false,
+            "physical_task_completed": false,
+            "failure_reason": "peg_routing_failed:peg_0",
+            "final_stage": "route_peg",
+            "peak_exposed_mm": 0.0,
+            "pulled_through_mm": 0.0,
+            "max_held_pull_s": 0.0,
+            "max_left_anchor_slip_mm": 4.671453398622627,
+            "peak_bore_conservative_upper_bound_mm": 0.0,
+            "pull_table_audit": {
+              "control_samples": 0,
+              "min_free_tail_clearance_mm": null,
+              "min_working_clearance_mm": null,
+              "peak_free_tail_table_n": 0.0,
+              "peak_full_table_n": 0.0,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 0
+            },
+            "bypass_first_full_unload": null
+          }
+        ]
+      }
+    },
+    "expert_regression": [
+      {
+        "case": "long-expert",
+        "strict": 2,
+        "episodes": 2,
+        "physical_completed": 2,
+        "process_returncode": 0,
+        "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+        "evidence": {
+          "path": "build/r27-certified/runs/routing-p5-learning/agy-r27/expert-recheck/long-expert/routing_receipt.json",
+          "sha256": "33c830b2a88d3e32fcde2e5b85355288d84fd0e8cadd4d473744ec81f674fdf9"
+        },
+        "control": {
+          "learner_applied_windows": null,
+          "shield_progress_windows": null,
+          "shield_recenter_windows": null,
+          "shield_retreat_windows": null,
+          "shield_hold_windows": null,
+          "shield_stop_windows": null,
+          "expert_fallback_windows": null,
+          "strict_autonomous_episodes": null,
+          "active_decision_ms": {
+            "p50": null,
+            "p95": null,
+            "samples": 0
+          },
+          "authority_decision_ms": null
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "peak_exposed_mm": 72.477,
+            "pulled_through_mm": 36.309,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 5.1188022338782835,
+            "peak_bore_conservative_upper_bound_mm": 0.14999246411085151,
+            "pull_table_audit": {
+              "control_samples": 96,
+              "min_free_tail_clearance_mm": -0.0012743473052911902,
+              "min_working_clearance_mm": 204.15655342390488,
+              "peak_free_tail_table_n": 0.05744824962069591,
+              "peak_full_table_n": 0.05744824962069591,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 768
+            },
+            "bypass_first_full_unload": {
+              "age_s": 1.533333333333335,
+              "total_n": 0.012921228783444065
+            }
+          },
+          {
+            "env_id": 1,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "peak_exposed_mm": 71.862,
+            "pulled_through_mm": 36.056,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 6.3080721991986,
+            "peak_bore_conservative_upper_bound_mm": 0.1499998338640494,
+            "pull_table_audit": {
+              "control_samples": 96,
+              "min_free_tail_clearance_mm": -0.0012147426605157996,
+              "min_working_clearance_mm": 205.18191560462233,
+              "peak_free_tail_table_n": 0.05470545558879773,
+              "peak_full_table_n": 0.05470545558879773,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 768
+            },
+            "bypass_first_full_unload": {
+              "age_s": 1.033333333333335,
+              "total_n": 0.014308534783437257
+            }
+          }
+        ]
+      },
+      {
+        "case": "compact-expert",
+        "strict": 2,
+        "episodes": 2,
+        "physical_completed": 2,
+        "process_returncode": 0,
+        "solver_sha256": "79756dc1ad7346e560d3bb25c00c661fb0c6255aa0abe8859f17cd718960b2f5",
+        "evidence": {
+          "path": "build/r27-compact-arc-candidate/runs/routing-p5-learning/agy-r27/expert-exact/compact-expert/routing_receipt.json",
+          "sha256": "54c3c64208742d5427ed52829dde81598f8cb22458fd22ef755c85af18374d67"
+        },
+        "control": {
+          "learner_applied_windows": null,
+          "shield_progress_windows": null,
+          "shield_recenter_windows": null,
+          "shield_retreat_windows": null,
+          "shield_hold_windows": null,
+          "shield_stop_windows": null,
+          "expert_fallback_windows": null,
+          "strict_autonomous_episodes": null,
+          "active_decision_ms": {
+            "p50": null,
+            "p95": null,
+            "samples": 0
+          },
+          "authority_decision_ms": null
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "peak_exposed_mm": 70.877,
+            "pulled_through_mm": 37.997,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 6.366515039163412,
+            "peak_bore_conservative_upper_bound_mm": 0.14999572253045432,
+            "pull_table_audit": {
+              "control_samples": 96,
+              "min_free_tail_clearance_mm": -0.0010359287261896277,
+              "min_working_clearance_mm": 224.6633044862724,
+              "peak_free_tail_table_n": 0.04730876317868629,
+              "peak_full_table_n": 0.04730876317868629,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 768
+            },
+            "bypass_first_full_unload": {
+              "age_s": 0.93333333333333,
+              "total_n": 0.010079337854336972
+            }
+          },
+          {
+            "env_id": 1,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "peak_exposed_mm": 73.661,
+            "pulled_through_mm": 38.429,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 6.501444723307548,
+            "peak_bore_conservative_upper_bound_mm": 0.1499998888720692,
+            "pull_table_audit": {
+              "control_samples": 95,
+              "min_free_tail_clearance_mm": -0.001065731048577323,
+              "min_working_clearance_mm": 225.3728231947229,
+              "peak_free_tail_table_n": 0.048126292414963245,
+              "peak_full_table_n": 0.048126292414963245,
+              "peak_working_table_n": 0.0,
+              "sdk_samples": 760
+            },
+            "bypass_first_full_unload": {
+              "age_s": 0.9666666666666686,
+              "total_n": 0.01012887270271345
+            }
+          }
+        ]
+      }
+    ],
+    "perception": {
+      "summary": {
+        "path": "runs/routing-p4-perception/agy-r27/result.json",
+        "sha256": "33226b79bd5c3fd48f2dafd08fd4bf7046ad636cad58efeae385322d6217cf2e"
+      },
+      "native_size_wh": [
+        480,
+        360
+      ],
+      "network_version": 4,
+      "model_selection": {
+        "single_view_heads": {
+          "best_epoch": 5,
+          "checkpoint_selection": "appearance-macro paired-visible metric validation",
+          "initialization": {
+            "schema": "dh116-stereo-dlo-fixture-v3",
+            "checkpoint_sha256": "0d9aab32bba68ac310376a2f45b03eba57c1de79ca85ac0603117f808bc213d7",
+            "tensor_count": 51,
+            "parameter_elements": 402186,
+            "factorized_epipolar_layers": 0,
+            "current_dataset_only": true
+          },
+          "fit_scope_sha256": "63c9ef10a01f0f2f75e4d15151caca904c94d01f7ec0f529c049c976b487010b",
+          "training_recipe": "balanced-native-appearance-pixel-calibration-v4",
+          "source_appearance_counts": {
+            "orange": 356,
+            "black_on_dark": 350,
+            "unseen_background": 770,
+            "compact_markerless": 699
+          },
+          "training_epoch_exposures": 3080
+        },
+        "stereo": {
+          "best_epoch": 4,
+          "checkpoint_selection": "appearance-macro paired-visible metric validation",
+          "initialization": {
+            "schema": "dh116-stereo-dlo-fixture-v3",
+            "checkpoint_sha256": "cb7ed364a81627d1079fa888a881c0828a1bc3378007972ac34968bce2042ba3",
+            "tensor_count": 73,
+            "parameter_elements": 433166,
+            "factorized_epipolar_layers": 0,
+            "current_dataset_only": true
+          },
+          "fit_scope_sha256": "63c9ef10a01f0f2f75e4d15151caca904c94d01f7ec0f529c049c976b487010b",
+          "training_recipe": "balanced-native-appearance-pixel-calibration-v4",
+          "source_appearance_counts": {
+            "orange": 356,
+            "black_on_dark": 350,
+            "unseen_background": 770,
+            "compact_markerless": 699
+          },
+          "training_epoch_exposures": 3080
+        }
+      },
+      "dataset_manifest_sha256": "034ae660f9e29daee8a0f9beae6123bca75b90e71da96925a1d5dc966de959db",
+      "capture_closure": {
+        "train": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/build/r26-native-capture/runs/routing-p4-perception/agy-r27/native/train-unseen_background-a",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/build/r26-native-capture/runs/routing-p4-perception/agy-r27/native/train-unseen_background-b",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/train-black_on_dark",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/train-compact-micro-v2",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/train-compact_markerless",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/train-orange",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ],
+        "validation": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/build/r26-native-capture/runs/routing-p4-perception/agy-r27/native/val-orange",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          },
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/val-compact",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ],
+        "orange": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/test-orange",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ],
+        "black_on_dark": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/test-black_on_dark",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ],
+        "unseen_background": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/test-unseen_background",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ],
+        "compact_markerless": [
+          {
+            "path": "/mnt/mydisk/xk/dh116/runs/routing-p4-perception/agy-r26/native/test-compact_markerless",
+            "process_returncode": -11,
+            "state": "native_exit_recorded"
+          }
+        ]
+      },
+      "dataset_counts": {
+        "train": {
+          "frames": 2175,
+          "physical_groups": 12,
+          "stages": {
+            "pickup_descend": 196,
+            "pickup_raise_for_power": 120,
+            "airborne_power_wrap": 77,
+            "dual_handoff_lift": 76,
+            "terminal_regrasp": 361,
+            "whole_wire_lift": 167,
+            "route_peg": 282,
+            "thread_send": 521,
+            "thread_bypass": 180,
+            "thread_receive": 60,
+            "thread_pull": 135
+          },
+          "depth_occlusion_frames": 2175,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 356,
+            "black_on_dark": 350,
+            "unseen_background": 770,
+            "compact_markerless": 699
+          }
+        },
+        "validation": {
+          "frames": 654,
+          "physical_groups": 4,
+          "stages": {
+            "pickup_descend": 57,
+            "pickup_raise_for_power": 35,
+            "airborne_power_wrap": 22,
+            "dual_handoff_lift": 22,
+            "terminal_regrasp": 106,
+            "whole_wire_lift": 48,
+            "route_peg": 82,
+            "thread_send": 148,
+            "thread_bypass": 61,
+            "thread_receive": 22,
+            "thread_pull": 51
+          },
+          "depth_occlusion_frames": 654,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 301,
+            "black_on_dark": 0,
+            "unseen_background": 0,
+            "compact_markerless": 353
+          }
+        },
+        "orange": {
+          "frames": 216,
+          "physical_groups": 2,
+          "stages": {
+            "pickup_descend": 21,
+            "pickup_raise_for_power": 13,
+            "airborne_power_wrap": 8,
+            "dual_handoff_lift": 8,
+            "terminal_regrasp": 38,
+            "whole_wire_lift": 16,
+            "route_peg": 30,
+            "thread_send": 51,
+            "thread_bypass": 18,
+            "thread_receive": 4,
+            "thread_pull": 9
+          },
+          "depth_occlusion_frames": 216,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 216,
+            "black_on_dark": 0,
+            "unseen_background": 0,
+            "compact_markerless": 0
+          }
+        },
+        "black_on_dark": {
+          "frames": 237,
+          "physical_groups": 2,
+          "stages": {
+            "pickup_descend": 20,
+            "pickup_raise_for_power": 14,
+            "airborne_power_wrap": 8,
+            "dual_handoff_lift": 7,
+            "terminal_regrasp": 38,
+            "whole_wire_lift": 17,
+            "route_peg": 30,
+            "thread_send": 56,
+            "thread_bypass": 22,
+            "thread_receive": 7,
+            "thread_pull": 18
+          },
+          "depth_occlusion_frames": 237,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 0,
+            "black_on_dark": 237,
+            "unseen_background": 0,
+            "compact_markerless": 0
+          }
+        },
+        "unseen_background": {
+          "frames": 236,
+          "physical_groups": 2,
+          "stages": {
+            "pickup_descend": 21,
+            "pickup_raise_for_power": 13,
+            "airborne_power_wrap": 8,
+            "dual_handoff_lift": 8,
+            "terminal_regrasp": 38,
+            "whole_wire_lift": 16,
+            "route_peg": 30,
+            "thread_send": 55,
+            "thread_bypass": 22,
+            "thread_receive": 7,
+            "thread_pull": 18
+          },
+          "depth_occlusion_frames": 236,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 0,
+            "black_on_dark": 0,
+            "unseen_background": 236,
+            "compact_markerless": 0
+          }
+        },
+        "compact_markerless": {
+          "frames": 199,
+          "physical_groups": 2,
+          "stages": {
+            "pickup_descend": 20,
+            "pickup_raise_for_power": 13,
+            "airborne_power_wrap": 9,
+            "dual_handoff_lift": 7,
+            "terminal_regrasp": 38,
+            "whole_wire_lift": 17,
+            "route_peg": 30,
+            "thread_send": 57,
+            "thread_bypass": 8
+          },
+          "depth_occlusion_frames": 199,
+          "source_image_shapes_hw": [
+            [
+              360,
+              480
+            ]
+          ],
+          "appearance_frames": {
+            "orange": 0,
+            "black_on_dark": 0,
+            "unseen_background": 0,
+            "compact_markerless": 199
+          }
+        }
+      },
+      "holdout_scope": {
+        "audit_sha256": "95626f9aae6a78c05f5206a8a5e8fcd0463af8b3ea02fac1bb21e1389b2dcdf4",
+        "excluded_rows": [
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000000.npz",
+            "state_sha256": "f7ab0f7ec02c7b1d381a510b1e88031473ec4bdc2c371837a812aececbc6833c",
+            "stage": "pickup_descend",
+            "window": 0,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000004.npz",
+            "state_sha256": "f7edc60dc854b6d1965f84698ba9b67bd240a2ad1ee31c90990debdc07c74c27",
+            "stage": "pickup_descend",
+            "window": 36,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000008.npz",
+            "state_sha256": "767eba593a0c9a44cf7d3b87a5c400dbe13409b3c4abda96c211db01f45dca3a",
+            "stage": "pickup_descend",
+            "window": 72,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000010.npz",
+            "state_sha256": "71ac17beef70eec2009afd726d7449d81da37ce8da2c97bf65c61e7c20d960fd",
+            "stage": "pickup_descend",
+            "window": 90,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000012.npz",
+            "state_sha256": "fc17d08ac99a7df1b973043d0a351ccdb93ba066a9f0a9b0536003596b2705bc",
+            "stage": "pickup_descend",
+            "window": 108,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000016.npz",
+            "state_sha256": "f9c5636e99f1aa720a58f33a7bc8d9c568be8b28737c284fda2e707d881ce0b2",
+            "stage": "pickup_descend",
+            "window": 144,
+            "lane": 0
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000001.npz",
+            "state_sha256": "d1df6b1c535c2c642d89cbb1917b2b076c6c650bef560f06e662f398e4aa1739",
+            "stage": "pickup_descend",
+            "window": 0,
+            "lane": 1
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000005.npz",
+            "state_sha256": "94f1ece25feed8beacabb552ba5511891639314a33b8ce9610882ad67a523406",
+            "stage": "pickup_descend",
+            "window": 36,
+            "lane": 1
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000009.npz",
+            "state_sha256": "2ef10a0875421824a5b4717833eb863e32b21fd18f1b9d97768ab1a9b939061c",
+            "stage": "pickup_descend",
+            "window": 72,
+            "lane": 1
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000011.npz",
+            "state_sha256": "19ed84f9df37f238a005e103781dd05a34a4c38bfc39fc9cb6b9a495c974864d",
+            "stage": "pickup_descend",
+            "window": 90,
+            "lane": 1
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000013.npz",
+            "state_sha256": "66df54edc3bbb0c72e79dc889a48bec5757ff04a4e8d295c18f23de9e5d12211",
+            "stage": "pickup_descend",
+            "window": 108,
+            "lane": 1
+          },
+          {
+            "run": "test-compact_markerless",
+            "file": "view_00000017.npz",
+            "state_sha256": "336309d6b432484169e7df091a7bf1d0d2d9b8514e65bfd68c01bd3039cb3cad",
+            "stage": "pickup_descend",
+            "window": 144,
+            "lane": 1
+          }
+        ],
+        "raw_frames": {
+          "orange": 216,
+          "black_on_dark": 237,
+          "unseen_background": 236,
+          "compact_markerless": 199
+        },
+        "evaluated_frames": {
+          "orange": 216,
+          "black_on_dark": 237,
+          "unseen_background": 236,
+          "compact_markerless": 187
+        }
+      },
+      "checkpoint_sha256": {
+        "single_view_heads": "b1f6d676e974cfbc0fcaa63f2f065c8cf35a13f72e3ff2f7625d725b97ed3c4a",
+        "stereo": "acc02ffa6529c0d738b554e1a383e6c965aaf8e020eccc86368eaf1f43dbdfdd"
+      },
+      "timing_host": {
+        "affinity": [
+          104,
+          105,
+          106,
+          107,
+          108,
+          109,
+          110,
+          111
+        ],
+        "torch_intraop_threads": 2,
+        "torch_interop_threads": 1,
+        "opencv_threads": 1,
+        "numeric_thread_env": {
+          "OMP_NUM_THREADS": "2",
+          "OPENBLAS_NUM_THREADS": "2",
+          "MKL_NUM_THREADS": "2",
+          "NUMBA_NUM_THREADS": "2"
+        }
+      },
+      "metrics": {
+        "orange": {
+          "color_markers": {
+            "centerline_mae_mm": 8.976763510805611,
+            "centerline_valid_frames": 216,
+            "tip_mae_mm": 98.6406319879041,
+            "tip_valid_frames": 41,
+            "peg_mae_mm": null,
+            "peg_valid_frames": 0,
+            "bore_mae_mm": null,
+            "bore_valid_frames": 0,
+            "frames": 216,
+            "fully_observed_frames": 0,
+            "fully_observed_rate": 0.0,
+            "rgb_to_3d_ms": {
+              "p50": 12.64276448637247,
+              "p95": 17.31870777439326,
+              "samples": 216
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "single_view_heads": {
+            "centerline_mae_mm": 26.5478441238162,
+            "centerline_valid_frames": 216,
+            "tip_mae_mm": 42.46672636915512,
+            "tip_valid_frames": 98,
+            "peg_mae_mm": 116.69615492063147,
+            "peg_valid_frames": 144,
+            "bore_mae_mm": 108.93072786460671,
+            "bore_valid_frames": 184,
+            "frames": 216,
+            "fully_observed_frames": 67,
+            "fully_observed_rate": 0.3101851851851852,
+            "rgb_to_3d_ms": {
+              "p50": 9.912447072565556,
+              "p95": 12.417288380675018,
+              "samples": 216
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "stereo": {
+            "centerline_mae_mm": 27.551852240160255,
+            "centerline_valid_frames": 216,
+            "tip_mae_mm": 23.91460271865911,
+            "tip_valid_frames": 96,
+            "peg_mae_mm": 20.737661144890854,
+            "peg_valid_frames": 58,
+            "bore_mae_mm": 37.20062138386406,
+            "bore_valid_frames": 80,
+            "frames": 216,
+            "fully_observed_frames": 35,
+            "fully_observed_rate": 0.16203703703703703,
+            "rgb_to_3d_ms": {
+              "p50": 11.294478084892035,
+              "p95": 14.598168199881911,
+              "samples": 216
+            },
+            "peg_locked_frames": 37,
+            "bore_locked_frames": 54
+          }
+        },
+        "black_on_dark": {
+          "color_markers": {
+            "centerline_mae_mm": null,
+            "centerline_valid_frames": 0,
+            "tip_mae_mm": null,
+            "tip_valid_frames": 0,
+            "peg_mae_mm": null,
+            "peg_valid_frames": 0,
+            "bore_mae_mm": null,
+            "bore_valid_frames": 0,
+            "frames": 237,
+            "fully_observed_frames": 0,
+            "fully_observed_rate": 0.0,
+            "rgb_to_3d_ms": {
+              "p50": 6.427150219678879,
+              "p95": 7.114757411181927,
+              "samples": 237
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "single_view_heads": {
+            "centerline_mae_mm": 32.72734200433487,
+            "centerline_valid_frames": 237,
+            "tip_mae_mm": 36.443186878276286,
+            "tip_valid_frames": 92,
+            "peg_mae_mm": 59.074455014776824,
+            "peg_valid_frames": 218,
+            "bore_mae_mm": 52.61765873234003,
+            "bore_valid_frames": 233,
+            "frames": 237,
+            "fully_observed_frames": 88,
+            "fully_observed_rate": 0.37130801687763715,
+            "rgb_to_3d_ms": {
+              "p50": 9.48222866281867,
+              "p95": 12.066257931292057,
+              "samples": 237
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "stereo": {
+            "centerline_mae_mm": 28.413709002010343,
+            "centerline_valid_frames": 237,
+            "tip_mae_mm": 38.87979120018558,
+            "tip_valid_frames": 58,
+            "peg_mae_mm": 32.6096939985033,
+            "peg_valid_frames": 92,
+            "bore_mae_mm": 65.24467512450333,
+            "bore_valid_frames": 91,
+            "frames": 237,
+            "fully_observed_frames": 3,
+            "fully_observed_rate": 0.012658227848101266,
+            "rgb_to_3d_ms": {
+              "p50": 11.450419202446938,
+              "p95": 14.468299876898525,
+              "samples": 237
+            },
+            "peg_locked_frames": 26,
+            "bore_locked_frames": 77
+          }
+        },
+        "unseen_background": {
+          "color_markers": {
+            "centerline_mae_mm": null,
+            "centerline_valid_frames": 0,
+            "tip_mae_mm": null,
+            "tip_valid_frames": 0,
+            "peg_mae_mm": null,
+            "peg_valid_frames": 0,
+            "bore_mae_mm": null,
+            "bore_valid_frames": 0,
+            "frames": 236,
+            "fully_observed_frames": 0,
+            "fully_observed_rate": 0.0,
+            "rgb_to_3d_ms": {
+              "p50": 8.428127504885197,
+              "p95": 9.516367805190384,
+              "samples": 236
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "single_view_heads": {
+            "centerline_mae_mm": 27.646804141454034,
+            "centerline_valid_frames": 236,
+            "tip_mae_mm": 45.142329495516364,
+            "tip_valid_frames": 85,
+            "peg_mae_mm": 148.60189605987077,
+            "peg_valid_frames": 236,
+            "bore_mae_mm": 56.239458614400746,
+            "bore_valid_frames": 233,
+            "frames": 236,
+            "fully_observed_frames": 85,
+            "fully_observed_rate": 0.3601694915254237,
+            "rgb_to_3d_ms": {
+              "p50": 10.278441477566957,
+              "p95": 12.634903891012073,
+              "samples": 236
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "stereo": {
+            "centerline_mae_mm": 21.24375175978431,
+            "centerline_valid_frames": 236,
+            "tip_mae_mm": 30.09272227007869,
+            "tip_valid_frames": 51,
+            "peg_mae_mm": 24.993350632153305,
+            "peg_valid_frames": 91,
+            "bore_mae_mm": 46.1195306192606,
+            "bore_valid_frames": 152,
+            "frames": 236,
+            "fully_observed_frames": 27,
+            "fully_observed_rate": 0.11440677966101695,
+            "rgb_to_3d_ms": {
+              "p50": 11.000784579664469,
+              "p95": 14.072416466660798,
+              "samples": 236
+            },
+            "peg_locked_frames": 77,
+            "bore_locked_frames": 136
+          }
+        },
+        "compact_markerless": {
+          "color_markers": {
+            "centerline_mae_mm": null,
+            "centerline_valid_frames": 0,
+            "tip_mae_mm": null,
+            "tip_valid_frames": 0,
+            "peg_mae_mm": null,
+            "peg_valid_frames": 0,
+            "bore_mae_mm": null,
+            "bore_valid_frames": 0,
+            "frames": 187,
+            "fully_observed_frames": 0,
+            "fully_observed_rate": 0.0,
+            "rgb_to_3d_ms": {
+              "p50": 7.915681228041649,
+              "p95": 8.979391911998391,
+              "samples": 187
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "single_view_heads": {
+            "centerline_mae_mm": 27.28964815193806,
+            "centerline_valid_frames": 187,
+            "tip_mae_mm": 119.7672413952971,
+            "tip_valid_frames": 63,
+            "peg_mae_mm": 63.556487143139606,
+            "peg_valid_frames": 88,
+            "bore_mae_mm": 212.70364311502135,
+            "bore_valid_frames": 22,
+            "frames": 187,
+            "fully_observed_frames": 2,
+            "fully_observed_rate": 0.0106951871657754,
+            "rgb_to_3d_ms": {
+              "p50": 9.496715851128101,
+              "p95": 11.398961441591382,
+              "samples": 187
+            },
+            "peg_locked_frames": 0,
+            "bore_locked_frames": 0
+          },
+          "stereo": {
+            "centerline_mae_mm": 26.83885759535323,
+            "centerline_valid_frames": 187,
+            "tip_mae_mm": 92.13641168925281,
+            "tip_valid_frames": 71,
+            "peg_mae_mm": 24.901885960013445,
+            "peg_valid_frames": 49,
+            "bore_mae_mm": 53.23256402808103,
+            "bore_valid_frames": 54,
+            "frames": 187,
+            "fully_observed_frames": 9,
+            "fully_observed_rate": 0.0481283422459893,
+            "rgb_to_3d_ms": {
+              "p50": 11.10860425978899,
+              "p95": 14.287457661703229,
+              "samples": 187
+            },
+            "peg_locked_frames": 25,
+            "bore_locked_frames": 37
+          }
+        }
+      }
+    },
+    "diagnostics": [
+      {
+        "path": "runs/routing-p4-perception/agy-r27/latency.json",
+        "sha256": "1f679e3600bc235a646e76d7315cc902df8ca6e00bb670a9694131d9f7f3b809"
+      },
+      {
+        "path": "runs/routing-p4-perception/agy-r27/benchmark-provenance.json",
+        "sha256": "ff923835d01a6e36b4a1049dada218171b6e5fd90a19c3c1bebecbe5a09ba5d8"
+      },
+      {
+        "path": "runs/routing-p4-perception/agy-r27/dataset_integrity.json",
+        "sha256": "95626f9aae6a78c05f5206a8a5e8fcd0463af8b3ea02fac1bb21e1389b2dcdf4"
+      },
+      {
+        "path": "runs/routing-p4-perception/agy-r27/geometry-oracle-tangent-validation.log",
+        "sha256": "6764dbe70b98ff625b5c6f822e44a46d2c3f9c09a9ef3cfa696bfe3e256509a6"
+      },
+      {
+        "path": "runs/routing-p5-learning/agy-r27/padded-bore-replay-screen.json",
+        "sha256": "ff2fb62f71771a8b92821903596454e256bd795fe34070cbf70ec1e51ddf2174"
+      },
+      {
+        "path": "runs/routing-p5-learning/agy-r27/source-control-snapshot.json",
+        "sha256": "0e6ab43b96e38af02ba72bc44ce2e7d63f8b08b69aeb0baa474a59e34ec40739"
+      },
+      {
+        "path": "runs/routing-p5-learning/agy-r27/source-control-snapshot-primary.json",
+        "sha256": "6385f279bef15cc22f34ac36807bf18194f428785075d4abb9fa8f7411f27502"
+      }
+    ],
+    "verification": {
+      "cpu_cuda": {
+        "passed": 490,
+        "failed": 0,
+        "skipped": 0,
+        "log": {
+          "path": "runs/routing-p5-learning/agy-r27/pytest-delivery.log",
+          "sha256": "1ba07358484d2c4d7ac559abda85c1cd6193ed11d2cde20e498de3a686841790"
+        }
+      },
+      "entry_scripts": 12,
+      "test_files": 20,
+      "locked_diffs": 0
+    }
   }
 }

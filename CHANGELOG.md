@@ -1,5 +1,13 @@
 # Changelog
 
+## R27 tabletop working span and markerless stereo V4
+
+- Qualify tabletop pull by material-station clearance and measured working-segment table load at the SDK cadence.
+- Certify a local vertical clearance stroke after guided compact handoff before replanning the full bypass.
+- Move observation geometry inside the CUDA Graph and screen rejected bore forecasts in a batch.
+- Balance native stereo training, supervise calibrated disparity, and refine horizontal matches with native grayscale evidence.
+- Record 7/10 strictly autonomous routing episodes, 0 expert fallback windows, independent native stereo metrics, and 490 passing CPU and CUDA tests.
+
 ## R26 bore progress and high-resolution native stereo
 
 - Add the guarded forward correction and a multi-direction geometric escape fan.
