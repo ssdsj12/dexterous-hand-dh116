@@ -1,5 +1,11 @@
 # Changelog
 
+## R31 routing release evidence
+
+- Record the five-policy paired native routing matrix and qualify expert-free control separately.
+- Index both 1× realistic videos and exact physics and renderer receipts.
+- Preserve historical world-model and native markerless stereo evaluation sources.
+
 ## R28 native-resolution markerless stereo V5
 
 - Use calibrated full-resolution silhouette correspondences and paired landmark epipolar rows.

@@ -15931,5 +15931,42 @@
       "test_files": 20,
       "locked_diffs": 0
     }
+  },
+  "routing_release_r31": {
+    "schema": "dh116-routing-release-r31-v1",
+    "core_innovations": {
+      "path": "runs/routing-p5-learning/agy-r31/core_innovations_ablation.json",
+      "sha256": "a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb"
+    },
+    "control": {
+      "path": "runs/routing-p5-learning/agy-r31/result.json",
+      "sha256": "294c5f2dfa297bbf183a14f2897a5d31d58c513fd24a4d68869773186300b497"
+    },
+    "historical_control": {
+      "path": "runs/routing-p5-learning/agy-r31/r27-control-reference-evidence.json",
+      "sha256": "32200ec85ad9abed3fc869ff37f1a40141dccb829859513b7cf38ed60d9103df"
+    },
+    "perception": {
+      "path": "runs/routing-p4-perception/agy-r30/result.json",
+      "sha256": "ea813e8154b09ab668973c68fb2b96e64a0cf2112a5aedc6accf9ee689ff1c59"
+    },
+    "videos": {
+      "path": "runs/routing-p5-learning/agy-r31/videos/result.json",
+      "sha256": "7c020f7e32c4271a363ab1ce2c453b9024614d104d728392080e7cff92ebe13f"
+    },
+    "verification": {
+      "cpu_cuda": {
+        "passed": 515,
+        "failed": 0,
+        "skipped": 0,
+        "log": {
+          "path": "runs/routing-p5-learning/agy-r31/pytest-full.log",
+          "sha256": "897a6b5c0b3dcdd93761c71e83093bca7debfa3b73eac29e33971cded85b9036"
+        }
+      },
+      "scripts": 12,
+      "tests": 20,
+      "locked_diff": 0
+    }
   }
 }
