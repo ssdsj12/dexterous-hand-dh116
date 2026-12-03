@@ -28,6 +28,7 @@ bash scripts/python.sh -B -m pytest -q tests
 | scripts/train_cosserat_fgn.py | 训练残差图模型并复核几何、风险与拓扑消融 |
 | scripts/train_routing_skills.py | 训练分技能 BC、DAgger、动作块、DDIM 和双目 Student |
 | scripts/evaluate_routing.py | 配对种子的技能原生评测与回执汇总 |
+| scripts/train_stereo_dlo.py | 生成无色标双目数据、训练和评估三维感知、单测网络时延 |
 
 构建使用vendor/ropesim和当前源码；build/scene_bundle保存真实SDF、完整凸包与独立的计划初态/实测Reset，不上传原始数据。新克隆需配置经过SHA核验的本地输入，不会自动伪造几何或监督。
 
@@ -545,6 +546,7 @@ src/dh116/physics/geometry.py
 src/dh116/physics/routing_perception.py
 src/dh116/physics/runtime.py
 src/dh116/physics/solver.py
+src/dh116/physics/stereo_dlo_net.py
 src/dh116/physics/stereo_match.py
 src/dh116/physics/vision.py
 src/dh116/physics/wire.py
@@ -902,4 +904,87 @@ R23 的主线是 `Physics-Guided Diffusion` 的 `thread_send` 自主接管。每
 bash scripts/python.sh -B scripts/evaluate_routing.py \
   --plan runs/routing-p5-learning/agy-r23/native-main/plan.json \
   --output runs/routing-p5-learning/agy-r23-replay --gpus 0 2
+```
+
+## R24 零回退引导、无色标双目与独立帧录制
+
+Physics-Guided Diffusion 在送线授权后接管腕部控制，原生持夹伺服继续维持指部载荷。
+每次规划采样六条扩散序列并加入一条从零速度出发的物理梯度候选。H1–H3 参与孔道、风险和不确定度的硬筛选，
+H4–H8 参与打分。至多两条候选进入精确 FP64 护栏。接管后碰到孔口偏轴时先降低正向进给。
+候选被拒时重锚到实测腕位并独立核验制动。如果制动无法认证，该路记录原因后停止。阶段交接窗保持实测位置，
+其后由既有绕孔与接夹状态机接手。短板和长板仍用原有物理、滑移、穿透和拉穿门槛。
+
+### 原生控制复验
+
+以下各组使用独占卡。并发摸底回执另行登记。
+
+| 场景 | 自主严格通过 | 学习窗 | 专家回退窗 | 制动保持 / 停机窗 | deadline 拒绝 | 端到端 P95（ms） |
+|---|---:|---:|---:|---:|---:|---:|
+| 老长板干净（独占 GPU 2） | 0/2 | 242 | 0 | 163 / 2 | 0 | 11.23 |
+| 老长板带噪 | 0/2 | 325 | 0 | 123 / 2 | 1 | 13.71 |
+| 紧致短板标称 | 0/2 | 263 | 0 | 15 / 2 | 0 | 10.86 |
+| 未见软线带噪 EI 0.005 | 0/2 | 143 | 0 | 36 / 1 | 2 | 15.81 |
+| 未见硬线带噪 EI 0.015 | 0/2 | 295 | 0 | 20 / 2 | 1 | 14.36 |
+
+五组均自然退出，送线授权段累计专家回退 0 窗，自主严格通过 0/10。独占 GPU 2 的长板干净组端到端 P95 为 11.23 ms。专家回归为长板 2/2、短板 2/2。R18 的 26/30 严格验收保留为历史回执。
+本轮 CPU 与 CUDA 回归 469 项通过，零失败、零跳过。完整原生回执索引为 `runs/routing-p5-learning/agy-r24/result.json`。
+
+### 无色标双目
+
+StereoDLOFixtureNet 共享左右编码器，在 1/4 和 1/8 尺度融合水平极线相关性，输出线掩码、切向、
+线尖和治具关键点以及可靠度。管线结合切向加权的骨架遍历、亚像素三角化、空间样条和连续帧平滑。
+静态治具使用多帧锁存。骨架遍历参考了最小弯曲能方法。[mBEST 论文](https://arxiv.org/abs/2302.09444)
+
+构造式校正双目数据由 1,800 个训练帧、120 个验证帧和四组各 240 个独立留出帧组成。
+下表每格为 MAE mm（有效帧数）。独立单目头分别编码两眼，复用相同的三角化用于三维对照。
+
+| 留出条件 | 方案 | 中心线 | 线尖 | 柱心 | 孔心 |
+|---|---|---:|---:|---:|---:|
+| 高对比橙线 | 颜色阈值＋色标 | 13.79 (221) | 12.64 (35) | — (0) | — (0) |
+| 高对比橙线 | 独立单目头 | 36.22 (240) | 24.67 (188) | 22.60 (208) | 47.02 (121) |
+| 高对比橙线 | 双目极线融合 | 22.13 (240) | 17.59 (159) | 21.68 (210) | 50.93 (165) |
+| 黑线配深灰桌 | 颜色阈值＋色标 | — (0) | — (0) | — (0) | — (0) |
+| 黑线配深灰桌 | 独立单目头 | 50.23 (240) | 34.04 (151) | 15.21 (235) | 60.44 (132) |
+| 黑线配深灰桌 | 双目极线融合 | 39.34 (240) | 33.81 (131) | 15.09 (240) | 47.49 (175) |
+| 未见杂乱背景 | 颜色阈值＋色标 | 12.53 (60) | 17.10 (15) | — (0) | — (0) |
+| 未见杂乱背景 | 独立单目头 | 56.73 (240) | 70.93 (29) | 32.94 (181) | 68.38 (105) |
+| 未见杂乱背景 | 双目极线融合 | 39.75 (239) | 62.36 (81) | 28.87 (183) | 53.19 (160) |
+| 无色标紧致短板 | 颜色阈值＋色标 | 11.37 (11) | — (0) | — (0) | — (0) |
+| 无色标紧致短板 | 独立单目头 | 36.68 (240) | 33.52 (173) | 23.13 (215) | 38.85 (165) |
+| 无色标紧致短板 | 双目极线融合 | 25.09 (240) | 29.28 (150) | 32.94 (235) | 42.18 (192) |
+
+独占 GPU 2 的双目网络推理 P95 为 2.17–2.20 ms。并发记录下完整 RGB 到 3D 的 P95 为 19.16–21.24 ms。
+黑线分片的中心线有效帧为 240/240，线尖为 131/240，孔心误差为 47.49 mm。当前结果支持无色标感知原型验收，
+孔位误差与完整管线时延仍超出闭环资格需求。完整三方案回执位于 `runs/routing-p4-perception/agy-r24/result.json`。
+原生 Isaac Sim 长板探针取得 24 个双目观测窗。中心线、线尖和柱位均为 0/24，孔位报出 1/24 次，单次孔心误差为 304.24 mm。
+相机数据落盘后，Kit 原生子进程退出码为 `-11`。这份探针用于域差异诊断。
+
+可用以下命令生成一套独立实验数据并训练、评估双目模型。网络训练与时延测量用已获授权的物理 GPU 2。
+
+```bash
+out=runs/r24-stereo-reproduction
+bash scripts/python.sh -B scripts/train_stereo_dlo.py generate --output "$out"
+for phase in fit evaluate benchmark; do
+  CUDA_VISIBLE_DEVICES=2 bash scripts/python.sh -B scripts/train_stereo_dlo.py "$phase" --output "$out"
+done
+```
+
+```bash
+bash scripts/python.sh -B scripts/run_routing.py --board one_peg_one_bore_compact --start-mode tabletop \
+  --gpu 0 --perception-mode stereo_audit \
+  --stereo-dlo-checkpoint runs/routing-p4-perception/agy-r24/selected/stereo.pt \
+  --output runs/r24-markerless-audit
+```
+
+### 独立帧录制
+
+开启 `--realistic-no-history` 后，录制用固定每帧采样数的 PathTracing、空间降噪和零运动模糊。
+同一轨迹三个姿态跳变的平均节点位移为 66.40–155.47 mm，逐像素对比中 16,745 个旧线位置残差为 0。
+Kit 实际使用 PathTracing，实时 AA 项读回为 3。判定依据为独立帧像素对照和完整视频解码。
+原生录制入口另保存了 4 帧 1600×1000 H.264 探针，全部通过解码。相机退出码为 `-11`。
+
+```bash
+bash scripts/python.sh -B scripts/run_routing.py --board one_peg_one_bore_compact --start-mode tabletop \
+  --gpu 0 --render-profile realistic --realistic-no-history --realistic-record-range 7 4 \
+  --output runs/r24-realistic-capture
 ```

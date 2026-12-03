@@ -1,5 +1,13 @@
 # Changelog
 
+## R24 guarded authority, markerless stereo and independent-frame video
+
+- Restrict guided DDIM safety screening to its executed horizon and check at most two ranked proposals with the native guard.
+- Include a zero-speed physics-gradient proposal, verified measured-pose braking and explicit safe stops during autonomous authority.
+- Add calibrated markerless stereo training, per-eye and epipolar models, reconstruction and four held-out conditions.
+- Record realistic PathTracing clips with fixed independent sampling and retain measured transition evidence.
+- Record the native autonomy boundary, expert regressions, camera probe results and 469 passing CPU and CUDA tests.
+
 ## R23 guided routing and realistic replay
 
 - Run physics guidance in all four DDIM reverse steps and execute up to three freshly guarded controls per action block.

@@ -74,6 +74,17 @@ def guided_hold_action(nominal, axis):
     return hold
 
 
+def resolve_guided_action(candidate, grip, reason, forecast, brake_guard):
+    # Keep authority during rejection and stop when even a brake is uncertified.
+    if reason == 'applied':
+        return candidate, reason
+    hold = np.zeros_like(grip)
+    hold[:12] = grip[:12]
+    if brake_guard(hold, forecast) is None:
+        return hold, 'guided_shield_hold'
+    return np.zeros_like(grip), 'guided_shield_stop'
+
+
 class RoutingRecoveryGate:
     """Debounce recoveries independently of one-window safety rejection."""
 
@@ -427,7 +438,7 @@ class RoutingDDIM(nn.Module):
 
     @torch.no_grad()
     def propose(self, condition, *, generator=None, candidates=DIFFUSION_CANDIDATES, guidance=None,
-                initial_noise=None):
+                initial_noise=None, physics_candidate=False):
         if condition.shape != (1, SKILL_CONDITION_SIZE) or not 1 <= candidates <= DIFFUSION_CANDIDATES:
             raise ValueError('DDIM requires one fixture observation and a bounded candidate count')
         encoded = self.condition(condition).expand(candidates, -1)
@@ -435,6 +446,9 @@ class RoutingDDIM(nn.Module):
         if sample is None:
             sample = torch.randn(candidates, CHUNK_HORIZON, self.action_dim, dtype=condition.dtype,
                                  device=condition.device, generator=generator)
+        physics = torch.zeros_like(sample[:1]) if physics_candidate else None
+        if physics_candidate and guidance is None:
+            raise ValueError('the zero-speed proposal requires physics guidance')
         for current, previous in zip(self.schedule, self.schedule[1:]):
             t = torch.full((candidates,), current, device=sample.device, dtype=torch.long)
             velocity = self._predict(encoded, sample, t)
@@ -443,9 +457,15 @@ class RoutingDDIM(nn.Module):
             clean = (signal * sample - sigma * velocity).clamp(-1., 1.)
             noise = sigma * sample + signal * velocity
             if guidance is not None:
-                clean = .5 * guidance.denoise_step(2. * clean, last=previous == 0)
+                estimate = 2. * clean
+                if physics is not None:
+                    estimate = torch.cat((estimate, physics), dim=0)
+                refined = guidance.denoise_step(estimate, last=previous == 0)
+                clean = .5 * refined[:candidates]
+                if physics is not None:
+                    physics = refined[-1:]
             sample = prior.sqrt() * clean + (1. - prior).sqrt() * noise
-        return 2. * sample
+        return 2. * sample if physics is None else torch.cat((2. * sample, physics), dim=0)
 
 
 class RoutingStereoStudent(nn.Module):
@@ -645,6 +665,28 @@ def _choose_pure_ddim(chunks, state, nominal, guard, started_at, deadline_ms):
     return RoutingChoice(command.copy(), reason, elapsed, elapsed, len(chunks))
 
 
+def _guided_approach_commands(chunks, state, bore_index):
+    # Keep positive feed proportional to measured aperture clearance near entry.
+    fixture = state['fixtures'][0, 4 + bore_index]
+    axis = torch.nn.functional.normalize(fixture[3:6], dim=-1)
+    tip_offset = state['nodes_xyz'][0, -1] - fixture[:3]
+    axial_tip = tip_offset @ axis
+    radial = torch.linalg.vector_norm(tip_offset - axial_tip * axis)
+    room = fixture[8] - state['material'][0, 0] - GUIDED_BORE_MARGIN_M
+    gain = ((room - radial) / .001).clamp(0., 1.)
+    gain = torch.where((axial_tip >= -.023) & (axial_tip <= fixture[10]), gain, 1.)
+    translation = chunks[..., 12:18].reshape(*chunks.shape[:-1], 2, 3)
+    advance = (translation @ axis).clamp_min(0.)
+    out = chunks.clone()
+    out[..., 12:18] = (translation - (1. - gain) * advance[..., None] * axis).flatten(-2)
+    return out
+
+
+def _diffusion_bore_clear(intrusion, *, guided):
+    safety_horizon = intrusion[:, :GUIDED_EXECUTION_WINDOWS] if guided else intrusion
+    return safety_horizon.amax(dim=(1, 2)) <= 0.00015
+
+
 def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guidance, *, stage,
                                bore_index, active_pegs, expect_crossing, existing_anchor_drift,
                                mode, compare_to_expert, count, score_constants=None):
@@ -666,6 +708,7 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
         prediction, fgn_state, axis, fixture[:3], bore_index, delta, delta.new_zeros(3),
         tuple(active_pegs), expect_crossing, existing_anchor_drift, failure_context, shape_reference,
         horizon_mean=positions, horizon_sdf=clearance, score_constants=score_constants,
+        hard_horizon=GUIDED_EXECUTION_WINDOWS if mode == 'physics_guided_diffusion' else None,
     )
     if mode is not None:
         score = score + .85 * _diffusion_feed_loss(
@@ -681,7 +724,9 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
     score += 150.0 * intrusion.amax(dim=(1, 2, 3))
     if guidance is not None:
         score += 3. * _guided_bore_penalty(clearance, fgn_state['material'][0, 0], bore_index=bore_index)
-    horizon_clear = intrusion[..., 4 + bore_index].amax(dim=(1, 2)) <= 0.00015
+    horizon_clear = _diffusion_bore_clear(
+        intrusion[..., 4 + bore_index], guided=mode == 'physics_guided_diffusion',
+    )
     changes = torch.diff(chunks, dim=1, prepend=nominal_tensor[None, None].expand(len(chunks), 1, -1))
     score += 0.08 * changes.square().mean(dim=(1, 2))
     finite = torch.isfinite(score) & torch.isfinite(risk) & torch.isfinite(spread)
@@ -706,7 +751,7 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
         # Later intervals are translated onto fresh measured nodes before use.
         displacements = torch.diff(ensemble, dim=2).transpose(1, 2)
         payload = (commands.flatten(1), future.flatten(1), displacements.flatten(1))
-        ordered = ordered[:3]
+        ordered = ordered[:2]
     else:
         payload = (chunks[:, 0], future.flatten(1))
     payload = torch.cat((finite[:, None], horizon_clear[:, None], improves[:, None],
@@ -728,15 +773,18 @@ def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_
         cond, base, basis, hand, mount, sample = values[-6:]
 
         def decode(proposals):
-            return apply_routing_residual(proposals, base, basis, hand, mount).clamp(-1., 1.)
+            commands = apply_routing_residual(proposals, base, basis, hand, mount).clamp(-1., 1.)
+            if stage == 'thread_send':
+                commands = _guided_approach_commands(commands, obs, bore_index)
+            return commands
 
         guidance = PhysicsGuidance(mpc.model, obs, decode, bore_index=bore_index, stage=stage,
                                    calibration=mpc.calibration, noisy_observation=noisy_observation)
-        proposals = model.propose(cond, candidates=6, initial_noise=sample, guidance=guidance)
+        proposals = model.propose(cond, candidates=6, initial_noise=sample, guidance=guidance, physics_candidate=True)
         return _rank_diffusion_candidates(
             decode(proposals), mpc, obs, base, guidance, stage=stage, bore_index=bore_index,
             active_pegs=active_pegs, expect_crossing=expect_crossing, existing_anchor_drift=0.,
-            mode='physics_guided_diffusion', compare_to_expert=False, count=6, score_constants=constants,
+            mode='physics_guided_diffusion', compare_to_expert=False, count=len(proposals), score_constants=constants,
         )
 
     cache = mpc.guidance_graphs
@@ -798,13 +846,16 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
     pure = mode == 'unguided_diffusion'
     guided = mode == 'physics_guided_diffusion'
     compare_to_expert = not (pure or guided) and getattr(fgn_mpc.model, 'architecture', 'v1') == 'v2'
-    count = 6 if compare_to_expert or pure or guided else DIFFUSION_CANDIDATES
+    sample_count = 6 if compare_to_expert or pure or guided else DIFFUSION_CANDIDATES
+    count = sample_count + int(guided)
     if model.action_layout == LOCAL_RESIDUAL_LAYOUT and decode_chunk is None:
         raise ValueError('7D diffusion requires a native canonical action decoder')
 
     def decode(proposals):
         controls = (fixture_to_world_action(proposals, frame) if decode_chunk is None
                     else decode_chunk(proposals)).clamp(-1., 1.)
+        if guided and stage == 'thread_send':
+            controls = _guided_approach_commands(controls, fgn_state, bore_index)
         return controls if project_chunk is None else project_chunk(controls)
 
     first = end = None
@@ -830,11 +881,11 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         )
     else:
         guidance = None
-        sampling = {'candidates': count} if count != DIFFUSION_CANDIDATES else {}
+        sampling = {'candidates': sample_count} if sample_count != DIFFUSION_CANDIDATES else {}
         if mode == 'physics_guided_diffusion':
             guidance = PhysicsGuidance(fgn_mpc.model, fgn_state, decode, bore_index=bore_index,
                                        stage=stage, calibration=fgn_mpc.calibration, noisy_observation=noisy_observation)
-            sampling['guidance'] = guidance
+            sampling.update(guidance=guidance, physics_candidate=True)
         proposals = model.propose(condition, generator=generator, **sampling)
         chunks = decode(proposals)
         if chunks.shape != (count, CHUNK_HORIZON, 24):

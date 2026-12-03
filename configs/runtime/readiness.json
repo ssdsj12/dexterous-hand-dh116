@@ -10834,5 +10834,467 @@
         }
       }
     }
+  },
+  "routing_p4_p5_r24": {
+    "schema": "dh116-routing-p4-p5-r24-v1",
+    "guided_control": {
+      "authority_stage": "thread_send",
+      "expert_stages_outside_authority": true,
+      "native_grip_servo": true,
+      "conditional_shield_hold": true,
+      "precise_candidate_limit": 2,
+      "hard_prediction_horizon": 3,
+      "planning_horizon": 8,
+      "scenarios": {
+        "long-clean": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 242,
+          "fallback": 0,
+          "shield_holds": 163,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "failure_risk": 4,
+            "padded_native_bore_sweep": 91,
+            "predicted_bore_horizon": 70
+          },
+          "active_decision_ms": {
+            "p50": 9.618787094950676,
+            "p95": 11.231642216444014,
+            "samples": 245
+          },
+          "failures": {
+            "guided_brake_uncertified:predicted_bore_horizon": 2
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/long-clean/routing_receipt.json",
+            "sha256": "03cc4dddcdea46179b8ad9d7b04b2ea32c255266c8062e982bd0116ba7855917"
+          }
+        },
+        "long-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 325,
+          "fallback": 0,
+          "shield_holds": 123,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "deadline": 1,
+            "failure_risk": 2,
+            "padded_native_bore_sweep": 64,
+            "predicted_bore_horizon": 58
+          },
+          "active_decision_ms": {
+            "p50": 10.45777928084135,
+            "p95": 13.714722823351622,
+            "samples": 233
+          },
+          "failures": {
+            "guided_brake_uncertified:padded_native_bore_sweep": 1,
+            "guided_brake_uncertified:predicted_bore_horizon": 1
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/solo-long-noisy/routing_receipt.json",
+            "sha256": "259d15a596fe616da3630a4402066c04ac4b671ea37cfd5cb12f99ef2cb8b728"
+          }
+        },
+        "compact": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 263,
+          "fallback": 0,
+          "shield_holds": 15,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "failure_risk": 11,
+            "nonfinite_prediction": 2,
+            "padded_native_bore_sweep": 3,
+            "predicted_bore_horizon": 1
+          },
+          "active_decision_ms": {
+            "p50": 9.351812535896897,
+            "p95": 10.860123648308216,
+            "samples": 104
+          },
+          "failures": {
+            "guided_brake_uncertified:padded_native_bore_sweep": 1,
+            "guided_brake_uncertified:predicted_bore_horizon": 1
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/solo-compact/routing_receipt.json",
+            "sha256": "16bee25f74f711dffe24a91f673bb07aa5c44b23384f05f12b249f38a6c15542"
+          }
+        },
+        "soft-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 143,
+          "fallback": 0,
+          "shield_holds": 36,
+          "shield_stops": 1,
+          "guided_rejections": {
+            "contact_or_stage": 1,
+            "deadline": 2,
+            "failure_risk": 5,
+            "padded_native_bore_sweep": 20,
+            "predicted_bore_horizon": 9
+          },
+          "active_decision_ms": {
+            "p50": 10.73873694986105,
+            "p95": 15.808062581345439,
+            "samples": 83
+          },
+          "failures": {
+            "guided_brake_uncertified:padded_native_bore_sweep": 1,
+            "peg_routing_failed:peg_0": 1
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/solo-soft-noisy/routing_receipt.json",
+            "sha256": "71ad293a01f5dbf6651759aa08311db42cbec025530d8a5cfb302304135c2ead"
+          }
+        },
+        "stiff-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 295,
+          "fallback": 0,
+          "shield_holds": 20,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "deadline": 1,
+            "failure_risk": 7,
+            "padded_native_bore_sweep": 8,
+            "predicted_bore_horizon": 6
+          },
+          "active_decision_ms": {
+            "p50": 9.357407921925187,
+            "p95": 14.364878134801982,
+            "samples": 120
+          },
+          "failures": {
+            "guided_brake_uncertified:predicted_bore_horizon": 2
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/solo-stiff-noisy/routing_receipt.json",
+            "sha256": "97dfa8e48be3fc15fb8b37fe06bc0282ec697c618451c646f2cf5746143235e7"
+          }
+        }
+      },
+      "concurrent_context": {
+        "long-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 349,
+          "fallback": 0,
+          "shield_holds": 195,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "deadline": 45,
+            "failure_risk": 4,
+            "padded_native_bore_sweep": 75,
+            "predicted_bore_horizon": 73
+          },
+          "active_decision_ms": {
+            "p50": 14.84904671087861,
+            "p95": 20.303841307759285,
+            "samples": 312
+          },
+          "failures": {
+            "guided_brake_uncertified:predicted_bore_horizon": 2
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/long-noisy/routing_receipt.json",
+            "sha256": "e4a5e29f01addf0616422961a57453d093b0a7a78a8a78233527d3b06730e788"
+          }
+        },
+        "compact": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 253,
+          "fallback": 0,
+          "shield_holds": 32,
+          "shield_stops": 2,
+          "guided_rejections": {
+            "deadline": 10,
+            "failure_risk": 12,
+            "left_native_fixture_sdf": 1,
+            "nonfinite_prediction": 1,
+            "padded_native_bore_sweep": 7,
+            "predicted_bore_horizon": 3
+          },
+          "active_decision_ms": {
+            "p50": 12.499344069510698,
+            "p95": 19.099167175590992,
+            "samples": 117
+          },
+          "failures": {
+            "guided_brake_uncertified:predicted_bore_horizon": 2
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/compact/routing_receipt.json",
+            "sha256": "3d5ed8dda241fd98e36a08f01b2c8546cedec387589e3b55582f7520192e897f"
+          }
+        },
+        "soft-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 101,
+          "fallback": 0,
+          "shield_holds": 260,
+          "shield_stops": 0,
+          "guided_rejections": {
+            "contact_or_stage": 1,
+            "deadline": 35,
+            "failure_risk": 2,
+            "padded_native_bore_sweep": 119,
+            "predicted_bore_horizon": 103
+          },
+          "active_decision_ms": {
+            "p50": 13.713280903175473,
+            "p95": 19.98212721664458,
+            "samples": 292
+          },
+          "failures": {
+            "guided_skill_failed:thread_tip_not_ready_for_handoff": 1,
+            "peg_routing_failed:peg_0": 1
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/soft-noisy/routing_receipt.json",
+            "sha256": "60a070d55db8b4d8e11f123cca3b612c95a307f5b8fa58179164b73b90290a23"
+          }
+        },
+        "stiff-noisy": {
+          "strict": 0,
+          "physical": 0,
+          "autonomous": 0,
+          "episodes": 2,
+          "learner": 483,
+          "fallback": 0,
+          "shield_holds": 127,
+          "shield_stops": 1,
+          "guided_rejections": {
+            "contact_or_stage": 3,
+            "deadline": 54,
+            "failure_risk": 22,
+            "nonfinite_prediction": 1,
+            "padded_native_bore_sweep": 22,
+            "predicted_bore_horizon": 26
+          },
+          "active_decision_ms": {
+            "p50": 14.277740847319365,
+            "p95": 21.175029641017318,
+            "samples": 287
+          },
+          "failures": {
+            "guided_brake_uncertified:padded_native_bore_sweep": 1,
+            "guided_skill_failed:thread_tip_not_ready_for_handoff": 1
+          },
+          "natural_exit": 0,
+          "evidence": {
+            "path": "runs/routing-p5-learning/agy-r24/final-native/stiff-noisy/routing_receipt.json",
+            "sha256": "17a0e0496e74f8c44339d2c93dc18c21968a543223e8b5a5edadaaedef767c2c"
+          }
+        }
+      },
+      "isolated_physical_gpu": {
+        "long-clean": 2,
+        "long-noisy": 0,
+        "compact": 2,
+        "soft-noisy": 2,
+        "stiff-noisy": 0
+      },
+      "intermediate_isolated": {
+        "active_decision_ms": {
+          "p50": 8.647334761917591,
+          "p95": 11.61337357480079,
+          "samples": 68
+        },
+        "strict": 0,
+        "autonomous": 0,
+        "learner": 131,
+        "fallback": 0,
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r24/final-native/solo-long-clean/routing_receipt.json",
+          "sha256": "4b884021cf1cbad15d1921b4cfab1e1383705419f875698f192a1c94109c66b4"
+        }
+      },
+      "summary": {
+        "path": "runs/routing-p5-learning/agy-r24/result.json",
+        "sha256": "c26eb1fd52b9494b3730e2cdacb9dc41af63a55d6fc1684bb01f9d7a5066b92e"
+      }
+    },
+    "expert_regression": {
+      "long-expert": {
+        "strict": 2,
+        "episodes": 2,
+        "natural_exit": 0,
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r24/final-native/long-expert/routing_receipt.json",
+          "sha256": "e9abb68843927ab2648469028a6d064a1f0d71a689fc3a213a8dd18204c43d0f"
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "pulled_through_mm": 37.803,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 5.977632112103337,
+            "peak_bore_conservative_upper_bound_mm": 0.14999607758043357
+          },
+          {
+            "env_id": 1,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "pulled_through_mm": 38.118,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 4.395569044461977,
+            "peak_bore_conservative_upper_bound_mm": 0.1499948712179039
+          }
+        ]
+      },
+      "compact-expert": {
+        "strict": 2,
+        "episodes": 2,
+        "natural_exit": 0,
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r24/final-native/compact-expert/routing_receipt.json",
+          "sha256": "692532b6aa3d2206aafa93795f040ee74be900108d311724479d474125cf6495"
+        },
+        "lanes": [
+          {
+            "env_id": 0,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "pulled_through_mm": 38.668,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 6.428689246689823,
+            "peak_bore_conservative_upper_bound_mm": 0.14999729847856055
+          },
+          {
+            "env_id": 1,
+            "success": true,
+            "physical_task_completed": true,
+            "failure_reason": null,
+            "final_stage": "thread_pull",
+            "pulled_through_mm": 39.382,
+            "max_held_pull_s": 0.5,
+            "max_left_anchor_slip_mm": 6.506837895507934,
+            "peak_bore_conservative_upper_bound_mm": 0.14999700953841805
+          }
+        ]
+      }
+    },
+    "markerless_stereo": {
+      "evaluation": {
+        "path": "runs/routing-p4-perception/agy-r24/result.json",
+        "sha256": "a4d856189a417aea92dba9bba4601cc5860ac3a03e9851038f8eaf4a80ab2fe1"
+      },
+      "checkpoint": {
+        "path": "runs/routing-p4-perception/agy-r24/selected/stereo.pt",
+        "sha256": "7df55f94ea5a205a8aa9d7e073da2e8d92c6bcb6f5ef504d3b78bbbebb23e08e"
+      },
+      "isolated_gpu_latency": {
+        "path": "runs/routing-p4-perception/agy-r24/selected/latency.json",
+        "sha256": "63f005ecfe63ebd908b8db581d38742bbfff2d3595cc287f1aef40881f3a9bf4"
+      },
+      "isaac_probe": {
+        "lane_windows": 24,
+        "wire_reported": 0,
+        "tip_reported": 0,
+        "peg_reported": 0,
+        "bore_reported": 1,
+        "bore_center_error_mm": [
+          304.24411395195654
+        ],
+        "natural_exit": -11,
+        "control_mode": "stereo_audit",
+        "observations": {
+          "path": "runs/routing-p4-perception/agy-r24/native-markerless-probe/native/stereo_frames.jsonl",
+          "sha256": "03a35714d65ef507ebd31cf71b541225da282b13904ae6d3d081e9532f8746c3"
+        },
+        "exit": {
+          "path": "runs/routing-p4-perception/agy-r24/native-markerless-probe/process_exit.json",
+          "sha256": "351c06e3187851c0da0a88dcdcb1c685adbffa8a3db2ab2110f2d0aab59e4601"
+        },
+        "qualification_granted": false
+      }
+    },
+    "realistic_independent_capture": {
+      "transition_evidence": {
+        "path": "runs/routing-p5-learning/agy-r24/realistic-no-history/result.json",
+        "sha256": "bf7b41c5a946d87f9807c73a6416f6cc375d562270ced5fef7a105cdd0d7be4d"
+      },
+      "vacated_pixels_without_history": 16745,
+      "video_duration_s": 4.0,
+      "video_resolution_px": [
+        1280,
+        720
+      ],
+      "video_fps": 30,
+      "video_frames": 120,
+      "video_sha256": "4aef4ea1e3e1a27aa3ead59d788b7f65e516115c932215de809a6f175144d359",
+      "native_probe": {
+        "exit": {
+          "path": "runs/routing-p5-learning/agy-r24/native-record-probe/process_exit.json",
+          "sha256": "5068bbb86330b9d442b2bf5fd42164bf1fca9d6b59f409e7b954082532199710"
+        },
+        "worker_returncode": -11,
+        "video": {
+          "path": "runs/routing-p5-learning/agy-r24/native-record-probe/native/realistic_capture.mp4",
+          "sha256": "d2181f02e74c94950a4ed65e77286f33361e755d71ab460b2788b9229fbd0cb5"
+        },
+        "video_decode_exit": 0,
+        "frames": 4,
+        "fps": 30,
+        "resolution_px": [
+          1600,
+          1000
+        ]
+      }
+    },
+    "regression": {
+      "cpu_cuda": {
+        "passed": 469,
+        "failed": 0,
+        "skipped": 0,
+        "log": {
+          "path": "runs/routing-p5-learning/agy-r24/pytest-final.log",
+          "sha256": "45a3c41d79f5fe8a389727a93fa0eba93950bfd69fedbabe451303e2b18fb4e4"
+        }
+      },
+      "entry_scripts": 12,
+      "test_files": 20
+    }
   }
 }

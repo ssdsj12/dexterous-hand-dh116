@@ -1036,6 +1036,7 @@ class SingleLaneRoutingExpert:
         self.anchor_squeeze = anchor_squeeze
         self.soft_wire_lift_m = float(soft_wire_lift_m)
         self.handoff_reserve_m = float(handoff_reserve_m)
+        self.guided_owned_stage = None
 
         self.pegs_by_id = {p.slot: p for p in board_spec.pegs}
         self.bores_by_id = {b.slot: b.bore for b in board_spec.bores}
@@ -1186,6 +1187,7 @@ class SingleLaneRoutingExpert:
         self.pinch_lost_windows = 0
 
     def _enter(self, next_stage: str, sim_time_s: float, pads: dict):
+        self.guided_owned_stage = None
         self.stage = next_stage
         self.stage_enter_s = float(sim_time_s)
         self.events.setdefault(next_stage, round(float(sim_time_s), 5))
@@ -1469,6 +1471,10 @@ class SingleLaneRoutingExpert:
         return r_stage_pkt, l_raw
 
     def _trigger_recovery(self, cause: str, sim_time_s: float, pads: dict) -> bool:
+        if self.guided_owned_stage == self.stage:
+            self.failure_reason = 'guided_skill_failed:' + cause
+            self.done = True
+            return False
         if len(self.recovery_attempts) >= self.max_recoveries:
             self.failure_reason = cause
             self.done = True
@@ -3958,6 +3964,13 @@ class _RoutingStereo:
         self.hero = getattr(args, 'render_profile', 'default') == 'realistic'
         self.compact = args.micro_angle_profile == 'compact_v3' or board.name == 'one_peg_one_bore_compact'
         self.render_preview = None
+        self.realistic_clip = None
+        checkpoint = getattr(args, 'stereo_dlo_checkpoint', None)
+        markerless_model = None
+        if checkpoint is not None:
+            from dh116.physics.routing_perception import load_stereo_dlo
+
+            markerless_model = load_stereo_dlo(checkpoint, device=sim.device)
         self.tube_sides = 48 if self.hero else 12
         self.checkpoint_step = sim.current_time_step_index
         self.checkpoint_time = float(sim.current_time)
@@ -3996,16 +4009,22 @@ class _RoutingStereo:
 
         if self.hero:
             import carb.settings
-            from dh116.env.routing import author_routing_realistic_visuals
+            from dh116.env.routing import (
+                RoutingRealisticClip, author_routing_realistic_visuals, configure_routing_realistic_renderer,
+            )
 
             self.material = author_routing_realistic_visuals(stage, env_prefixes[0], origins[0], board, self.path)
-            setting_name = '/rtx/post/tonemap/op'
-            settings = carb.settings.get_settings()
-            previous_mode = settings.get(setting_name)
-            # ACES is operator 6 in the installed Isaac Sim 4.5 RTX settings.
-            settings.set_int(setting_name, 6)
-            if previous_mode is not None:
-                cleanup.callback(settings.set_int, setting_name, int(previous_mode))
+            self.render_settings = configure_routing_realistic_renderer(
+                carb.settings.get_settings(), cleanup, no_history=getattr(args, 'realistic_no_history', False),
+            )
+            record_range = getattr(args, 'realistic_record_range', None)
+            if record_range is not None:
+                self.realistic_clip = RoutingRealisticClip(
+                    output, start_s=record_range[0], duration_s=record_range[1], control_dt_s=DT_CTRL,
+                )
+                cleanup.callback(self.realistic_clip.finish, publish=False)
+        elif markerless_model is not None:
+            self.material = material('MatteCable', (0.055, 0.053, 0.051), emission=0.)
         else:
             self.material = material('OrangeCable', (0.55, 0.15, 0.025))
             materials = [material(f'MarkerMaterial_{i}', color, emission=3.0) for i, color in enumerate(BORE_MARKER_COLORS)]
@@ -4059,6 +4078,7 @@ class _RoutingStereo:
         # The work volume is fixed in the lane frame. This removes visible peer
         # tables and cables from the wide-FOV rig without relocating physics.
         self.workspace_m = ((0.15, -0.78, 0.24), (0.96, 0.80, 1.05))
+        model_option = {} if markerless_model is None else {'markerless_model': markerless_model}
         self.estimator = RoutedStereoEstimator(
             self.calibration, near_m=0.45, far_m=1.80, wire_radius_m=args.wire_radius_m,
             workspace_bounds_m=self.workspace_m,
@@ -4070,6 +4090,7 @@ class _RoutingStereo:
             observe_compact_peg=self.compact and bool(board.pegs),
             peg_workspace_bounds_m=((.380, .085, .520), (.590, .265, .675))
             if self.compact and board.pegs else None,
+            **model_option,
         )
         self.grid_priors = self.estimator.bore_priors
         self.temporal = tuple(
@@ -4113,13 +4134,17 @@ class _RoutingStereo:
             raise RuntimeError('routing stereo requires a native RGB source')
         timings = packet['render_timing']
         if self.hero:
+            recording = self.wants_recording_frame(trial, window)
+            if recording or self.render_preview is None:
+                rgb = packet['left_rgb'][0].mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
+                if recording:
+                    self.realistic_clip.write(rgb)
             if self.render_preview is None:
                 from PIL import Image
 
                 filename = ('realistic_preview_compact.png' if self.board.name == 'one_peg_one_bore_compact'
                             else 'realistic_preview.png')
                 path = self.output_dir / filename
-                rgb = packet['left_rgb'][0].mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
                 with path.open('xb') as stream:
                     Image.fromarray(rgb).save(stream, format='PNG')
                 self.render_preview = {
@@ -4128,6 +4153,7 @@ class _RoutingStereo:
                     'lane': 0, 'sdk_step': step, 'simulation_timestamp': physical_time,
                     'clock': timings['raw_left_clock'], 'resolution_px': [rgb.shape[1], rgb.shape[0]],
                     'focal_length_equivalent_mm': 42., 'tonemap': 'ACES',
+                    'render_settings': self.render_settings,
                 }
             return [(None, None, None, None) for _ in experts]
         if trial == 0 and window == 0:
@@ -4270,8 +4296,13 @@ class _RoutingStereo:
             and (bore.grid_cell is not None or bore.axial_thickness_m is not None)
         }
 
+    def wants_recording_frame(self, trial, window):
+        return self.realistic_clip is not None and self.realistic_clip.wants_frame(trial, window)
+
     def summary(self):
         if self.hero:
+            if self.realistic_clip is not None:
+                self.render_preview['recording'] = self.realistic_clip.finish()
             return self.render_preview
         self.audit_file.flush()
         metrics = {
@@ -4312,18 +4343,27 @@ class _RoutingStereo:
             'metrics': metrics,
         }
 
-def _stage_diffusion_inputs(values, observation, controls, *, device):
+def _stage_diffusion_inputs(values, observation, controls, *, device, async_upload=False):
     """Upload the control-window FP32 inputs together and keep field shapes as views."""
     import torch
 
     features = values | observation
     arrays = tuple(np.asarray(value) for value in (*features.values(), *controls))
     packed = np.concatenate([array.reshape(-1) for array in arrays], dtype=np.float32)
-    parts = torch.as_tensor(packed, device=device).split([array.size for array in arrays])
+    tensor = torch.from_numpy(packed)
+    if async_upload and torch.device(device).type == 'cuda':
+        tensor = tensor.pin_memory()
+    parts = tensor.to(device=device, non_blocking=async_upload).split([array.size for array in arrays])
     views = tuple(part.reshape(array.shape) for part, array in zip(parts, arrays, strict=True))
     count = len(features)
     state = {key: view[None] for key, view in zip(features, views[:count], strict=True)}
     return state, views[count:]
+
+
+def _hold_measured_wrists(pos_target, angle_target, wrist_poses, origin, anchor_rot, measured_rotation):
+    pos_target[:] = wrist_poses[:, :3] - origin
+    for side in range(2):
+        angle_target[side] = _intrinsic_xyz_from_world_rot(anchor_rot[side], measured_rotation[side])
 
 
 def _project_skill_action(action, nominal, axis):
@@ -4349,10 +4389,11 @@ def _swap_wrist_action(action):
     return np.r_[value[6:12], value[:6], value[15:18], value[12:15], value[21:24], value[18:21]]
 
 
-def _verify_spatial_routing_action(candidate, predicted, *, right, left, nominal):
+def _verify_spatial_routing_action(candidate, predicted, *, right, left, nominal, bore_margin_m=None):
     if np.any(np.abs(np.asarray(candidate)[18:21] - nominal[18:21]) > 2.e-7):
         return 'left_wrist_rotation_contract'
-    reason = right(candidate, predicted)
+    overrides = {} if bore_margin_m is None else {'bore_margin_m': bore_margin_m}
+    reason = right(candidate, predicted, **overrides)
     if reason is not None:
         return reason
     # Both wrist guards share the measured wire, bore specs, radius and prediction.
@@ -4676,7 +4717,7 @@ def _exercise_routing_native(
         from dh116.rl.routing_skills import (
             GUIDED_BORE_MARGIN_M, GUIDED_EXECUTION_WINDOWS, GUIDED_HANDOFF_RESERVE_M, LOCAL_RESIDUAL_LAYOUT,
             GuidedRoutingHorizon, RoutingRecoveryGate, apply_routing_residual, augment_routing_stereo, choose_diffusion,
-            encode_routing_residual, fixture_to_world_action, guided_hold_action, load_routing_skill, skill_condition,
+            encode_routing_residual, fixture_to_world_action, load_routing_skill, resolve_guided_action, skill_condition,
             world_to_fixture_action, world_to_fixture_frame,
         )
         if use_skill:
@@ -4735,6 +4776,7 @@ def _exercise_routing_native(
     skill_stereo_artifacts = []
     skill_sensor_times = []
     skill_stage_counts = {}
+    guided_rejection_counts = {}
     prepared_guided_keys = set()
     skill_noise_cpu_rng = None
     if use_skill and args.skill_perturbation == 'noisy' and policy_mode != 'stereo':
@@ -4893,7 +4935,8 @@ def _exercise_routing_native(
         recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
         guided_horizons = [GuidedRoutingHorizon() for _ in range(num_envs)] if guided_diffusion else []
         guided_lane_counts = [dict(authority_windows=0, learner_applied_windows=0, retained_windows=0,
-                                   shield_hold_windows=0, expert_fallback_windows=0)
+                                   shield_hold_windows=0, shield_stop_windows=0, handoff_brake_windows=0,
+                                   expert_fallback_windows=0)
                               for _ in range(num_envs)] if guided_diffusion else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
         skill_generator = None
@@ -4928,6 +4971,7 @@ def _exercise_routing_native(
             skill_windows = any(not lane.done and lane.stage in skill_stages for lane in experts)
             if stereo is not None and (
                 args.perception_mode != 'ground_truth' or win_idx == 0 or skill_windows
+                or stereo.wants_recording_frame(trial_idx, win_idx)
             ):
                 sensor_started = perf_counter()
                 visual_samples = stereo.capture(trial_idx, win_idx, runtime, nodes_w_np, link_wxyz_np, experts)
@@ -4949,6 +4993,7 @@ def _exercise_routing_native(
                 expert = experts[i]
                 was_active = not expert.done
                 data_stage = expert.stage
+                owned_before_step = guided_diffusion and expert.guided_owned_stage == data_stage
                 data_subgoal = expert._current_subgoal()
                 pads_i = compute_hand_pad_sites_world(link_wxyz_np[i], body_names)
                 pads_i['left']['active_q_rad'] = left_active_q[i]
@@ -5165,6 +5210,15 @@ def _exercise_routing_native(
                             phase = mpc_stage_counts.setdefault(data_stage, {})
                             phase[choice.reason] = phase.get(choice.reason, 0) + 1
 
+                if owned_before_step and (expert.done or data_stage != expert.stage):
+                    _hold_measured_wrists(
+                        cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
+                        expert.anchor_rot, wrist_rotations,
+                    )
+                    actions_24d[i].fill(0.)
+                    guided_horizons[i].clear()
+                    if was_active and not expert.done:
+                        guided_lane_counts[i]['handoff_brake_windows'] += 1
                 skill_bore_stage = (was_active and data_stage == expert.stage and data_stage in skill_stages
                                     and data_subgoal is not None and data_subgoal['fixture_id'] in expert.bores_by_id)
                 if skill_bore_stage and (use_skill_safety or args.collect_stereo_skills):
@@ -5199,6 +5253,11 @@ def _exercise_routing_native(
                             })
                     if use_skill_safety:
                         stage_counts = skill_stage_counts.setdefault(data_stage, {})
+                        authority = guided_diffusion and (data_stage != 'thread_send' or expert.send_staged)
+                        if authority:
+                            expert.guided_owned_stage = data_stage
+                            # The native finger servo keeps the grasp. The planner owns wrist motion.
+                            nominal[12:] = 0.
                         angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
                         poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
                         poses[:, :3] -= env_origins_np[i]
@@ -5208,7 +5267,7 @@ def _exercise_routing_native(
                             q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 1, :3],
                             anchor_rot=expert.anchor_rot[1], mount_limit=mount_lim, wrist_rate=wrist_rate,
                             angular_limit=angle_limit, bore_axis=axis, spatial=spatial_skill,
-                             bore_margin_m=guided_bore_margin_m,
+                            bore_margin_m=guided_bore_margin_m, diagnose_margin=not guided_diffusion,
                         )
                         if spatial_skill:
                             left_poses = link_wxyz_np[i, 0, left_mesh_body_ids].copy()
@@ -5224,7 +5283,6 @@ def _exercise_routing_native(
                         horizon = guided_horizons[i] if guided_diffusion else None
                         stage_key = (data_stage, slot)
                         guide_key = (*stage_key, tuple(expert.completed_pegs))
-                        authority = guided_diffusion and (data_stage != 'thread_send' or expert.send_staged)
                         preflight = (guided_diffusion and not authority and guide_key not in prepared_guided_keys
                                      and disturbance_left_m[i] <= 1e-9)
                         retained = False
@@ -5238,7 +5296,7 @@ def _exercise_routing_native(
                             reason = 'invalid_visual_fixture'
                         elif not preflight and not _skill_contact_gate(data_stage, expert, current):
                             pass
-                        elif disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send':
+                        elif not authority and disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send':
                             step_m = min(disturbance_left_m[i], .12 * DT_CTRL * wrist_rate)
                             disturbed = nominal.copy()
                             disturbed[15:18] += bore.frame[:, 0] * (step_m / (DT_CTRL * wrist_rate))
@@ -5320,7 +5378,7 @@ def _exercise_routing_native(
                                     fgn_state, staged = _stage_diffusion_inputs(
                                         values, observation,
                                         (condition, nominal, frame, wrist_rotations[1], expert.anchor_rot[1], axis),
-                                        device=device,
+                                        device=device, async_upload=guided_diffusion,
                                     )
                                     condition_dev, nominal_dev, frame_dev, wrist_dev, anchor_dev, axis_dev = staged
                                     decode = (lambda local: apply_routing_residual(
@@ -5382,15 +5440,21 @@ def _exercise_routing_native(
                             actions_24d[i] = candidate
                         if reason == 'applied' and np.linalg.norm(candidate - nominal) < 1e-7:
                             reason = 'nominal_unchanged'
-                        if authority and reason not in (
-                            'applied', 'controlled_perturbation', 'contact_or_stage', 'invalid_visual_fixture',
-                        ):
-                            # A guarded brake can hold the grasp while the next plan is prepared.
-                            hold = guided_hold_action(nominal, axis)
+                        if authority and reason != 'applied':
+                            rejected = reason
+                            guided_rejection_counts[rejected] = guided_rejection_counts.get(rejected, 0) + 1
                             coast = nodes_env_i + DT_CTRL * nodes_vel[i]
-                            if guard(hold, np.stack((nodes_env_i, coast))) is None:
-                                actions_24d[i] = hold
-                                reason = 'guided_shield_hold'
+                            _hold_measured_wrists(
+                                cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
+                                expert.anchor_rot, wrist_rotations,
+                            )
+                            actions_24d[i], reason = resolve_guided_action(
+                                candidate, nominal, reason, np.stack((nodes_env_i, coast)),
+                                partial(guard, bore_margin_m=0.),
+                            )
+                            if reason == 'guided_shield_stop':
+                                expert.failure_reason = 'guided_brake_uncertified:' + rejected
+                                expert.done = True
                             elapsed = (perf_counter() - started) * 1000.
                         if horizon is not None:
                             if reason != 'applied':
@@ -5403,7 +5467,7 @@ def _exercise_routing_native(
                                 counts['learner_applied_windows'] += int(reason == 'applied')
                                 counts['retained_windows'] += int(retained and reason == 'applied')
                                 counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
-                                counts['expert_fallback_windows'] += int(reason not in ('applied', 'guided_shield_hold'))
+                                counts['shield_stop_windows'] += int(reason == 'guided_shield_stop')
                         skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
                         stage_counts[reason] = stage_counts.get(reason, 0) + 1
 
@@ -5817,6 +5881,10 @@ def _exercise_routing_native(
             **({
                 'guided_execution_windows': GUIDED_EXECUTION_WINDOWS,
                 'compares_expert_score': False,
+                'guided_rejections': guided_rejection_counts,
+                'handoff_brake_windows': sum(lane['guided_control']['handoff_brake_windows']
+                                             for lane in all_trial_summaries),
+                'shield_stop_windows': sum(lane['guided_control']['shield_stop_windows'] for lane in all_trial_summaries),
                 'learner_applied_windows': sum(lane['guided_control']['learner_applied_windows']
                                                for lane in all_trial_summaries),
                 'retained_windows': sum(lane['guided_control']['retained_windows'] for lane in all_trial_summaries),
@@ -5826,7 +5894,8 @@ def _exercise_routing_native(
                 'strict_autonomous_episodes': sum(lane['guided_control']['strict_autonomous']
                                                   for lane in all_trial_summaries),
             } if guided_diffusion else {}),
-            'expert_action_used_in_safety_projection': use_skill_safety,
+            'expert_action_used_in_safety_projection': use_skill_safety and not guided_diffusion,
+            'native_grip_servo_during_guidance': guided_diffusion,
         },
         'code_config_sha256': bundle_meta['seed_sha256'],
         'physics_clock': {'dt_physx_s': DT_PHYSX, 'dt_ctrl_s': DT_CTRL, 'rod_substeps': ROD_SUBSTEPS},
@@ -5947,9 +6016,15 @@ def _worker_entry(args, max_sdk_step: int):
         )
         profile = TensorBackendProfile.load()
         attempt = json.loads((args.output.parent / 'attempt.json').read_text(encoding='utf-8'))
+        if args.stereo_dlo_checkpoint is not None and (
+            attempt.get('stereo_dlo_checkpoint_sha256') != file_sha256(args.stereo_dlo_checkpoint)
+        ):
+            raise ValueError('markerless stereo checkpoint must match the frozen attempt')
         if attempt.get('native_gpu_slot') != native_gpu_slot(args.gpu, min_free_mib=args.gpu_min_free_mib):
             raise ValueError('native GPU slot must match the frozen attempt')
-        if attempt.get('render_profile', 'default') != args.render_profile:
+        if (attempt.get('render_profile', 'default') != args.render_profile
+                or attempt.get('realistic_no_history', False) != args.realistic_no_history
+                or attempt.get('realistic_record_range') != args.realistic_record_range):
             raise ValueError('routing render profile must match the frozen attempt')
         if args.routing_checkpoint is not None and (
             attempt.get('routing_checkpoint_sha256') != file_sha256(args.routing_checkpoint)
@@ -6010,6 +6085,10 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--outer-timeout-s', type=int, default=900)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--plan-only', action='store_true')
+    parser.add_argument('--realistic-record-range', type=float, nargs=2, metavar=('START_S', 'DURATION_S'),
+                        help='Record trial-zero lane-zero at 30 FPS over this route-time interval.')
+    parser.add_argument('--realistic-no-history', action='store_true',
+                        help='Use independent path-traced frames for the realistic camera.')
     parser.add_argument('--render-profile', choices=('default', 'realistic'), default='default',
                         help='Render one opt-in industrial lab preview from the native scene')
     parser.add_argument('--collect-routing-data', action='store_true', help='Record per-control-window native routing demonstrations')
@@ -6021,6 +6100,8 @@ def run_routing_main(argv=None) -> int:
         default='ground_truth',
         help='In stereo_closed_loop, simulation truth is the logged fallback for unusable RGB estimates.',
     )
+    parser.add_argument('--stereo-dlo-checkpoint', type=Path,
+                        help='Use markerless calibrated stereo with this StereoDLOFixtureNet checkpoint.')
     parser.add_argument('--segment-contact-manifest', type=Path, help='SHA-bound segment contact solver for bore_0')
     parser.add_argument('--left-anchor-squeeze', action='store_true', help='Controlled post-table Power reinforcement')
     parser.add_argument(
@@ -6083,8 +6164,18 @@ def run_routing_main(argv=None) -> int:
     board_spec = _requested_routing_board(args)
     if board_spec.name != args.board:
         parser.error('--board must match --micro-fixtures preset family')
+    if args.stereo_dlo_checkpoint is not None and not _needs_routing_stereo(args):
+        parser.error('--stereo-dlo-checkpoint requires a stereo perception mode')
     if _needs_routing_stereo(args) and len(board_spec.bores) != 1:
         parser.error('routing stereo currently requires exactly one bore')
+    if args.realistic_no_history and args.render_profile != 'realistic':
+        parser.error('--realistic-no-history requires --render-profile realistic')
+    if args.realistic_record_range is not None:
+        start, duration = args.realistic_record_range
+        if args.render_profile != 'realistic':
+            parser.error('--realistic-record-range requires --render-profile realistic')
+        if not all(math.isfinite(t) for t in (start, duration)) or start < 0. or duration < 1 / 30:
+            parser.error('recording requires a nonnegative start and a duration of at least one 30 FPS frame')
     if args.render_profile == 'realistic' and _needs_routing_stereo(args):
         parser.error('realistic preview uses its own optics and cannot collect stereo policy observations')
     if args.segment_contact_manifest is not None and (
@@ -6144,7 +6235,11 @@ def run_routing_main(argv=None) -> int:
         'jitter_mm': args.jitter_mm,
         'seed': args.seed,
         'perception_mode': args.perception_mode,
+        **({'stereo_dlo_checkpoint_sha256': file_sha256(args.stereo_dlo_checkpoint)}
+           if args.stereo_dlo_checkpoint is not None else {}),
         **({'render_profile': args.render_profile} if args.render_profile != 'default' else {}),
+        **({'realistic_no_history': True} if args.realistic_no_history else {}),
+        **({'realistic_record_range': args.realistic_record_range} if args.realistic_record_range else {}),
         'identify_wire': args.identify_wire,
         'collect_routing_data': args.collect_routing_data,
         **({'counterfactual_probability': args.counterfactual_probability} if args.counterfactual_probability else {}),
@@ -6266,6 +6361,10 @@ def run_routing_main(argv=None) -> int:
     ):
         raise ValueError('routing native session did not complete normal verified close and source audit')
 
+    if args.stereo_dlo_checkpoint is not None and (
+        attempt_payload['stereo_dlo_checkpoint_sha256'] != file_sha256(args.stereo_dlo_checkpoint)
+    ):
+        raise ValueError('markerless stereo checkpoint changed during native acquisition')
     if candidate is not None and candidate != _routing_segment_candidate(
         args.segment_contact_manifest, baseline_sha=backend_cfg['binary_sha256'],
         sdf_sha=bundle_meta['fixture_sdf_sha256']['bore_0'],

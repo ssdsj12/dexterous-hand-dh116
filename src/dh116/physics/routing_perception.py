@@ -6,8 +6,10 @@ from itertools import product
 
 import cv2
 import numpy as np
+from scipy.interpolate import UnivariateSpline
 from scipy.optimize import least_squares
 from scipy.signal import savgol_filter
+from scipy.special import expit
 
 from dh116.physics.bore import BoreSpec
 from dh116.physics.stereo_match import wire_colour_mask
@@ -105,6 +107,7 @@ class RoutingWireEstimate:
     tip_source: str = 'measured'
     tip_confidence: float | None = None
     tip_rejection: str | None = None
+    source: str = 'bilateral_orange_silhouette_epipolar_matching'
 
     def as_dict(self):
         return dict(
@@ -119,7 +122,7 @@ class RoutingWireEstimate:
             tip_confidence=(self.confidence if self.tip_confidence is None else self.tip_confidence)
             if self.tip_valid else 0.,
             tip_rejection=self.tip_rejection,
-            source='bilateral_orange_silhouette_epipolar_matching',
+            source=self.source,
         )
 
 
@@ -187,11 +190,14 @@ class RoutingStereoEstimate:
     bores: tuple[RoutingBoreEstimate, ...]
     calibration_sha256: str
     peg: RoutingPegEstimate | None = None
+    inference_calibration_sha256: str | None = None
 
     def as_dict(self):
         return dict(wire=self.wire.as_dict(), bores=[bore.as_dict() for bore in self.bores],
                     calibration_sha256=self.calibration_sha256,
-                    peg=None if self.peg is None else self.peg.as_dict())
+                    peg=None if self.peg is None else self.peg.as_dict(),
+                    **({'inference_calibration_sha256': self.inference_calibration_sha256}
+                       if self.inference_calibration_sha256 is not None else {}))
 
 
 class _RectifiedPair:
@@ -618,13 +624,320 @@ def _fit_wire(masks, supported, pair, near_m, far_m, radius_m):
     )
 
 
+
+def _dlo_sample(field, points):
+    """Sample arrays at calibrated coordinates, with pixel centers at i + 0.5."""
+    uv = (np.asarray(points) - .5).astype(np.float32)
+    return cv2.remap(field.astype(np.float32), uv[:, 0, None], uv[:, 1, None], cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)[:, 0]
+
+
+def _dlo_thin(binary):
+    """Parallel thinning on an observed foreground component."""
+    image = np.pad(binary.astype(np.uint8), 1)
+    center = image[1:-1, 1:-1]
+    for _ in range(max(binary.shape)):
+        previous = int(center.sum())
+        for phase in (0, 1):
+            ring = (image[:-2, 1:-1], image[:-2, 2:], image[1:-1, 2:], image[2:, 2:],
+                    image[2:, 1:-1], image[2:, :-2], image[1:-1, :-2], image[:-2, :-2])
+            count = sum(ring)
+            rise = sum((a == 0).astype(np.uint8) & b for a, b in zip(ring, (*ring[1:], ring[0]), strict=True))
+            n, e, s, w = ring[0], ring[2], ring[4], ring[6]
+            if phase == 0:
+                safe = (n * e * s == 0) & (e * s * w == 0)
+            else:
+                safe = (n * e * w == 0) & (n * s * w == 0)
+            center[(center != 0) & (count >= 2) & (count <= 6) & (rise == 1) & safe] = 0
+        if center.sum() == previous:
+            break
+    return center.astype(bool)
+
+
+def _dlo_medial_path(skeleton, tangent, strength):
+    """Choose an observed path with costs for local bend and tangent disagreement."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+
+    pixels = np.column_stack(np.nonzero(skeleton))
+    if len(pixels) < 6:
+        return None
+    support = np.pad(np.full(skeleton.shape, -1, dtype=int), 1, constant_values=-1)
+    yy, xx = pixels.T + 1
+    ids = np.arange(len(pixels))
+    support[yy, xx] = ids
+    direction = tangent[:, yy - 1, xx - 1].T
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True).clip(1e-6)
+    reliability = strength[yy - 1, xx - 1]
+    rows, cols, cost = [], [], []
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        neighbor = support[yy + dy, xx + dx]
+        exists = neighbor >= 0
+        if dy and dx:
+            # Remove a diagonal shortcut when the same corner has a four-connected path.
+            exists &= (support[yy + dy, xx] < 0) & (support[yy, xx + dx] < 0)
+        src, dst = ids[exists], neighbor[exists]
+        length = np.hypot(dx, dy)
+        delta = np.array([dx, dy]) / length
+        align = .5 * (np.abs(direction[src] @ delta) + np.abs(direction[dst] @ delta))
+        bend = 1. - np.abs(np.sum(direction[src] * direction[dst], axis=1))
+        weight = length * (1. + 1.5 * (1. - align) + .5 * bend)
+        weight /= (.35 + .65 * (reliability[src] + reliability[dst]) * .5)
+        rows.extend((src, dst))
+        cols.extend((dst, src))
+        cost.extend((weight, weight))
+    if not any(len(row) for row in rows):
+        return None
+    graph = coo_matrix((np.concatenate(cost), (np.concatenate(rows), np.concatenate(cols))),
+                       shape=(len(ids), len(ids))).tocsr()
+    endpoints = np.flatnonzero(np.diff(graph.indptr) == 1)
+    if len(endpoints) < 2:
+        endpoints = ids
+    start = endpoints[np.lexsort((pixels[endpoints, 0], pixels[endpoints, 1]))[0]]
+    distance, predecessors = dijkstra(graph, indices=start, return_predecessors=True)
+    options = endpoints[np.isfinite(distance[endpoints])]
+    goal = options[np.argmax(distance[options])]
+    path = [goal]
+    while path[-1] != start:
+        path.append(predecessors[path[-1]])
+    if len(path) < 6:
+        return None
+    return pixels[path[::-1], ::-1] + .5
+
+
+def _dlo_traces(probability, reliability, tangent, supported):
+    fg = (probability >= .50) & (reliability >= .12) & supported
+    (x0, y0), labels, stats = _components(fg)
+    traces = []
+    # A real occlusion may split the wire. Keep the largest visible fragments separate.
+    indices = np.argsort(stats[1:, 4])[::-1][:6] + 1
+    for index in indices:
+        x, y, w, h, area = stats[index]
+        if area < 8 or max(w, h) < 6 or area > probability.size * .15:
+            continue
+        sx, sy = slice(x0 + x, x0 + x + w), slice(y0 + y, y0 + y + h)
+        strength = .5 * (probability[sy, sx] + reliability[sy, sx])
+        skeleton = _dlo_thin(labels[y:y + h, x:x + w] == index)
+        line = _dlo_medial_path(skeleton, tangent[:, sy, sx], strength)
+        if line is None:
+            continue
+        line += [x0 + x, y0 + y]
+        velocity = np.gradient(line, axis=0)
+        normal = velocity[:, [1, 0]] * [-1., 1.]
+        normal /= np.linalg.norm(normal, axis=1, keepdims=True).clip(1e-6)
+        offsets = np.array([-1., -.5, 0., .5, 1.])
+        sample = line[:, None] + offsets[None, :, None] * normal[:, None]
+        weight = _dlo_sample(probability, sample.reshape(-1, 2)).reshape(len(line), -1)
+        line += normal * ((weight @ offsets) / weight.sum(axis=1).clip(1e-5))[:, None]
+        near_border = ((line < 1.5) | (line > np.asarray(probability.shape[::-1]) - 1.5)).any()
+        traces.append((line, bool(near_border)))
+    return traces
+
+
+def _dlo_peak(logits, support):
+    values = np.where(support, logits, -np.inf)
+    y, x = np.unravel_index(np.argmax(values), values.shape)
+    value = values[y, x]
+    if not np.isfinite(value) or value < .15 or not (0 < x < values.shape[1] - 1 and 0 < y < values.shape[0] - 1):
+        return None, 0.
+    neighbors = values[[y, y, y - 1, y + 1], [x - 1, x + 1, x, x]]
+    if not np.isfinite(neighbors).all():
+        return None, 0.
+    before, after = neighbors[::2], neighbors[1::2]
+    curvature = before - 2. * value + after
+    shift = np.divide(.5 * (before - after), curvature, out=np.zeros(2), where=curvature < -1e-6)
+    return np.array([x + .5, y + .5]) + np.clip(shift, -.5, .5), float(expit(value))
+
+
+def _dlo_bilateral_keypoint(heatmaps, supported, pair, bounds):
+    peaks = [_dlo_peak(view, valid) for view, valid in zip(heatmaps, supported, strict=True)]
+    a, b = peaks[0][0], peaks[1][0]
+    if a is None or b is None or abs(a[1] - b[1]) > 1.8 or not bounds[0] <= a[0] - b[0] <= bounds[1]:
+        return None, 0., None
+    point = pair.triangulate(a[None], b[None])
+    if not pair.in_workspace(point)[0]:
+        return None, 0., None
+    return point[0], min(peaks[0][1], peaks[1][1]), abs(float(a[1] - b[1])) * .5
+
+
+def _dlo_match_path(left, right_traces, disparity, reliability, bounds):
+    start = np.concatenate([path[:-1] for path, _ in right_traces])
+    end = np.concatenate([path[1:] for path, _ in right_traces])
+    axes = end - start
+    left_prior = _dlo_sample(disparity[0], left)
+    prior = np.clip(left_prior, *bounds)
+    # A horizontal ridge has no unique epipolar crossing. The network's
+    # bidirectional disparity is used only where it lands on right observed support.
+    y = left[:, None, 1]
+    desired_x = left[:, None, 0] - prior[:, None]
+    t_y = (y - start[:, 1]) / np.where(np.abs(axes[:, 1]) > .05, axes[:, 1], 1.)
+    t_x = (desired_x - start[:, 0]) / np.where(np.abs(axes[:, 0]) > .05, axes[:, 0], 1.)
+    t = np.where(np.abs(axes[:, 1]) > .30, t_y, t_x).clip(0., 1.)
+    right = start[None] + axes[None] * t[..., None]
+    delta = left[:, None, 0] - right[..., 0]
+    row_gap = np.abs(right[..., 1] - y)
+    available = (row_gap <= .95) & (delta >= bounds[0]) & (delta <= bounds[1])
+    prior_error = np.abs(delta - prior[:, None])
+    score = 2.0 * row_gap + .45 * prior_error
+    best = np.where(available, score, np.inf).argmin(axis=1)
+    selected = right[np.arange(len(left)), best]
+    delta = left[:, 0] - selected[:, 0]
+    right_prior = _dlo_sample(disparity[1], selected)
+    left_conf = _dlo_sample(reliability[0], left)
+    right_conf = _dlo_sample(reliability[1], selected)
+    geometric = (np.abs(axes[best, 1]) > .30) & (np.abs(left[:, 1] - selected[:, 1]) < .35)
+    # Unique crossings can correct a learned depth bias. Horizontal portions
+    # additionally need agreement with the independently fused right prediction.
+    ambiguous = np.sum(available & (np.abs(right[..., 0] - selected[:, None, 0]) > 2.5), axis=1) > 0
+    agreement = (np.abs(delta - right_prior) <= 2.4) & (np.abs(delta - left_prior) <= 2.4)
+    selected_ok = available[np.arange(len(left)), best] & ((geometric & ~ambiguous) | agreement)
+    return selected, selected_ok, np.sqrt(left_conf * right_conf)
+
+
+def _dlo_smooth(points, weights):
+    if len(points) <= 4:
+        return points
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1).clip(1e-5))]
+    smooth = np.column_stack([
+        UnivariateSpline(arc, coord, w=np.sqrt(weights.clip(.08)), s=len(points) * .003**2)(arc)
+        for coord in points.T
+    ])
+    movement = smooth - points
+    scale = np.minimum(1., .012 / np.linalg.norm(movement, axis=1).clip(1e-8))
+    return points + movement * scale[:, None]
+
+
+def _dlo_fit_wire(prediction, supported, pair, bounds):
+    wire, reliability = expit(prediction['wire']), expit(prediction['reliability'])
+    traces = [_dlo_traces(p, r, t, support) for p, r, t, support in
+              zip(wire, reliability, prediction['tangent'], supported, strict=True)]
+    result = []
+    measured = count = 0
+    clipped = any(c for view in traces for _, c in view)
+    occluded = not all(traces) or any(len(view) > 1 for view in traces)
+    if all(traces):
+        for left, _ in traces[0]:
+            count += len(left)
+            right, keep, reliability_weight = _dlo_match_path(left, traces[1], prediction['disparity'],
+                                                             reliability, bounds)
+            good = np.flatnonzero(keep)
+            points = pair.triangulate(left[good], right[good])
+            inside = pair.in_workspace(points)
+            good, points = good[inside], points[inside]
+            measured += len(good)
+            jumps = (np.diff(good) > 3) | (np.linalg.norm(np.diff(points, axis=0), axis=1) > .075)
+            for split in np.split(np.arange(len(points)), np.flatnonzero(jumps) + 1):
+                if len(split) >= 4:
+                    result.append(_dlo_smooth(points[split], reliability_weight[good[split]]))
+    source = 'bilateral_markerless_ridge_epipolar_matching'
+    if not result:
+        return RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None, False, False, 0.,
+                                   occluded, clipped, 'no_bilateral_ridge_match', 0., source=source)
+    tip, tip_confidence, _ = _dlo_bilateral_keypoint(prediction['landmarks'][:, 0], supported, pair, bounds)
+    tip_tangent = None
+    if tip is not None:
+        nearest = min(result, key=lambda path: min(np.linalg.norm(path[0] - tip), np.linalg.norm(path[-1] - tip)))
+        if np.linalg.norm(nearest[0] - tip) < np.linalg.norm(nearest[-1] - tip):
+            nearest = nearest[::-1]
+        if np.linalg.norm(nearest[-1] - tip) <= .100:
+            tip_tangent = nearest[-1] - nearest[max(0, len(nearest) - 4)]
+            length = np.linalg.norm(tip_tangent)
+            tip_tangent = tip_tangent / length if length > 1e-6 else None
+    tip_valid = tip_tangent is not None
+    length = sum(np.linalg.norm(np.diff(block, axis=0), axis=1).sum() for block in result)
+    fractions = measured / max(count, 1)
+    confidence = min(.99, .45 + .50 * fractions)
+    return RoutingWireEstimate(
+        np.concatenate(result), np.repeat(np.arange(len(result)), [len(p) for p in result]),
+        float(length), tip if tip_valid else None, tip_tangent, True, tip_valid, confidence,
+        occluded or len(result) > 1, clipped, 'observed' if tip_valid else 'ridge_without_supported_tip',
+        fractions, tip_source='bilateral_learned_landmark', tip_confidence=tip_confidence, source=source,
+    )
+
+
+def estimate_markerless_rectified(calibration, prediction, *, supported=None, near_m=.45, far_m=2.5,
+                                  bore_priors=(), workspace_bounds_m=None, observe_compact_peg=True):
+    """Decode one calibrated rectified pair. Every reported 3D point has bilateral support."""
+    if not calibration.rectified or not 0. < near_m < far_m:
+        raise ValueError('markerless reconstruction requires rectified calibration and positive depth limits')
+    grid = (calibration.height, calibration.width)
+    shapes = dict(wire=(2, *grid), reliability=(2, *grid), tangent=(2, 2, *grid),
+                  landmarks=(2, 5, *grid), disparity=(2, *grid))
+    prediction = {key: np.asarray(prediction[key]) for key in shapes}
+    if any(prediction[key].shape != shape or not np.isfinite(prediction[key]).all() for key, shape in shapes.items()):
+        raise ValueError('invalid markerless stereo predictions')
+    if len(bore_priors) > 1:
+        raise ValueError('markerless checkpoint observes one active bore per calibrated pair')
+    supported = np.ones((2, *grid), dtype=bool) if supported is None else np.asarray(supported, dtype=bool)
+    if supported.shape != (2, *grid):
+        raise ValueError('markerless stereo support must have shape [2,H,W]')
+    pair = _RectifiedPair(calibration, workspace_bounds_m)
+    bounds = (pair.focal_baseline / far_m, pair.focal_baseline / near_m)
+    wire = _dlo_fit_wire(prediction, supported, pair, bounds)
+    keys = [_dlo_bilateral_keypoint(prediction['landmarks'][:, idx], supported, pair, bounds)
+            for idx in range(1, 5)]
+    peg = None
+    if observe_compact_peg:
+        peg = RoutingPegEstimate(reason='peg_bilateral_landmarks_unavailable')
+        if all(point is not None for point, _, _ in keys[:2]):
+            endpoints = np.stack([keys[0][0], keys[1][0]])
+            axis = endpoints[1] - endpoints[0]
+            length = np.linalg.norm(axis)
+            if .035 <= length <= .34:
+                peg = RoutingPegEstimate(endpoints, axis / length, True, reason='observed_markerless')
+    prior = bore_priors[0] if bore_priors else None
+    slot = prior.slot if prior is not None else 'bore_0'
+    source = 'bilateral_markerless_bore_rim_landmarks'
+    bore = RoutingBoreEstimate(slot, reason='bore_bilateral_landmarks_unavailable', source=source)
+    (entry, confidence0, rms0), (exit_point, confidence1, rms1) = keys[2:]
+    if entry is not None and exit_point is not None:
+        axis = exit_point - entry
+        thickness = np.linalg.norm(axis)
+        if .002 <= thickness <= .045:
+            axis /= thickness
+            center = (entry + exit_point) * .5
+            cell = residual = None
+            if prior is not None:
+                if axis @ np.asarray(prior.forward_hint_xyz) < 0.:
+                    entry, axis = exit_point, -axis
+                local = np.asarray(prior.grid_axes_xyz) @ (center - prior.grid_origin_m)
+                index = np.rint(local / prior.grid_spacing_m).astype(int)
+                residual = float(np.linalg.norm(local - index * prior.grid_spacing_m))
+                if residual <= .012:
+                    cell = tuple(map(int, index))
+            bore = RoutingBoreEstimate(slot, center, axis, entry, True, min(confidence0, confidence1),
+                                       cell, residual, float(np.hypot(rms0, rms1) / np.sqrt(2.)),
+                                       reason='observed_markerless', source=source, axial_thickness_m=float(thickness))
+    return RoutingStereoEstimate(wire, (bore,), calibration.sha256, peg)
+
+
+def load_stereo_dlo(path, *, device='cpu'):
+    """Load an opt-in markerless predictor with an explicit input and feature contract."""
+    import torch
+    from dh116.physics.stereo_dlo_net import DLO_CHECKPOINT_SCHEMA, StereoDLOFixtureNet
+
+    state = torch.load(path, map_location='cpu', weights_only=True)
+    if (not isinstance(state, dict) or state.get('schema') != DLO_CHECKPOINT_SCHEMA
+            or type(state.get('fuse_epipolar')) is not bool
+            or not isinstance(state.get('model'), dict)):
+        raise ValueError('invalid markerless stereo checkpoint schema')
+    shape = state.get('input_shape')
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 2
+            or any(type(v) is not int or not 16 <= v <= 512 or v % 8 for v in shape)):
+        raise ValueError('invalid markerless stereo checkpoint resolution')
+    model = StereoDLOFixtureNet(fuse_epipolar=state['fuse_epipolar'])
+    model.load_state_dict(state['model'], strict=True)
+    model.input_shape = tuple(shape)
+    return model.eval().to(device)
+
+
 class RoutedStereoEstimator:
     """Estimate from stereo RGB with the routing tip at the positive image-column end."""
 
     def __init__(
         self, calibration: StereoCalibration, *, near_m: float = 0.45, far_m: float = 2.5,
         wire_radius_m: float = 0.005, bore_priors: tuple[BoreFitPrior, ...] = (),
-        workspace_bounds_m=None, observe_compact_peg=False, peg_workspace_bounds_m=None,
+        workspace_bounds_m=None, observe_compact_peg=False, peg_workspace_bounds_m=None, markerless_model=None,
     ):
         if not isinstance(calibration, StereoCalibration):
             raise TypeError('StereoCalibration required')
@@ -633,6 +946,7 @@ class RoutedStereoEstimator:
         if len(bore_priors) > 1:
             raise ValueError('routing marker arrangement identifies a single bore per camera pair')
         self.calibration = calibration
+        self.markerless_model = markerless_model
         self.near_m = near_m
         self.far_m = far_m
         self.wire_radius_m = wire_radius_m
@@ -659,6 +973,8 @@ class RoutedStereoEstimator:
         left, right, calibration, left_valid, right_valid = rectify_rgb(
             left_rgb, right_rgb, self.calibration, return_masks=True,
         )
+        if self.markerless_model is not None:
+            return self._estimate_markerless(left, right, calibration, left_valid, right_valid)
         images = [image.detach().cpu() for image in (left, right)]
         supported = [mask.detach().cpu().numpy() for mask in (left_valid, right_valid)]
         wire = [wire_colour_mask(image).numpy() for image in images]
@@ -704,6 +1020,46 @@ class RoutedStereoEstimator:
             results.append(RoutingStereoEstimate(estimate, tuple(bores), calibration_sha, peg))
         return tuple(results)
 
+    def _estimate_markerless(self, left, right, calibration, left_valid, right_valid):
+        import torch
+        from torch.nn import functional as F
+
+        from dh116.physics.stereo_dlo_net import DLO_INPUT_HEIGHT, DLO_INPUT_WIDTH
+        from dh116.physics.vision import stere_resol__resize_calibration
+
+        shape = getattr(self.markerless_model, 'input_shape', (DLO_INPUT_HEIGHT, DLO_INPUT_WIDTH))
+        device = next(self.markerless_model.parameters()).device
+        if self._workspace_calibration_sha256 != calibration.sha256:
+            self._markerless_calibration = stere_resol__resize_calibration(calibration, shape[1], shape[0])
+            self._workspace_calibration_sha256 = calibration.sha256
+        reduced = self._markerless_calibration
+        with torch.inference_mode():
+            pair = torch.stack((left, right), dim=1).to(device=device, dtype=torch.float32)
+            pair = F.interpolate(pair.flatten(0, 1), size=shape, mode='area').unflatten(0, (-1, 2))
+            prediction = self.markerless_model(pair)
+            invalid = (~torch.stack((left_valid, right_valid), dim=1)).to(device=device, dtype=torch.float32)
+            support = 1. - F.adaptive_max_pool2d(invalid, shape)
+            packed = torch.cat((
+                prediction['wire'][:, :, None],
+                prediction['reliability'][:, :, None],
+                prediction['tangent'],
+                prediction['landmarks'],
+                prediction['disparity'][:, :, None],
+                support[:, :, None],
+            ), dim=2).cpu().numpy()
+        estimates = []
+        for lane in packed:
+            fields = dict(wire=lane[:, 0], reliability=lane[:, 1], tangent=lane[:, 2:4],
+                          landmarks=lane[:, 4:9], disparity=lane[:, 9])
+            estimate = estimate_markerless_rectified(
+                reduced, fields, supported=lane[:, 10] > .5, near_m=self.near_m, far_m=self.far_m,
+                bore_priors=self.bore_priors, workspace_bounds_m=self.workspace_bounds,
+                observe_compact_peg=self.observe_compact_peg,
+            )
+            estimates.append(replace(estimate, calibration_sha256=calibration.sha256,
+                                     inference_calibration_sha256=reduced.sha256))
+        return tuple(estimates)
+
 
 class RoutingStereoTemporalFilter:
     """Fuse optical observations within one lane and reset on a new trial or calibration."""
@@ -729,6 +1085,7 @@ class RoutingStereoTemporalFilter:
             self.peg_lock = None
             self.peg_conflicts = 0
             self.tip = None
+            self.ridge = None
         if timestamp_s <= self.time_s:
             raise ValueError('routing stereo timestamps must advance within a trial')
         self.time_s = timestamp_s
@@ -829,11 +1186,41 @@ class RoutingStereoTemporalFilter:
         self.bore_locks[slot] = lock
         return lock
 
+    def _ridge(self, wire):
+        """Filter corresponding visible ridges without extending occluded segments."""
+        if wire.source != 'bilateral_markerless_ridge_epipolar_matching':
+            return wire
+        eligible = (wire.valid and not wire.occluded and not wire.fov_clipped
+                    and len(wire.points_m) >= 4 and wire.visible_length_m > .02)
+        previous, self.ridge = self.ridge, None
+        if not eligible:
+            return wire
+        points = wire.points_m
+        if previous is not None and self.time_s - previous[0] <= 2. / 60. + 1e-9:
+            old = previous[1]
+            if np.linalg.norm(old[0] - points[-1]) < np.linalg.norm(old[0] - points[0]):
+                old = old[::-1]
+            if max(np.linalg.norm(old[0] - points[0]), np.linalg.norm(old[-1] - points[-1])) <= .012:
+                old_arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(old, axis=0), axis=1).clip(1e-8))]
+                arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1).clip(1e-8))]
+                ratio = arc[-1] / old_arc[-1]
+                if .92 <= ratio <= 1.08:
+                    matched = np.column_stack([np.interp(arc / ratio, old_arc, axis) for axis in old.T])
+                    delta = matched - points
+                    drift = np.linalg.norm(delta, axis=1)
+                    if np.percentile(drift, 90) <= .012:
+                        points = points + .30 * delta * np.minimum(1., .012 / drift.clip(1e-8))[:, None]
+                        length = float(np.linalg.norm(np.diff(points, axis=0), axis=1).sum())
+                        wire = replace(wire, points_m=points, visible_length_m=length)
+        self.ridge = self.time_s, points
+        return wire
+
     def _wire(self, wire):
+        wire = self._ridge(wire)
         plausible_arc = self.wire_length_m is not None and (
             0.90 * self.wire_length_m <= wire.visible_length_m <= 1.10 * self.wire_length_m
         )
-        if wire.tip_valid and wire.occluded and not plausible_arc:
+        if wire.tip_valid and wire.occluded and not plausible_arc and wire.tip_source != 'bilateral_learned_landmark':
             # A fragment cap can agree between cameras even though it is not the end.
             wire = replace(wire, tip_valid=False, tip_m=None, tip_tangent_xyz=None,
                            tip_rejection='occluded_fragment')

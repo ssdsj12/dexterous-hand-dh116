@@ -405,6 +405,89 @@ def author_routing_fixtures_usd(stage, env_prefix: str, fixtures_cfg: dict, orig
     return collider_paths
 
 
+def configure_routing_realistic_renderer(settings, cleanup, *, no_history=False):
+    """Apply scoped camera-render settings without editing the USD scene."""
+    # The installed Isaac Sim 4.5 RTX settings use operator 6 for ACES.
+    overrides = {'/rtx/post/tonemap/op': 6}
+    if no_history:
+        # Path tracing can sample a frozen pose spatially before it is exported.
+        overrides.update({
+            '/rtx/rendermode': 'PathTracing',
+            '/rtx/post/aa/op': 0,
+            '/rtx/post/motionblur/enabled': False,
+            '/rtx/resetPtAccumOnAnimTimeChange': True,
+            '/rtx/pathtracing/spp': 8,
+            '/rtx/pathtracing/totalSpp': 8,
+            '/rtx/pathtracing/adaptiveSampling/enabled': False,
+            '/rtx/pathtracing/cached/enabled': False,
+            '/rtx/pathtracing/lightcache/cached/enabled': False,
+            '/rtx/pathtracing/optixDenoiser/enabled': True,
+            '/rtx/pathtracing/optixDenoiser/temporalMode/enabled': False,
+        })
+    for path, value in overrides.items():
+        previous = settings.get(path)
+        if previous is None:
+            cleanup.callback(settings.destroy_item, path)
+        else:
+            cleanup.callback(settings.set, path, previous)
+        settings.set(path, value)
+    return overrides
+
+
+class RoutingRealisticClip:
+    """Encode selected lane-zero control windows at their original cadence."""
+
+    fps = 30
+
+    def __init__(self, output, *, start_s, duration_s, control_dt_s):
+        self.first = math.ceil(start_s / control_dt_s - 1e-9)
+        self.stride = round(1 / (control_dt_s * self.fps))
+        self.requested_frames = math.ceil(duration_s * self.fps - 1e-9)
+        self.path = output / 'realistic_capture.mp4'
+        self.partial = self.path.with_suffix('.partial.mp4')
+        self.frame_count = 0
+        self.encoder = None
+
+    def wants_frame(self, trial, window):
+        offset = window - self.first
+        return (trial == 0 and 0 <= offset < self.stride * self.requested_frames
+                and offset % self.stride == 0)
+
+    def write(self, rgb):
+        if self.encoder is None:
+            import subprocess
+            import imageio_ffmpeg
+
+            height, width, _ = rgb.shape
+            command = [
+                imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-loglevel', 'error', '-n',
+                '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', f'{width}x{height}',
+                '-framerate', str(self.fps), '-i', 'pipe:0', '-an', '-c:v', 'libx264',
+                '-threads', '2', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart', str(self.partial),
+            ]
+            self.encoder = subprocess.Popen(command, stdin=subprocess.PIPE)
+        self.encoder.stdin.write(np.ascontiguousarray(rgb).tobytes())
+        self.frame_count += 1
+
+    def finish(self, *, publish=True):
+        report = {'frames': self.frame_count, 'requested_frames': self.requested_frames,
+                  'fps': self.fps, 'complete': self.frame_count == self.requested_frames}
+        if self.encoder is not None:
+            encoder, self.encoder = self.encoder, None
+            try:
+                encoder.stdin.close()
+            finally:
+                exit_code = encoder.wait()
+            if publish:
+                if exit_code:
+                    raise RuntimeError(f'realistic video encoder exited with {exit_code}')
+                self.partial.replace(self.path)
+                report.update(filename=self.path.name, duration_s=self.frame_count / self.fps,
+                              sha256=hashlib.sha256(self.path.read_bytes()).hexdigest())
+        return report
+
+
 def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBoardSpec, scope):
     """Decorate the first lane for the hero camera with USD render-purpose opinions."""
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt

@@ -479,7 +479,7 @@ def test_r21_guided_batch_encodes_once_and_keeps_native_guard():
         )
     finally:
         handle.remove()
-    assert len(encodes) == 1 and result.candidates == 6
+    assert len(encodes) == 1 and result.candidates == 7
     np.testing.assert_array_equal(result.action, np.zeros(24))
     assert all(parameter.grad is None for parameter in model.parameters())
     pure = choose_diffusion(
@@ -651,3 +651,71 @@ def test_guided_shield_brake_preserves_live_grip_and_stops_feed():
     np.testing.assert_allclose(np.cross(brake[12:15], axis), np.cross(nominal[12:15], axis))
     np.testing.assert_array_equal(brake[15:18], 0.)
     np.testing.assert_array_equal(brake[21:24], 0.)
+
+
+def test_guided_horizon_hard_limit_applies_only_to_executed_prefix():
+    from dh116.rl.routing_skills import _diffusion_bore_clear
+
+    intrusion = torch.zeros(3, 8, 4)
+    intrusion[0, 7, 1] = .003
+    intrusion[1, 2, 0] = .000151
+    intrusion[2, 0, 1] = .00015
+    assert _diffusion_bore_clear(intrusion, guided=True).tolist() == [True, False, True]
+    assert _diffusion_bore_clear(intrusion, guided=False).tolist() == [False, False, True]
+
+
+def test_guided_physics_proposal_begins_at_zero_and_skips_denoiser():
+    from dh116.rl.routing_skills import RoutingDDIM, SKILL_CONDITION_SIZE, CHUNK_HORIZON
+
+    states = []
+
+    class Guide:
+        def denoise_step(self, local, *, last):
+            states.append(local[-1].clone())
+            return local + .01
+
+    actor = RoutingDDIM().eval()
+    proposed = actor.propose(torch.zeros(1, SKILL_CONDITION_SIZE), candidates=2,
+                             guidance=Guide(), physics_candidate=True)
+    assert proposed.shape == (3, CHUNK_HORIZON, actor.action_dim)
+    for index, state in enumerate(states):
+        torch.testing.assert_close(state, torch.full_like(state, .01 * index))
+    torch.testing.assert_close(proposed[-1], torch.full_like(proposed[-1], .04))
+
+
+def test_guided_guard_rejection_holds_or_stops_without_expert_wrist():
+    from dh116.rl.routing_skills import resolve_guided_action
+
+    nominal = np.full(24, .2)
+    wire = np.zeros((3, 3))
+    forecast = np.stack((wire, wire + .001))
+    stopped, reason = resolve_guided_action(nominal, nominal, 'deadline', forecast,
+                                            lambda *_: 'native_bore_sweep')
+    assert reason == 'guided_shield_stop'
+    np.testing.assert_array_equal(stopped, np.zeros(24))
+    held, reason = resolve_guided_action(nominal, nominal, 'deadline', forecast, lambda *_: None)
+    assert reason == 'guided_shield_hold'
+    np.testing.assert_array_equal(held[:12], nominal[:12])
+    np.testing.assert_array_equal(held[12:], np.zeros(12))
+
+
+
+def test_guided_approach_slows_feed_until_tip_can_clear_aperture():
+    from dh116.rl.routing_skills import _guided_approach_commands
+
+    cmd = torch.zeros((1, 8, 24))
+    cmd[..., 13] = -.15
+    cmd[..., 15] = .07
+    cmd[..., 16] = .25
+    fixtures = torch.zeros((1, 6, 13))
+    fixtures[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .005])
+    state = dict(fixtures=fixtures, material=torch.tensor([[.005]]),
+                 nodes_xyz=torch.tensor([[[.004, -.012, 0.]]]))
+    limited = _guided_approach_commands(cmd, state, 0)
+    torch.testing.assert_close(limited[..., 13], cmd[..., 13])
+    torch.testing.assert_close(limited[..., 15], cmd[..., 15])
+    assert not limited[..., 16].count_nonzero()
+    state['nodes_xyz'][0, 0, 0] = 0.
+    torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)
+    state['nodes_xyz'][0, 0] = torch.tensor([.004, .020, 0.])
+    torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)

@@ -889,3 +889,126 @@ def test_compact_stereo_recovers_unseen_bore_thickness_and_peg_endpoints():
     assert not missing.peg.valid and not missing.bores[0].valid
     continued = temporal.update(missing, timestamp_s=1., trial=0)
     assert continued.peg.valid and continued.bores[0].valid
+
+
+
+def test_markerless_stereo_network_fuses_eyes_and_trains_all_heads():
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet, stereo_dlo_loss
+
+    torch.manual_seed(74)
+    rgb = torch.rand(1, 2, 3, 32, 48)
+    altered = rgb.clone()
+    altered[:, 1] = 0.
+    stereo = StereoDLOFixtureNet()
+    single = StereoDLOFixtureNet(fuse_epipolar=False)
+    expected = {
+        'wire': (1, 2, 32, 48),
+        'reliability': (1, 2, 32, 48),
+        'tangent': (1, 2, 2, 32, 48),
+        'landmarks': (1, 2, 5, 32, 48),
+        'disparity': (1, 2, 32, 48),
+    }
+    prediction = stereo(rgb)
+    assert {key: tuple(value.shape) for key, value in prediction.items()} == expected
+    assert not torch.allclose(prediction['wire'][:, 0], stereo(altered)['wire'][:, 0])
+    torch.testing.assert_close(single(rgb)['wire'][:, 0], single(altered)['wire'][:, 0])
+
+    mask = torch.ones(1, 2, 32, 48)
+    points = torch.zeros(1, 2, 5, 32, 48)
+    points[..., 9, 14] = 1.
+    tangent = torch.rand(1, 2, 2, 32, 48)
+    targets = dict(wire=mask, reliability=mask, landmarks=points, tangent=tangent, disparity=mask * 7.,
+                   landmark_valid=torch.ones(1, 2, 5, dtype=torch.bool))
+    loss = stereo_dlo_loss(prediction, targets)
+    assert loss.ndim == 0 and torch.isfinite(loss)
+    loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in stereo.parameters())
+
+
+
+def test_markerless_geometry_uses_bilateral_subpixel_evidence_and_abstains():
+    import numpy as np
+    from dh116.physics.routing_perception import BoreFitPrior, estimate_markerless_rectified
+
+    h, w = 64, 80
+    k = [[92., 0., 40.], [0., 92., 32.], [0., 0., 1.]]
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .08
+    calibration = StereoCalibration(k, k, left, right, w, h, .08)
+    y, x = np.mgrid[:h, :w].astype(float) + .5
+    endpoints = np.array([[67.6, 38.2], [28.53, 21.4], [40.3, 27.5], [44.18, 45.2], [44.44, 46.2]])
+    disparities = np.array([8.4, 7.8, 8.1, 9.15, 9.17])
+    landmarks = []
+    wire = []
+    support = []
+    for eye in (0, 1):
+        points = endpoints.copy()
+        points[:, 0] -= eye * disparities
+        landmarks.append(np.stack([8. - .9 * ((x-u)**2 + (y-v)**2) for u, v in points]))
+        cable_x = x + eye * disparities[0]
+        line = 18.2 + (cable_x - 16.) * (20. / 51.6)
+        tube = (np.abs(line - y) <= 1.35) & (cable_x >= 16.) & (cable_x <= 67.6)
+        wire.append(np.where(tube, 7., -7.))
+        support.append(np.ones((h, w), bool))
+    tangent = np.broadcast_to(np.array([1., 20./51.6])[None, :, None, None], (2, 2, h, w)).copy()
+    prediction = dict(wire=np.stack(wire), reliability=np.stack(wire), tangent=tangent,
+                      landmarks=np.stack(landmarks), disparity=np.full((2, h, w), 8.4))
+    prior = BoreFitPrior('bore_0', (0., 0., .8), measure_thickness=True)
+    estimate = estimate_markerless_rectified(calibration, prediction, supported=np.stack(support),
+                                             bore_priors=(prior,))
+    assert estimate.wire.valid and estimate.wire.tip_valid
+    assert estimate.peg.valid and estimate.bores[0].valid
+    expected_tip = (np.linalg.inv(k) @ [*endpoints[0], 1.]) * (92. * .08 / 8.4)
+    np.testing.assert_allclose(estimate.wire.tip_m, expected_tip, atol=.008)
+    assert 'markerless' in estimate.wire.source and 'markerless' in estimate.bores[0].source
+    support[1][:] = False
+    invalid = estimate_markerless_rectified(calibration, prediction, supported=np.stack(support),
+                                            bore_priors=(prior,))
+    assert not invalid.wire.valid and not invalid.wire.tip_valid
+    assert not invalid.peg.valid and not invalid.bores[0].valid
+
+
+def test_markerless_synthetic_labels_preserve_calibration_and_low_contrast():
+    import numpy as np
+
+    from scripts.train_stereo_dlo import BASELINE, FOCAL, profile, sample
+
+    seed = 43949
+    scene = profile(seed, 'black_on_dark')
+    assert np.max(np.abs(scene['color'] - scene['base'])) < .032
+    assert scene['color'].max() < .20
+
+    pair = sample((seed, 'black_on_dark', 2))
+    uv = pair['landmarks']
+    np.testing.assert_allclose(uv[0, :, 1], uv[1, :, 1], atol=1e-6)
+    landmarks_z = np.r_[pair['wire_truth'][-1, 2], pair['fixture_truth'][:, 2]]
+    np.testing.assert_allclose(uv[0, :, 0] - uv[1, :, 0], FOCAL * BASELINE / landmarks_z, atol=1e-5)
+    visible = pair['wire'].astype(bool)
+    assert visible.any(axis=(1, 2)).all()
+    assert np.all(pair['disparity'][visible] > 0.)
+    assert np.all(pair['disparity'][~visible] == 0.)
+    assert pair['scene_id'] == seed and pair['frame'] == 2
+
+
+
+def test_markerless_temporal_ridge_refines_only_consecutive_observations():
+    import numpy as np
+    from dataclasses import replace
+    from dh116.physics.routing_perception import RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate
+
+    source = 'bilateral_markerless_ridge_epipolar_matching'
+    points = np.column_stack((np.linspace(.20, .28, 9), np.zeros(9), np.full(9, .8)))
+    wire = RoutingWireEstimate(points, np.zeros(9, dtype=int), .08, None, None, True, False,
+                               .92, False, False, 'observed', 1., source=source)
+    observation = RoutingStereoEstimate(wire, (), 'same-calibration')
+    temporal = RoutingStereoTemporalFilter(())
+    temporal.update(observation, timestamp_s=0., trial=0)
+    moved = replace(observation, wire=replace(wire, points_m=points + [0., .003, 0.]))
+    refined = temporal.update(moved, timestamp_s=1/60, trial=0).wire.points_m
+    assert np.all(refined[:, 1] > 0.002)
+    assert np.all(refined[:, 1] < 0.003)
+    hidden = replace(observation, wire=replace(wire, valid=False, points_m=np.empty((0, 3)),
+                                               segment_ids=np.empty(0, dtype=int), visible_length_m=0.))
+    assert not temporal.update(hidden, timestamp_s=2/60, trial=0).wire.valid
+    fresh = temporal.update(moved, timestamp_s=3/60, trial=0)
+    np.testing.assert_array_equal(fresh.wire.points_m, moved.wire.points_m)

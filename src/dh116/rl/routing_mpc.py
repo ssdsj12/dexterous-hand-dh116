@@ -205,6 +205,7 @@ class NativeRightWristGuard:
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,
         dt_s=1.0 / 60.0, spatial=False, _skip_shared_wire=False, bore_margin_m=0.0,
+        diagnose_margin=True,
     ) -> str | None:
         """Check command bounds and conservative clearance before applying the residual."""
         action = np.asarray(candidate).reshape(24)
@@ -258,6 +259,8 @@ class NativeRightWristGuard:
             padded = bore_margin_m > 0.0
             if not predict_bore_motion_clear(nodes, predicted, self.bores,
                                              self.wire_radius_m + (bore_margin_m if padded else 0.0)):
+                if padded and not diagnose_margin:
+                    return 'padded_native_bore_sweep'
                 if padded and predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m):
                     return 'soft_wire_bore_margin'
                 return 'native_bore_sweep'
@@ -429,7 +432,7 @@ class RoutingMPC:
 
     def _scores(self, output, state, axis, center, bore_index, delta, previous, active_pegs,
                 expect_crossing, existing_anchor_drift, failure_context, shape_reference=None, *, peg_index=None,
-                horizon_mean=None, horizon_sdf=None, bore_margin_m=0., score_constants=None):
+                horizon_mean=None, horizon_sdf=None, bore_margin_m=0., score_constants=None, hard_horizon=None):
         positions = output['positions']
         if horizon_mean is None:
             horizon_mean = positions.mean(dim=1)
@@ -510,8 +513,14 @@ class RoutingMPC:
                 support = support * context
             fail_t = max(0.1, float(self.calibration.get('failure_temperature', 1.0)))
             failure = torch.sigmoid(output['failure_logits'].mean(dim=1) / fail_t + bias)
-            risk = (failure * support).amax(dim=(1, 2))
+            failure = failure * support
+            risk = failure.amax(dim=(1, 2))
             score = score + 1.25 * risk + 0.55 * (spread / 0.008)
+        if hard_horizon is not None:
+            near_tip = positions[:, :, :hard_horizon, -1, :]
+            spread = near_tip.std(dim=1, unbiased=False).norm(dim=-1).amax(dim=1) * scale
+            if self.risk_aware:
+                risk = failure[:, :hard_horizon].amax(dim=(1, 2))
         return score, risk, spread, positions[:, :, 0]
 
     @torch.inference_mode()

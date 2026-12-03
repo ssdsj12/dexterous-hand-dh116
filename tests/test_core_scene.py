@@ -666,3 +666,43 @@ def test_routing_realistic_resolves_all_purpose_on_native_instanced_hand():
     assert material.GetPrim().GetName() == 'SatinAnodizedHand'
     assert not visuals.IsInstance() and collisions.IsInstance()
     assert tuple(str(prim.GetPath()) for prim in Usd.PrimRange(collisions, Usd.TraverseInstanceProxies())) == collision_before
+
+
+def test_routing_realistic_no_history_uses_independent_samples_and_restores_settings():
+    from contextlib import ExitStack
+
+    from dh116.env.routing import configure_routing_realistic_renderer
+
+    class Recorder(dict):
+        set = dict.__setitem__
+
+        def destroy_item(self, path):
+            del self[path]
+
+    initial = {'/rtx/post/tonemap/op': 1, '/rtx/post/aa/op': 3, '/rtx/rendermode': 'RaytracedLighting'}
+    settings = Recorder(initial)
+    with ExitStack() as cleanup:
+        configure_routing_realistic_renderer(settings, cleanup, no_history=False)
+        assert settings == initial | {'/rtx/post/tonemap/op': 6}
+    assert settings == initial
+
+    with ExitStack() as cleanup:
+        configure_routing_realistic_renderer(settings, cleanup, no_history=True)
+        assert settings['/rtx/rendermode'] == 'PathTracing'
+        assert settings['/rtx/post/aa/op'] == 0
+        assert settings['/rtx/post/motionblur/enabled'] is False
+        assert settings['/rtx/resetPtAccumOnAnimTimeChange'] is True
+        assert settings['/rtx/pathtracing/optixDenoiser/temporalMode/enabled'] is False
+        assert settings['/rtx/pathtracing/cached/enabled'] is False
+        assert settings['/rtx/pathtracing/lightcache/cached/enabled'] is False
+        assert settings['/rtx/pathtracing/spp'] == settings['/rtx/pathtracing/totalSpp'] > 0
+    assert settings == initial
+
+
+def test_routing_realistic_clip_keeps_control_window_time_and_one_trial(tmp_path):
+    from dh116.env.routing import RoutingRealisticClip
+
+    clip = RoutingRealisticClip(tmp_path, start_s=0.61, duration_s=0.15, control_dt_s=1 / 60)
+    assert [i for i in range(60) if clip.wants_frame(0, i)] == [37, 39, 41, 43, 45]
+    assert not any(clip.wants_frame(1, i) for i in range(60))
+    assert clip.finish() == {'frames': 0, 'requested_frames': 5, 'fps': 30, 'complete': False}
