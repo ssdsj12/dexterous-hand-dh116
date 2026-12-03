@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import re
 from time import perf_counter
 
 import numpy as np
@@ -17,7 +18,7 @@ from scipy.stats import rankdata
 import torch
 
 from dh116.env.contracts import PROJECT_ROOT, ProjectPaths
-from dh116.env.routing import preset_routing_boards
+from dh116.env.routing import preset_routing_boards, random_routing_micro_board
 from dh116.rl.routing import (
     LEFT_POWER_POCKET_LOCAL_M, LINK_PAD_OFFSETS_M, RIGHT_PINCH_POCKET_LOCAL_M, _left_anchor_slip_limit_m,
 )
@@ -32,6 +33,7 @@ CONTACT_MODES = ('establish', 'hold', 'slip', 'release')
 TOPOLOGY_EVENTS = ('peg_0', 'peg_1', 'peg_2', 'bore_0', 'bore_1')
 FAILURE_EVENTS = ('finger_residual', 'palm_residual', 'wire_rollback', 'anchor_slip', 'fixture_snag')
 REPORT_HORIZONS = (1, 5, 10)
+RISK_STAGES = ('route_peg', 'thread_send')
 PAD_NAMES = ('thumb', 'index', 'middle', 'ring', 'little', 'palm')
 HANDS = ('left', 'right')
 ANCHOR_STAGES = {'dual_handoff_lift', 'terminal_regrasp', 'whole_wire_lift', 'route_peg',
@@ -50,6 +52,7 @@ class Episode:
     future: dict
     exposure_slot: np.ndarray
     measurements: dict
+    stages: np.ndarray | None = None
 
 
 def _quat_wxyz(rotation):
@@ -197,7 +200,7 @@ def _hand_observations(samples, wrist_rot, wrist_matrix, fixtures):
     motion_known = known_hand & np.vstack((known_hand[:1], known_hand[:-1]))
     state = dict(
         wrist_pos=wrist, wrist_rot=wrist_rot, active_q=samples['active_q'].reshape(count, 2, 6),
-        pad_poses=poses, per_finger_n=fingers, palm_n=palms, contact_normal=normals,
+        pad_poses=poses, pad_contact_xyz=pad_xyz, per_finger_n=fingers, palm_n=palms, contact_normal=normals,
         anchor_s=anchor_s, anchor_xyz=anchor_xyz,
     )
     future = dict(
@@ -219,6 +222,8 @@ def _event_labels(samples, fixtures, anchor_s):
     failure_mask = np.zeros_like(failure, dtype=bool)
     prev_peg = np.zeros(3, dtype=bool)
     seen_crossings, seen_rollback = set(), set()
+    rim_windows = 0
+    previous_retry = False
     modes = samples['contact_mode'] or [None] * n
     for t, (row, stage, subgoal, mode, reason, recovery) in enumerate(zip(
         samples['fixtures'], samples['stage'], samples['subgoal'], modes, samples['failure'], samples['recovery'],
@@ -259,7 +264,37 @@ def _event_labels(samples, fixtures, anchor_s):
                 failure[t, 2] = 1.0
                 failure_mask[t, 2] = True
                 seen_rollback.add(key)
+        loads = row.get('fixture_loads_n')
+        if isinstance(loads, dict) and goal in loads and stage in RISK_STAGES:
+            load_n = loads[goal]
+            j = TOPOLOGY_EVENTS.index(goal) if goal in TOPOLOGY_EVENTS else -1
+            if j >= 0 and isinstance(load_n, (float, int)) and math.isfinite(load_n):
+                failure_mask[t, 4] = True
+                if stage == 'route_peg' and j < 3:
+                    passed = (row['compliance'] or {}).get(goal, {}).get('passed')
+                    failure[t, 4] = float(load_n >= 0.55 and passed is False)
+                elif stage == 'thread_send' and j >= 3:
+                    fixture = fixtures[t, j + 1]
+                    offset = samples['nodes_xyz'][t, -1] - fixture[:3]
+                    axis = fixture[3:6] / max(np.linalg.norm(fixture[3:6]), 1e-12)
+                    axial = float(offset @ axis)
+                    radial = np.linalg.norm(offset - axial * axis)
+                    bound = load_n >= 0.55 and -0.015 <= axial <= -0.002 and radial >= 0.0055
+                    rim_windows = rim_windows + 1 if bound else 0
+                    retry = row.get('rim_retry')
+                    if isinstance(retry, dict):
+                        retry = (retry.get('used') or retry.get('active')
+                                 or retry.get('target_feed_m') is not None)
+                    retry = bool(retry)
+                    failure[t, 4] = float(rim_windows == 4 or (retry and not previous_retry))
+                    previous_retry = retry
+        if stage != 'thread_send':
+            rim_windows = 0
+            previous_retry = False
         if isinstance(reason, str):
+            if stage == 'route_peg' and reason.startswith(('peg_routing_failed', 'right_pinch_lost_during_peg_route')):
+                failure[t, 4] = 1.0
+                failure_mask[t, 4] = True
             if 'wire_rollback' in reason:
                 failure[t, 2] = 1.0
                 failure_mask[t, 2] = True
@@ -318,7 +353,7 @@ def prepare_episode(metadata, samples, fixture_defaults):
         if np.any(active):
             exposure[active, j] = _bore_exposure(nodes[active], fixtures[active, j + 4], radius)
     future.update(exposure=exposure, exposure_mask=is_bore)
-    return Episode(state, samples['action_24d'], future, exposure_slot, measurements)
+    return Episode(state, samples['action_24d'], future, exposure_slot, measurements, np.asarray(samples['stage']))
 
 
 class RoutingWindows:
@@ -334,6 +369,15 @@ class RoutingWindows:
         self.future = {key: np.concatenate([e.future[key] for e in episodes]) for key in episodes[0].future}
         self.actions = np.concatenate([e.action for e in episodes])
         self.exposure_slot = np.concatenate([e.exposure_slot for e in episodes])
+        self.stages = np.concatenate([
+            np.full(len(e.action), '') if e.stages is None else e.stages for e in episodes
+        ])
+
+    def hard_origins(self, origins, horizon):
+        stamps = origins[:, None] + np.arange(1, horizon + 1)
+        end = self.stop_by_frame[origins, None]
+        hard = self.future['failure_events'][np.minimum(stamps, end - 1), 3:5].any(axis=-1)
+        return origins[np.isin(self.stages[origins], RISK_STAGES) & (hard & (stamps < end)).any(axis=1)]
 
     def indices(self, stride=1, offset=0, *, enrich=False):
         origins = np.concatenate([np.arange(start + offset, stop - 1, stride)
@@ -444,6 +488,31 @@ def _split_audit(rows, data, measurements):
     )
 
 
+def _recorded_routing_board(board_name, first_fixture_row, presets):
+    if board_name in presets:
+        return presets[board_name]
+    family, _, random_suffix = board_name.partition('@micro-')
+    match = re.fullmatch(r'([12])-(0|[1-9][0-9]*)', random_suffix)
+    if match is None:
+        raise ValueError(f'unknown routing board {board_name!r}')
+    count, seed = map(int, match.groups())
+    poses = first_fixture_row['poses'] or {}
+    axes = first_fixture_row['axes'] or {}
+    recorded_axis = np.asarray(axes.get('bore_0'))
+    if recorded_axis.shape != (3,):
+        raise ValueError(f'missing recorded bore axis for {board_name!r}')
+    for profile in ('compact_v3', 'tabletop_v2', 'legacy'):
+        board = random_routing_micro_board(seed, fixture_count=count, angle_profile=profile)
+        bore = board.bores[0].bore
+        if board.name != family or not np.allclose(recorded_axis, bore.frame[:, 1], atol=1e-6, rtol=0.):
+            continue
+        centers = {board.bores[0].slot: bore.center_m, **{peg.slot: peg.center_m for peg in board.pegs}}
+        if all(slot in poses and np.allclose(poses[slot][0], center, atol=1e-6, rtol=0.)
+               for slot, center in centers.items()):
+            return board
+    raise ValueError(f'recorded fixture geometry does not match routing micro-board {board_name!r}')
+
+
 def load_corpus(manifest_path, exclude_train_ei=()):
     """Load the verified manifest assignment and optionally filter training EI only."""
     from dh116.rl.routing_mpc import fixture_tensor
@@ -470,9 +539,8 @@ def load_corpus(manifest_path, exclude_train_ei=()):
         episodes = []
         for row in rows:
             metadata, samples = load_routing_episode(path.parent / row['file'], sha256=row['sha256'])
-            if row['board'] not in presets:
-                raise ValueError(f"unknown routing board {row['board']!r}")
-            episodes.append(prepare_episode(metadata, samples, fixture_tensor(presets[row['board']])))
+            board = _recorded_routing_board(row['board'], samples['fixtures'][0], presets)
+            episodes.append(prepare_episode(metadata, samples, fixture_tensor(board)))
         corpus[split] = RoutingWindows(episodes)
         audit_splits[split] = _split_audit(rows, corpus[split], [episode.measurements for episode in episodes])
 
@@ -497,7 +565,7 @@ def load_corpus(manifest_path, exclude_train_ei=()):
                       'prescribed-side compliance transition on route_peg; forecast occurrence by horizon'),
             failure=('native bypass contact mode for finger/palm residual, archived wire_rollback recovery, '
                      'first 8 mm crossing of the fixed left-wrist material reference proxy, '
-                     'and native no-clear-path event'),
+                     'and native no-clear-path event; v2 adds wrong-side loaded peg and measured bore rim binding'),
         ),
     )
     return corpus, audit
@@ -531,14 +599,22 @@ def _prediction_errors(predicted, target, *, angles):
 
 
 @torch.inference_mode()
-def _predict(model, data, indices, *, batch_size, device, heads=True):
+def _predict(model, data, indices, *, batch_size, device, heads=True, noise_seed=None):
     records = {}
     horizon = max(REPORT_HORIZONS)
+    generator = None
+    if noise_seed is not None:
+        from dh116.rl.cosserat_fgn import perturb_routing_observation
+
+        generator = torch.Generator(device=device).manual_seed(noise_seed)
     if model is not None:
         model.eval()
     for start in range(0, len(indices), batch_size):
         origins = indices[start:start + batch_size]
         state, action, target = data.batch(origins, horizon=horizon, device=device)
+        if generator is not None:
+            use_v2 = getattr(model, 'architecture', 'v1') == 'v2'
+            state = perturb_routing_observation(state, generator=generator, clean_probability=0. if use_v2 else None)
         predicted = model(state, action) if model is not None else _constant_velocity(state, horizon)
         arrays = _prediction_errors(predicted, target, angles=heads)
         if heads and model is not None:
@@ -556,7 +632,7 @@ def _predict(model, data, indices, *, batch_size, device, heads=True):
                 arrays[label + '_mask'] = target[label + '_mask']
         for key, value in arrays.items():
             records.setdefault(key, []).append(value.cpu().numpy())
-    return dict(origins=indices, **{key: np.concatenate(values) for key, values in records.items()})
+    return dict(origins=indices, stages=data.stages[indices], **{key: np.concatenate(values) for key, values in records.items()})
 
 
 def _geometry_metrics(predictions):
@@ -635,6 +711,16 @@ def _best_f1_threshold(labels, probabilities):
     return float(prob[count[int(f1.argmax())] - 1])
 
 
+def _pr_auc(labels, probabilities):
+    if not labels.any() or labels.all():
+        return None
+    order = np.argsort(-probabilities, kind='stable')
+    y, p = labels[order], probabilities[order]
+    count = np.flatnonzero(np.r_[p[1:] < p[:-1], True]) + 1
+    tp = np.cumsum(y)[count - 1]
+    return float(np.sum(np.diff(np.r_[0, tp]) * (tp / count)) / y.sum())
+
+
 def _fit_calibration(validation, audit):
     train, val = audit['splits']['train'], audit['splits']['val']
     fit = {}
@@ -676,6 +762,21 @@ def _fit_calibration(validation, audit):
                               if active and y.any() and (~y).any() else 0.5)
         fit['topology_thresholds'][f'H{horizon}'] = thresholds
 
+    failure_p = expit(validation['failure_logits'].astype(np.float64) / fit['failure_temperature']
+                      + np.asarray(fit['failure_bias']))
+    fit['risk_stage_thresholds'] = {}
+    for stage in RISK_STAGES:
+        thresholds = {}
+        for horizon in REPORT_HORIZONS:
+            i = horizon - 1
+            for j in (3, 4):
+                keep = validation['failure_events_mask'][:, i, j] & (validation['stages'] == stage)
+                y = validation['failure_events'][keep, i, j] > 0
+                thresholds[f'H{horizon}:{FAILURE_EVENTS[j]}'] = (
+                    _best_f1_threshold(y, failure_p[keep, i, j]) if y.any() and not y.all() else None
+                )
+        fit['risk_stage_thresholds'][stage] = thresholds
+
     valid_h10 = validation['valid'][:, -1]
     errors = validation['tip_error'][valid_h10, -1]
     spread = validation['tip_spread'][valid_h10, -1]
@@ -701,7 +802,7 @@ def _spearman(left, right):
     return float(np.corrcoef(rankdata(left), rankdata(right))[0, 1])
 
 
-def _binary_metrics(predictions, calibration, horizon, kind):
+def _binary_metrics(predictions, calibration, horizon, kind, *, stage=None):
     i = horizon - 1
     label = kind + '_events'
     names = TOPOLOGY_EVENTS if kind == 'topology' else FAILURE_EVENTS
@@ -711,6 +812,8 @@ def _binary_metrics(predictions, calibration, horizon, kind):
     metrics = {}
     for j, name in enumerate(names):
         keep = predictions[label + '_mask'][:, i, j]
+        if stage is not None:
+            keep = keep & (predictions['stages'] == stage)
         y = predictions[label][keep, i, j] > 0
         p = scores[keep, j]
         trained = calibration[kind + '_trained'][j]
@@ -732,6 +835,15 @@ def _binary_metrics(predictions, calibration, horizon, kind):
             guessed = predictions['topology_direction_logits'][known, i, j].argmax(axis=-1)
             row['signed_support'] = int(len(signed))
             row['signed_accuracy'] = float((signed == guessed).mean()) if trained and len(signed) else None
+        elif stage is not None and j in (3, 4):
+            threshold = calibration['risk_stage_thresholds'][stage][f'H{horizon}:{name}']
+            classified = p >= threshold if threshold is not None else None
+            row.update(
+                pr_auc=_pr_auc(y, p) if trained else None,
+                threshold=threshold,
+                f1=_f1(y, classified) if trained and classified is not None else None,
+                recall=float(classified[y].mean()) if trained and classified is not None and y.any() else None,
+            )
         metrics[name] = row
     return metrics
 
@@ -765,13 +877,17 @@ def _contact_metrics(predictions, calibration, horizon):
 def _report(predictions, data, split, calibration):
     report = dict(geometry=_geometry_metrics(predictions))
     if calibration is not None:
-        report.update(contact={}, topology={}, failure={}, uncertainty={})
+        report.update(contact={}, topology={}, failure={}, uncertainty={},
+                      risk_by_stage={stage: {} for stage in RISK_STAGES})
         for horizon in REPORT_HORIZONS:
             i = horizon - 1
             h = f'H{horizon}'
             report['contact'][h] = _contact_metrics(predictions, calibration, horizon)
             for kind in ('topology', 'failure'):
                 report[kind][h] = _binary_metrics(predictions, calibration, horizon, kind)
+            for stage in RISK_STAGES:
+                stats = _binary_metrics(predictions, calibration, horizon, 'failure', stage=stage)
+                report['risk_by_stage'][stage][h] = {name: stats[name] for name in FAILURE_EVENTS[3:]}
             valid = predictions['valid'][:, i]
             tip = predictions['tip_spread'][valid, i]
             shape = predictions['shape_spread'][valid, i]
@@ -844,10 +960,24 @@ def _scale_residual_on_validation(model, data, *, batch_size, device):
 
 
 def _train(model, training, validation, args, *, device):
-    from dh116.rl.cosserat_fgn import CosseratFGNLoss
+    from dh116.rl.cosserat_fgn import CosseratFGNLoss, perturb_routing_observation
 
-    loss_fn = CosseratFGNLoss(variant=model.variant)
+    risk_v2 = args.risk_v2
+    positive_weights = None
+    if risk_v2:
+        labels, known = training.future['failure_events'], training.future['failure_events_mask']
+        positive = ((labels > 0) & known).sum(axis=0)
+        negative = ((labels == 0) & known).sum(axis=0)
+        positive_weights = np.clip(np.sqrt(negative / np.maximum(positive, 1)), 1., 16.).astype(np.float32)
+        positive_weights[positive == 0] = 1.
+    loss_fn = CosseratFGNLoss(
+        variant=model.variant, risk_focal_gamma=args.risk_focal_gamma if risk_v2 else 0.,
+        risk_weight=args.risk_loss_weight if risk_v2 else 0.30, positive_weights=positive_weights,
+    ).to(device)
+    noise = torch.Generator(device=device).manual_seed(args.seed) if risk_v2 else None
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr, weight_decay=1e-4)
+    use_v2 = model.architecture == 'v2'
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.lr * 0.04) if use_v2 else None
     rng = np.random.default_rng(args.seed)
     val_origins = validation.indices(stride=args.val_stride)
     best_weights = None
@@ -856,6 +986,9 @@ def _train(model, training, validation, args, *, device):
     for epoch in range(args.epochs):
         started = perf_counter()
         origins = training.indices(stride=args.train_stride, offset=epoch % args.train_stride, enrich=True)
+        hard_origins = training.hard_origins(origins, model.horizon) if risk_v2 else np.empty(0, dtype=np.int64)
+        if len(hard_origins):
+            origins = np.concatenate((origins, np.repeat(hard_origins, 4)))
         rng.shuffle(origins)
         bootstrap = rng.random((len(training.stops), model.ensemble)) < 0.8
         missing = np.flatnonzero(~bootstrap.any(axis=1))
@@ -869,18 +1002,46 @@ def _train(model, training, validation, args, *, device):
                                                    action_chunk=action_chunk)
             mask = torch.as_tensor(bootstrap[training.episode_by_frame[ids]], device=device)
             optimizer.zero_grad(set_to_none=True)
-            loss = loss_fn(model(state, action), state, target, bootstrap_mask=mask)['total']
+            observation = state if noise is None else perturb_routing_observation(
+                state, generator=noise, clean_probability=.35 if use_v2 else None,
+            )
+            clean = model(state, action) if use_v2 and noise is not None and model.interactions else None
+            loss = loss_fn(model(observation, action), state, target, bootstrap_mask=mask,
+                           clean_prediction=clean)['total']
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             total += loss.detach() * len(ids)
 
-        score = _selection_score(_predict(model, validation, val_origins, batch_size=args.eval_batch_size,
-                                          device=device, heads=False))
+        epoch_lr = optimizer.param_groups[0]['lr']
+        if schedule is not None:
+            schedule.step()
+        val_prediction = _predict(
+            model, validation, val_origins, batch_size=args.eval_batch_size, device=device,
+            heads=risk_v2, noise_seed=args.seed + 1 if risk_v2 else None,
+        )
+        geometry_score = _selection_score(val_prediction)
+        if use_v2 and risk_v2:
+            clean_validation = _predict(model, validation, val_origins, batch_size=args.eval_batch_size,
+                                        device=device, heads=False)
+            geometry_score = 0.5 * (geometry_score + _selection_score(clean_validation))
+        phase_pr_auc = []
+        if risk_v2:
+            for stage in RISK_STAGES:
+                for i in (3, 4):
+                    keep = val_prediction['failure_events_mask'][:, -1, i] & (val_prediction['stages'] == stage)
+                    auc = _pr_auc(val_prediction['failure_events'][keep, -1, i] > 0,
+                                  val_prediction['failure_logits'][keep, -1, i])
+                    if auc is not None:
+                        phase_pr_auc.append(auc)
+        mean_pr_auc = float(np.mean(phase_pr_auc)) if phase_pr_auc else None
+        score = geometry_score if mean_pr_auc is None else geometry_score + 5. * (1. - mean_pr_auc)
         if not math.isfinite(score):
             raise RuntimeError('validation did not produce a finite geometry selection score')
-        row = dict(epoch=epoch + 1, training_origins=len(origins), training_loss=float(total) / len(origins),
-                   val_tip_plus_shape_rmse_mm=score, seconds=perf_counter() - started)
+        row = dict(epoch=epoch + 1, learning_rate=epoch_lr, training_origins=len(origins), training_loss=float(total) / len(origins),
+                   hard_origins=int(len(hard_origins)), hard_sampling_factor=5 if risk_v2 else 1,
+                   val_tip_plus_shape_rmse_mm=geometry_score, val_risk_macro_pr_auc=mean_pr_auc,
+                   val_selection_score=score, seconds=perf_counter() - started)
         history.append(row)
         print(json.dumps(dict(variant=model.variant, **row), allow_nan=False), flush=True)
         if score < best_score:
@@ -890,13 +1051,18 @@ def _train(model, training, validation, args, *, device):
             break
     model.load_state_dict(best_weights)
     return dict(history=history, best_epoch=best_epoch, best_validation_score_mm=best_score,
-                selection_metric='mean H1/H5/H10 of validation tip RMSE + centerline node-wise RMSE',
+                selection_metric=('noisy validation geometry RMSE in mm plus 5*(1−macro H10 phase PR-AUC) '
+                                  'when both classes exist' if risk_v2 else
+                                  'mean H1/H5/H10 of validation tip RMSE + centerline node-wise RMSE'),
                 selection_val_stride=args.val_stride, training_stride=args.train_stride,
                  action_conditioning=('alternating current action and recorded action prefixes'
                                       if model.action_chunk else 'current action only'),
                 training_sampling=('rotating per-episode stride, plus origins 1, 4 and 9 frames before rare '
                                    'topology, rollback, anchor slip, snag and palm onset labels'),
-                bootstrap='independent per-epoch episode inclusion for each of four heads (p=0.8)')
+                bootstrap='independent per-epoch episode inclusion for each of four heads (p=0.8)',
+                risk_v2=risk_v2, risk_focal_gamma=loss_fn.risk_focal_gamma,
+                risk_loss_weight=loss_fn.risk_weight,
+                failure_positive_weights=positive_weights.tolist() if risk_v2 else None)
 
 
 def _write_json(path, record):
@@ -909,9 +1075,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True, help='New directory for audit, metrics and checkpoints.')
-    parser.add_argument('--variant', choices=('all', *BASELINES), default='all')
+    parser.add_argument('--variant', choices=('all', 'risk_comparison', *BASELINES), default='all')
+    parser.add_argument('--risk-v2', action='store_true',
+                        help='Apply observation-only noise, focal risk supervision and 5x hard-row sampling.')
+    parser.add_argument('--risk-focal-gamma', type=float, default=2.0)
+    parser.add_argument('--risk-loss-weight', type=float, default=0.75)
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--position-model', choices=('cv_residual', 'r15_damped'), default='cv_residual')
+    parser.add_argument('--architecture', choices=('v1', 'v2'), default='v1')
     parser.add_argument('--action-chunk', action='store_true', help='Fit prefixes on training episodes only.')
     parser.add_argument('--warm-start-r15', type=Path, help='Copy matching R15 trunk/risk heads and fit zero-initialized residual.')
     parser.add_argument('--epochs', type=int, default=12)
@@ -930,10 +1101,13 @@ def main(argv=None):
 
     positive_sizes = (args.epochs, args.patience, args.batch_size, args.eval_batch_size,
                       args.train_stride, args.val_stride, args.threads)
-    if args.warm_start_r15 and (args.position_model != 'cv_residual' or args.variant not in MODEL_VARIANTS):
+    if args.warm_start_r15 and (args.architecture != 'v1' or args.position_model != 'cv_residual' or args.variant not in MODEL_VARIANTS):
         parser.error('--warm-start-r15 requires one explicit variant with cv_residual')
     if min(positive_sizes) <= 0 or not math.isfinite(args.lr) or args.lr <= 0.0 or args.seed < 0:
         parser.error('epochs, patience, sizes, strides, threads and learning rate must be positive; seed nonnegative')
+    if (not math.isfinite(args.risk_focal_gamma) or args.risk_focal_gamma < 0.0
+            or not math.isfinite(args.risk_loss_weight) or args.risk_loss_weight <= 0.0):
+        parser.error('risk focal gamma must be nonnegative and risk loss weight positive')
     if any(not math.isfinite(ei) or ei <= 0.0 for ei in args.exclude_train_ei):
         parser.error('--exclude-train-ei requires positive finite values')
     device = torch.device(args.device)
@@ -964,19 +1138,20 @@ def main(argv=None):
     if args.audit_only:
         return 0
 
-    matches = tuple(BASELINES) if args.variant == 'all' else (args.variant,)
+    matches = (tuple(BASELINES) if args.variant == 'all' else ('data', 'full') if args.variant == 'risk_comparison'
+               else (args.variant,))
     results = dict(
         schema=METRICS_SCHEMA, manifest_sha256=audit['manifest_sha256'], horizons=REPORT_HORIZONS,
         control_hz=CONTROL_HZ, device=str(device), torch_version=str(torch.__version__), seed=args.seed,
         excluded_train_ei=args.exclude_train_ei, training_source_sha256=source, variants={},
-        position_model=args.position_model, fit_action_chunks=args.action_chunk,
-        evaluation_action_conditioning='current action only',
+        position_model=args.position_model, fit_action_chunks=args.action_chunk, risk_v2=args.risk_v2,
+        architecture=args.architecture, evaluation_action_conditioning='current action only',
     )
     for variant in matches:
         clock = perf_counter()
         model, training = None, None
         kwargs = dict(hidden_dim=64, horizon=max(REPORT_HORIZONS), ensemble=4,
-                      position_model=args.position_model, action_chunk=args.action_chunk)
+                      position_model=args.position_model, action_chunk=args.action_chunk, architecture=args.architecture)
         if variant in MODEL_VARIANTS:
             from dh116.rl.cosserat_fgn import CosseratFGN
 
@@ -991,14 +1166,21 @@ def main(argv=None):
                 training['position_residual_validation_scales'] = scales
         validation = _predict(model, data['val'], data['val'].indices(), batch_size=args.eval_batch_size,
                               device=device)
-        calibration = _fit_calibration(validation, audit) if model is not None else None
+        noisy_validation = None
+        if args.risk_v2 and model is not None:
+            noisy_validation = _predict(
+                model, data['val'], data['val'].indices(), batch_size=args.eval_batch_size,
+                device=device, noise_seed=args.seed + 1,
+            )
+        calibration_rows = validation if noisy_validation is None else noisy_validation
+        calibration = _fit_calibration(calibration_rows, audit) if model is not None else None
         checkpoint_sha256 = None
         val_report = _report(validation, data['val'], audit['splits']['val'], calibration)
         if model is not None:
             torch.save(dict(
                 schema=CHECKPOINT_SCHEMA, variant=variant, model_kwargs=kwargs,
                 model_state_dict={k: v.cpu() for k, v in model.state_dict().items()},
-                calibration=calibration, manifest_sha256=audit['manifest_sha256'],
+                calibration=calibration, manifest_sha256=audit['manifest_sha256'], risk_v2=args.risk_v2,
                 excluded_train_ei=args.exclude_train_ei, training=training, training_source_sha256=source,
             ), args.output / f'{variant}.pt')
             checkpoint_sha256 = sha256((args.output / f'{variant}.pt').read_bytes()).hexdigest()
@@ -1011,6 +1193,17 @@ def main(argv=None):
             validation=val_report, test=_report(test, data['test'], audit['splits']['test'], calibration),
             seconds=perf_counter() - clock,
         )
+        if noisy_validation is not None:
+            results['variants'][variant]['validation_observation_noise'] = _report(
+                noisy_validation, data['val'], audit['splits']['val'], calibration,
+            )
+            noisy_test = _predict(
+                model, data['test'], data['test'].indices(), batch_size=args.eval_batch_size,
+                device=device, noise_seed=args.seed + 1,
+            )
+            results['variants'][variant]['test_observation_noise'] = _report(
+                noisy_test, data['test'], audit['splits']['test'], calibration,
+            )
         print(json.dumps(dict(variant=variant, test_geometry=results['variants'][variant]['test']['geometry'],
                               seconds=perf_counter() - clock), allow_nan=False), flush=True)
     for key in ('entrypoint', 'model'):

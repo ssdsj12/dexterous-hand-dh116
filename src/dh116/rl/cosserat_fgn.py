@@ -17,6 +17,71 @@ import torch.nn.functional as F
 _VARIANTS = ('full', 'data', 'no_material')
 
 
+def perturb_routing_observation(state: Mapping[str, Tensor], *, generator=None, clean_probability=None) -> dict[str, Tensor]:
+    """Apply bounded sensor noise to an input copy; keep native truth for guards and labels."""
+    x = state['nodes_xyz']
+    result = dict(state)
+    if clean_probability is not None and not 0. <= clean_probability <= 1.:
+        raise ValueError('clean probability must be between zero and one')
+
+    def uniform(shape, lower, upper):
+        return torch.rand(shape, device=x.device, dtype=x.dtype, generator=generator) * (upper - lower) + lower
+
+    def displacement(shape, minimum, maximum):
+        direction = F.normalize(torch.randn(shape, device=x.device, dtype=x.dtype, generator=generator), dim=-1)
+        lower = 0. if clean_probability is not None and minimum != maximum else minimum
+        return direction * uniform(shape[:-1] + (1,), lower, maximum)
+
+    noise = displacement(x.shape, 0.001, 0.0025)
+    noise[..., -1, :] = displacement(x.shape[:-2] + (3,), 0.002, 0.004)
+    result['nodes_xyz'] = x + noise
+    if 'fixtures' in state:
+        fixtures = state['fixtures']
+        active = fixtures[..., 6:7] > 0
+        axis = fixtures[..., 3:6]
+        cross = torch.linalg.cross(axis, displacement(axis.shape, 1., 1.))
+        theta = uniform(axis.shape[:-1] + (1,), 0. if clean_probability is not None else 0.01745329252, 0.03490658504)
+        perturbed = axis * theta.cos() + F.normalize(cross, dim=-1) * theta.sin()
+        position = fixtures[..., :3] + active * displacement(axis.shape, 0.0015, 0.0025)
+        result['fixtures'] = torch.cat((position, torch.where(active, F.normalize(perturbed, dim=-1), axis),
+                                        fixtures[..., 6:]), dim=-1)
+    if 'wrist_pos' in state:
+        shift = displacement(state['wrist_pos'].shape, 0.0005, 0.0015)
+        result['wrist_pos'] = state['wrist_pos'] + shift
+        if 'pad_poses' in state:
+            pads = state['pad_poses']
+            seen = pads[..., 3:].abs().sum(dim=-1, keepdim=True) > 0
+            result['pad_poses'] = torch.cat((pads[..., :3] + seen * shift[..., None, :], pads[..., 3:]), dim=-1)
+            if 'pad_contact_xyz' in state:
+                result['pad_contact_xyz'] = state['pad_contact_xyz'] + seen * shift[..., None, :]
+        if 'anchor_xyz' in state:
+            result['anchor_xyz'] = state['anchor_xyz'] + (state['anchor_s'][..., None] >= 0) * shift[..., 0, :]
+    if 'wrist_rot' in state:
+        original = state['wrist_rot']
+        axis = displacement(original.shape[:-1] + (3,), 1., 1.)
+        half_angle = uniform(original.shape[:-1] + (1,), 0.00174532925, 0.00436332313)
+        a, b = half_angle.cos(), axis * half_angle.sin()
+        w, v = original[..., :1], original[..., 1:]
+        result['wrist_rot'] = F.normalize(torch.cat((a * w - (b * v).sum(-1, keepdim=True),
+                                                      a * v + w * b + torch.linalg.cross(b, v)), dim=-1), dim=-1)
+    if 'active_q' in state:
+        q = state['active_q']
+        result['active_q'] = q + uniform(q.shape, -0.01, 0.01)
+    if 'material' in state:
+        material = state['material']
+        delta = uniform(material.shape[:-1] + (1,), 0.05, 0.10)
+        sign = torch.where(uniform(delta.shape, 0., 1.) < 0.5, -1., 1.)
+        result['material'] = torch.cat((material[..., :1], material[..., 1:2] * (1. + sign * delta),
+                                        material[..., 2:]), dim=-1)
+    if clean_probability is not None and clean_probability > 0.:
+        clean = uniform((len(x),), 0., 1.) < clean_probability
+        for key, value in result.items():
+            if value is not state[key]:
+                mask = clean.reshape((len(x),) + (1,) * (value.ndim - 1))
+                result[key] = torch.where(mask, state[key], value)
+    return result
+
+
 def _validate_variant(variant: str) -> None:
     if variant not in _VARIANTS:
         raise ValueError(f'unknown CosseratFGN variant {variant!r}; expected one of {_VARIANTS}')
@@ -167,9 +232,10 @@ class _InteractionEdges:
 class _MessageBlock(nn.Module):
     """A directed rod chain coupled to typed wrist, pad, and fixture nodes."""
 
-    def __init__(self, width: int, interactions: bool):
+    def __init__(self, width: int, interactions: bool, *, multiscale=False):
         super().__init__()
-        self.rod = nn.Linear(width * (5 if interactions else 3), width)
+        self.strides = (2, 4, 8, 16) if multiscale else ()
+        self.rod = nn.Linear(width * ((5 if interactions else 3) + len(self.strides)), width)
         if interactions:
             self.pad = nn.Linear(width * 3, width)
             self.wrist = nn.Linear(width * 2, width)
@@ -182,6 +248,10 @@ class _MessageBlock(nn.Module):
         previous = F.pad(rod[:, :-1], (0, 0, 1, 0))
         following = F.pad(rod[:, 1:], (0, 0, 0, 1))
         rod_inputs = [rod, previous, following]
+        for offset in self.strides:
+            shift = min(offset, rod.shape[1] - 1)
+            rod_inputs.append(0.5 * (F.pad(rod[:, :-shift], (0, 0, shift, 0))
+                                     + F.pad(rod[:, shift:], (0, 0, 0, shift))))
         if edges is not None:
             rod_inputs.extend((edges.pads_to_rod @ pad.flatten(1, 2), edges.fixtures_to_rod @ fixture))
             pad_neighbors = (edges.rod_to_pads @ rod).reshape_as(pad)
@@ -200,6 +270,12 @@ class _EncodedScene:
     fixture: Tensor
     scene: Tensor
     hand_to_rod: Tensor | None
+    pad: Tensor | None = None
+    pads_to_rod: Tensor | None = None
+    fixture_gap: Tensor | None = None
+    fixture_normal: Tensor | None = None
+    contact_influence: Tensor | None = None
+    contact_velocity: Tensor | None = None
 
 
 class CosseratFGN(nn.Module):
@@ -222,6 +298,7 @@ class CosseratFGN(nn.Module):
     def __init__(
         self, variant: str = 'full', hidden_dim: int = 64, horizon: int = 10, ensemble: int = 4,
         *, position_model: str = 'r15_damped', action_chunk: bool = False,
+        architecture: str = 'v1',
     ):
         super().__init__()
         _validate_variant(variant)
@@ -229,6 +306,9 @@ class CosseratFGN(nn.Module):
             raise ValueError('hidden width, prediction horizon, and ensemble size must be positive')
         if position_model not in ('r15_damped', 'cv_residual'):
             raise ValueError(f'unknown position model {position_model!r}')
+        if architecture not in ('v1', 'v2'):
+            raise ValueError(f'unknown routing architecture {architecture!r}')
+        self.architecture = architecture
         self.position_model = position_model
         self.action_chunk = bool(action_chunk)
         self.variant = variant
@@ -243,10 +323,32 @@ class CosseratFGN(nn.Module):
         self.wrist_encoder = nn.Linear(17, hidden_dim)
         self.pad_encoder = nn.Linear(17, hidden_dim)
         self.fixture_encoder = nn.Linear(19, hidden_dim)
-        self.blocks = nn.ModuleList(_MessageBlock(hidden_dim, self.interactions) for _ in range(3))
+        self.blocks = nn.ModuleList(
+            _MessageBlock(hidden_dim, self.interactions, multiscale=architecture == 'v2') for _ in range(3)
+        )
         self.scene_encoder = nn.Linear(6 * hidden_dim + 4 + 5 * self.interactions, hidden_dim)
         self.action_encoder = nn.Linear(24, hidden_dim)
         self.hand_action_encoder = nn.Linear(12, hidden_dim)
+        if architecture == 'v2':
+            width = 16
+            self.v2_denoise = nn.Linear(hidden_dim, 4)
+            nn.init.zeros_(self.v2_denoise.weight)
+            nn.init.zeros_(self.v2_denoise.bias)
+            with torch.no_grad():
+                self.v2_denoise.bias[3] = -3.
+            self.v2_rod = nn.Linear(hidden_dim, width)
+            self.v2_hand = nn.Linear(hidden_dim, width)
+            self.v2_digit = nn.Linear(1, width, bias=False)
+            self.v2_initial = nn.Parameter(torch.randn(ensemble, width) * 0.025)
+            self.v2_transition = nn.Parameter(torch.empty(ensemble, 2 * width + 1, width))
+            self.v2_geometry = nn.Parameter(torch.empty(ensemble, width, 4))
+            self.v2_outcome = nn.Parameter(torch.empty(ensemble, width, 7))
+            for member in range(ensemble):
+                nn.init.xavier_uniform_(self.v2_transition[member])
+                nn.init.normal_(self.v2_geometry[member], std=.04)
+                nn.init.xavier_uniform_(self.v2_outcome[member])
+            self.v2_contact = nn.Linear(width + hidden_dim, 4)
+            self.v2_topology = nn.Linear(width + hidden_dim, 3)
         # Separate affine weights per member and step, drawn in one batched matmul.
         self.rod_head = nn.Linear(hidden_dim, ensemble * horizon * 4)
         self.scene_head = nn.Linear(hidden_dim, ensemble * horizon * 7)
@@ -279,8 +381,9 @@ class CosseratFGN(nn.Module):
             self._side[None].expand(batch, -1, -1),
         ), dim=-1)))
         pads = state['pad_poses']
+        pad_centers = state.get('pad_contact_xyz', pads[..., :3]) if self.architecture == 'v2' else pads[..., :3]
         pad_seen = pads[..., 3:].abs().sum(dim=-1, keepdim=True) > 0.
-        pad_xyz = torch.where(pad_seen, pads[..., :3] - wrist_xyz[:, :, None], 0.)
+        pad_xyz = torch.where(pad_seen, pad_centers - wrist_xyz[:, :, None], 0.)
         loads = torch.cat((state['per_finger_n'], state['palm_n'][..., None]), dim=-1)
         pad = F.silu(self.pad_encoder(torch.cat((
             pad_xyz * 20., _canonical_rotation(pads[..., 3:]),
@@ -310,7 +413,7 @@ class CosseratFGN(nn.Module):
                 twist_features = nodes.new_zeros((batch, count, 3))
             rod_features.append(twist_features)
 
-            to_pad = nodes[:, :, None] - pads[..., :3].flatten(1, 2)[:, None]
+            to_pad = nodes[:, :, None] - pad_centers.flatten(1, 2)[:, None]
             pad_affinity = torch.exp(-to_pad.square().sum(dim=-1) / 0.035 ** 2)
             pad_affinity = pad_affinity.masked_fill(~pad_seen.flatten(1, 2).transpose(1, 2), 0.)
             pads_to_rod = _normalize_edges(pad_affinity)
@@ -338,9 +441,115 @@ class CosseratFGN(nn.Module):
         if self.interactions:
             scene_inputs.append(torch.log1p(material.clamp_min(0.) / self._material_scale))
         scene = F.silu(self.scene_encoder(torch.cat(scene_inputs, dim=-1)))
-        return _EncodedScene(rod, wrist, fixture, scene, hand_to_rod)
+        if self.architecture == 'v2' and self.interactions:
+            fixture_min, slot = gap.masked_fill(~fixture_seen.transpose(1, 2), torch.inf).min(-1, keepdim=True)
+            selected = normals.gather(2, slot[..., None].expand(-1, -1, -1, 3)).squeeze(2)
+            # Propagate a commanded boundary motion through the free cable tail
+            # using material distance, including nodes outside the contact graph.
+            contact = torch.softmax(-to_pad.square().sum(-1) / .018**2, dim=1)
+            strength = torch.where(pad_seen[..., 0], loads.clamp_min(0.), 0.)
+            contact = (contact.reshape(batch, count, 2, 6) * strength[:, None]).sum(-1)
+            contact = contact / contact.sum(dim=1, keepdim=True).clamp_min(1e-9)
+            station = state['rest_material_s']
+            station_mean = (contact.transpose(1, 2) @ station[..., None]).transpose(1, 2)
+            material_distance = station[..., None] - station_mean
+            load_per_hand = strength.sum(-1)
+            influence = torch.exp(-torch.square(material_distance / .18))
+            influence = influence * (load_per_hand / (.3 + load_per_hand))[:, None]
+            influence = influence / influence.sum(-1, keepdim=True).clamp_min(1.)
+            contact_velocity = contact.transpose(1, 2) @ vel
+            return _EncodedScene(rod, wrist, fixture, scene, hand_to_rod, pad, pads_to_rod, fixture_min,
+                                 selected, influence, contact_velocity)
+        return _EncodedScene(rod, wrist, fixture, scene, hand_to_rod, pad)
+
+    def _decode_v2(self, encoded: _EncodedScene, state: Mapping[str, Tensor], action: Tensor) -> dict[str, Tensor]:
+        commands = action[:, None].expand(-1, self.horizon, -1) if action.ndim == 2 else action
+        batch, steps = commands.shape[:2]
+        hand_actions = torch.cat((
+            commands[..., :12].reshape(batch, steps, 2, 6),
+            commands[..., 12:18].reshape(batch, steps, 2, 3),
+            commands[..., 18:24].reshape(batch, steps, 2, 3),
+        ), dim=-1)
+        fingers = hand_actions[..., :6]
+        digits = torch.cat((fingers[..., 1:6], fingers.mean(-1, keepdim=True)), dim=-1)
+        hand = F.silu(encoded.wrist[:, None] + self.hand_action_encoder(hand_actions))
+        pad = F.silu(self.v2_hand(hand)[..., None, :] + self.v2_hand(encoded.pad)[:, None]
+                     + self.v2_digit(digits[..., None]))
+        if encoded.pads_to_rod is None:
+            drive = pad.flatten(2, 3).mean(2, keepdim=True).expand(-1, -1, encoded.rod.shape[1], -1)
+            drive_xyz = commands.new_zeros((batch, steps, encoded.rod.shape[1], 3))
+        else:
+            drive = encoded.pads_to_rod[:, None] @ pad.flatten(2, 3)
+            from dh116.hand.kinematics import ROUTING_MOUNT_CONTRACT
+
+            drive = drive + .25 * (encoded.contact_influence[:, None] @ pad.mean(-2))
+            translation = ROUTING_MOUNT_CONTRACT['velocity_limit_m_s'] * hand_actions[..., 6:9]
+            velocity_delta = translation - encoded.contact_velocity[:, None]
+            drive_xyz = encoded.contact_influence[:, None] @ velocity_delta
+        nodes = state['nodes_xyz']
+        smoothing = torch.cat((
+            2. * nodes[:, 1:2] - nodes[:, 2:3] - nodes[:, :1],
+            .5 * (nodes[:, :-2] + nodes[:, 2:]) - nodes[:, 1:-1],
+            2. * nodes[:, -2:-1] - nodes[:, -3:-2] - nodes[:, -1:],
+        ), dim=1).clamp(-.008, .008)
+        correction = self.v2_denoise(encoded.rod)
+        base = nodes + smoothing * correction[..., 3:].sigmoid() + .003 * correction[..., :3].tanh()
+
+        # Put the ensemble axis first so each nonlinear transition is one batched GEMM.
+        latent = (self.v2_rod(encoded.rod)[None] + self.v2_initial[:, None, None]).tanh()
+        latent = latent.expand(-1, batch, -1, -1)
+        displacement = latent.new_zeros(latent.shape[:-1] + (3,))
+        vel = state['nodes_vel'][None]
+        frames, twists, scenes = [], [], []
+        for i in range(steps):
+            if encoded.fixture_gap is None:
+                local_gap = displacement[..., :1] * 0.
+            else:
+                movement = displacement + vel * ((i + 1) / 60.)
+                distance = encoded.fixture_gap[None] + (movement * encoded.fixture_normal[None]).sum(-1, keepdim=True)
+                local_gap = (distance * 20.).clamp(-1., 1.)
+            step_drive = drive[:, i][None].expand(self.ensemble, -1, -1, -1)
+            x = torch.cat((latent, step_drive, local_gap), dim=-1)
+            update = (x.flatten(1, 2) @ self.v2_transition).reshape_as(latent).tanh()
+            latent = torch.lerp(latent, update, .35)
+            step_geometry = (latent.flatten(1, 2) @ self.v2_geometry).reshape(*latent.shape[:-1], 4)
+            displacement = torch.add(displacement, step_geometry[..., :3], alpha=.00028)
+            displacement = torch.add(displacement, drive_xyz[:, i][None], alpha=.35 / 60.)
+            frames.append(torch.add(base[None] + displacement, vel, alpha=(i + 1) / 60.))
+            twists.append(.15 * step_geometry[..., 3].tanh())
+            scenes.append(latent.mean(2))
+        positions = torch.stack(frames, dim=2).transpose(0, 1)
+        twist = torch.stack(twists, dim=2).transpose(0, 1)
+        if self.interactions and 'material_twist' in state and 'material_twist_mask' in state:
+            twist = twist + torch.where(state['material_twist_mask'], state['material_twist'], 0.)[:, None, None]
+        pooled = torch.stack(scenes, dim=2)
+        outcome = (pooled.flatten(1, 2) @ self.v2_outcome).reshape(self.ensemble, batch, steps, 7).transpose(0, 1)
+        global_state = pooled.transpose(0, 1)
+        contact = self.v2_contact(torch.cat((
+            global_state[..., None, :].expand(-1, -1, -1, 2, -1),
+            hand[:, None].expand(-1, self.ensemble, -1, -1, -1),
+        ), dim=-1))
+        fixture = encoded.fixture[:, None, None, 1:, :].expand(batch, self.ensemble, steps, -1, -1)
+        topology = self.v2_topology(torch.cat((
+            global_state[..., None, :].expand(-1, -1, -1, 5, -1), fixture,
+        ), dim=-1))
+        active = state['fixtures'][:, None, None, 1:, 6] >= 0.
+        anchor = .012 * outcome[..., 0]
+        exposure = .04 * F.softplus(outcome[..., 1] - 2.)
+        tangents, _ = _rod_tangents(positions)
+        return dict(
+            positions=positions, tangents=tangents, anchor_drift=anchor, exposure=exposure,
+            twist=twist, contact_logits=contact,
+            topology_logits=topology[..., 0].masked_fill(~active, -20.),
+            topology_direction_logits=topology[..., 1:].masked_fill(~active[..., None], 0.),
+            failure_logits=outcome[..., 2:], position_std=_ensemble_spread(positions),
+            anchor_std=_ensemble_spread(anchor), exposure_std=_ensemble_spread(exposure),
+            base_positions=base,
+        )
 
     def _decode(self, encoded: _EncodedScene, state: Mapping[str, Tensor], action: Tensor) -> dict[str, Tensor]:
+        if self.architecture == 'v2':
+            return self._decode_v2(encoded, state, action)
         batch = action.shape[0]
         members, trained_steps = self.ensemble, self.horizon
         steps = action.shape[1] if action.ndim == 3 else trained_steps
@@ -519,10 +728,14 @@ class CosseratFGNLoss(nn.Module):
         'anchor_constraint': 0.08, 'pad_constraint': 0.08,
     }
 
-    def __init__(self, variant: str = 'full'):
+    def __init__(self, variant: str = 'full', *, risk_focal_gamma: float = 0.,
+                 risk_weight: float = 0.30, positive_weights=None):
         super().__init__()
         _validate_variant(variant)
         self.variant = variant
+        self.risk_focal_gamma = float(risk_focal_gamma)
+        self.risk_weight = float(risk_weight)
+        self.register_buffer('positive_weights', None if positive_weights is None else torch.as_tensor(positive_weights))
 
     def _supervised(
         self, prediction: Mapping[str, Tensor], target: Mapping[str, Tensor], frames: Tensor,
@@ -582,6 +795,11 @@ class CosseratFGNLoss(nn.Module):
                 labeled = _target_mask(target, key, labels) & (labels >= 0.) & (labels <= 1.)
                 safe = torch.where(labeled, labels, 0.).to(logits.dtype).unsqueeze(1).expand_as(logits)
                 bce = F.binary_cross_entropy_with_logits(logits, safe, reduction='none')
+                if metric == 'failure':
+                    if self.risk_focal_gamma:
+                        bce = bce * (-torch.expm1(-bce)).pow(self.risk_focal_gamma)
+                    if self.positive_weights is not None:
+                        bce = bce * torch.where(safe > 0., self.positive_weights.to(logits), 1.)
                 losses[metric] = _masked_mean(bce, _apply_frame_mask(labeled, frames))
 
         if self.variant != 'data' and 'twist' in target and 'twist_mask' in target:
@@ -613,6 +831,12 @@ class CosseratFGNLoss(nn.Module):
         if 'positions' in target:
             known = _target_mask(target, 'positions', target['positions']).all(dim=-1)
             observed = torch.where(known[..., None], target['positions'], 0.)[:, None]
+            if 'base_positions' in prediction:
+                # Use measured strain under load as the reference for the stable clean forecast.
+                measured_length = observed.diff(dim=-2).norm(dim=-1)
+                valid_edge = known[..., 1:] & known[..., :-1]
+                strain_error = (length - measured_length) / (0.05 * rest)
+                losses['stretch'] = _masked_mean(_huber(strain_error), _apply_frame_mask(valid_edge, frames))
             center_spacing = 0.5 * (rest[..., 1:] + rest[..., :-1])
             curvature = _curvature_3d(segment, center_spacing)
             measured_curvature = _curvature_3d(observed.diff(dim=-2), center_spacing)
@@ -647,6 +871,13 @@ class CosseratFGNLoss(nn.Module):
         surfaces = fixture_signed_distance(torch.cat((positions, midpoints), dim=-2), state['fixtures'])
         radius = material[:, None, None, 0].clamp_min(0.)
         overlap = (radius[..., None, None] - surfaces).clamp_min(0.).amax(dim=-1)
+        if 'base_positions' in prediction and 'positions' in target:
+            # The native labels include real loaded contacts. Penalize excess overlap.
+            truth = target['positions']
+            truth_mid = .5 * (truth[..., 1:, :] + truth[..., :-1, :])
+            truth_sd = fixture_signed_distance(torch.cat((truth, truth_mid), dim=-2), state['fixtures'])
+            measured_overlap = (radius[..., None, None] - truth_sd[:, None]).clamp_min(0.).amax(-1)
+            overlap = (overlap - measured_overlap).clamp_min(0.)
         losses['fixture'] = _masked_mean(_huber(overlap / 0.003), frames[..., None])
 
         if 'anchor_xyz' in target:
@@ -677,6 +908,7 @@ class CosseratFGNLoss(nn.Module):
     def forward(
         self, prediction: Mapping[str, Tensor], state: Mapping[str, Tensor],
         target: Mapping[str, Tensor], bootstrap_mask: Tensor | None = None,
+        *, clean_prediction: Mapping[str, Tensor] | None = None,
     ) -> dict[str, Tensor]:
         reference = prediction['positions']
         batch, ensemble, horizon = reference.shape[:3]
@@ -690,6 +922,20 @@ class CosseratFGNLoss(nn.Module):
                 raise ValueError('bootstrap mask must be [B,K]')
             frames = frames & bootstrap_mask.bool()[..., None]
 
-        weights = self._SUPERVISED_WEIGHTS | self._PHYSICS_WEIGHTS
-        terms = self._supervised(prediction, target, frames) | self._physical(prediction, state, target, frames)
-        return {'total': sum(terms[key] * weight for key, weight in weights.items()), **terms}
+        weights = self._SUPERVISED_WEIGHTS | self._PHYSICS_WEIGHTS | {'failure': self.risk_weight}
+        physics = prediction if clean_prediction is None else clean_prediction
+        terms = self._supervised(prediction, target, frames) | self._physical(physics, state, target, frames)
+        total = sum(terms[key] * weight for key, weight in weights.items())
+        if 'base_positions' in prediction:
+            denoise = _huber((prediction['base_positions'] - state['nodes_xyz']) / .002).mean()
+            terms['denoise'] = denoise
+            total = total + .15 * denoise
+            if 'positions' in target:
+                measured = target['positions'][:, 0, -1]
+                mask = _target_mask(target, 'positions', target['positions'])[:, 0, -1]
+                known = frames[:, :, 0, None] & mask[:, None]
+                residual = reference[:, :, 0, -1] - torch.where(mask, measured, 0.)[:, None]
+                tip_loss = _masked_mean(_huber(residual / .002), known)
+                terms['h1_tip'] = tip_loss
+                total = total + .30 * tip_loss
+        return {'total': total, **terms}

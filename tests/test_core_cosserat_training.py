@@ -170,3 +170,45 @@ def test_residual_validation_can_recover_exact_constant_velocity():
     bias = model.rod_head.bias.reshape(model.ensemble, model.horizon, 4)
     assert torch.count_nonzero(bias[..., :3]) == 0
     torch.testing.assert_close(bias[..., 3], torch.full_like(bias[..., 3], 0.2))
+
+
+
+def test_r18_rim_labels_mark_future_onset_without_spilling_into_another_episode():
+    from scripts.train_cosserat_fgn import RoutingWindows, _pr_auc, prepare_episode
+
+    meta, capture, fixtures = _capture(0.)
+    capture['nodes_xyz'][:, -1] = np.array([0.0, -0.007, 0.012])
+    for row in capture['fixtures']:
+        row['fixture_loads_n'] = {'bore_0': 1.15}
+        row['crossing_events'] = []
+    clean = _capture(0.)
+    windows = RoutingWindows([prepare_episode(meta, capture, fixtures), prepare_episode(*clean)])
+    assert windows.future['failure_events'][:4, 4].tolist() == [0., 0., 0., 1.]
+    assert windows.hard_origins(np.array([0, 2, 3, 4]), 4).tolist() == [0, 2]
+    _, _, target = windows.batch([0, 4], horizon=4, device='cpu')
+    assert target['failure_events'][0, :3, 4].tolist() == [0., 0., 1.]
+    assert not target['failure_events'][1, :, 4].any()
+    assert _pr_auc(np.array([False, True]), np.array([0.5, 0.5])) == 0.5
+
+
+
+def test_fgn_micro_board_recovers_captured_profile_and_real_peg_extent():
+    import pytest
+
+    from dh116.env.routing import preset_routing_boards, random_routing_micro_board
+    from scripts.train_cosserat_fgn import _recorded_routing_board
+
+    presets = preset_routing_boards()
+    for profile in ('tabletop_v2', 'legacy'):
+        board = random_routing_micro_board(18002, fixture_count=2, angle_profile=profile)
+        bore, peg = board.bores[0].bore, board.pegs[0]
+        row = {
+            'poses': {'bore_0': [bore.center_m, None], 'peg_0': [peg.center_m, None]},
+            'axes': {'bore_0': bore.frame[:, 1]},
+        }
+        answer = _recorded_routing_board('one_peg_one_bore@micro-2-18002', row, presets)
+        np.testing.assert_allclose(answer.bores[0].bore.frame, bore.frame)
+        assert answer.pegs[0].half_length_m == pytest.approx(0.15357494)
+        row['poses']['peg_0'][0] = np.asarray(peg.center_m) + [0.002, 0., 0.]
+        with pytest.raises(ValueError, match='does not match routing micro-board'):
+            _recorded_routing_board('one_peg_one_bore@micro-2-18002', row, presets)

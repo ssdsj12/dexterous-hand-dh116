@@ -564,3 +564,73 @@ def test_bore_swept_time_detects_interior_collision_between_sdk_frames():
     assert 0.00015 < swept['sampled_max_penetration_m'] <= 0.007 + 1e-15
     # The segment passes through the solid shell at the half-thickness plane.
     assert swept['max_penetration_upper_bound_m'] == pytest.approx(0.007, abs=1e-9)
+
+
+def test_threshold_only_bore_sweep_keeps_conservative_boundary(monkeypatch):
+    from dh116.physics import bore
+
+    spec = bore.BoreSpec(center_m=(0.0, 0.0, 0.0))
+    limit = 0.00015
+    nodes = np.array([[0.0031499, -0.130, 0.0], [0.0031499, 0.120, 0.0]])
+
+    real_sdf = bore.axisymmetric_bushing_signed_distance
+    calls = []
+
+    def capture(points, profile):
+        calls.append(len(points))
+        return real_sdf(points, profile)
+
+    monkeypatch.setattr(bore, 'axisymmetric_bushing_signed_distance', capture)
+    unresolved = nodes.copy()
+    unresolved[:, 0] = 0.00315
+    violating = np.array([[0.003, -0.004, 0.0], [0.0045, 0.004, 0.0]])
+    axial_shift = np.array([[0.0, -0.01, 0.0], [0.0, 0.005, 0.0]])
+    cases = (
+        ('clear', nodes, nodes + axial_shift),
+        ('unresolved', unresolved, unresolved + axial_shift),
+        ('violation', violating, violating.copy()),
+    )
+    for case, current, previous in cases:
+        calls.clear()
+        full = bore.certify_bore_sweep(current, spec, previous_nodes_world=previous)
+        full_calls = len(calls)
+        calls.clear()
+        fast = bore.certify_bore_sweep(current, spec, previous_nodes_world=previous, threshold_only=True)
+        upper = fast['max_penetration_upper_bound_m']
+        assert (upper <= limit) == (full['max_penetration_upper_bound_m'] <= limit)
+        assert fast['sampled_max_penetration_m'] <= upper
+        if case == 'clear':
+            assert not calls and full_calls > 0
+        elif case == 'unresolved':
+            assert fast['sampled_max_penetration_m'] <= limit < upper
+        else:
+            assert fast['sampled_max_penetration_m'] > limit and len(calls) < full_calls
+
+
+def test_bore_candidate_ensemble_preserves_each_members_proof():
+    from dh116.physics.bore import BoreSpec, certify_bore_ensemble_clear, certify_bore_sweep
+
+    limit = 0.00015
+    for axis in ((0.0, 1.0, 0.0), (1.0, -1.0, 2.0)):
+        bore = BoreSpec(center_m=(0.0, 0.0, 0.0), axis_xyz=axis)
+        local = np.array([[0.0031499, -0.130, 0.0], [0.0031499, 0.120, 0.0]])
+        previous = (local + [[0.0, -0.01, 0.0], [0.0, 0.005, 0.0]]) @ bore.frame.T
+        for radius in (0.0031499, 0.00315, 0.003155):
+            for member in range(4):
+                predictions = np.broadcast_to(local, (4, *local.shape)).copy()
+                predictions[member, :, 0] = radius
+                predictions = predictions @ bore.frame.T
+                upper = [
+                    certify_bore_sweep(nodes, bore, previous_nodes_world=previous)
+                    ['max_penetration_upper_bound_m']
+                    for nodes in predictions
+                ]
+                assert certify_bore_ensemble_clear(previous, predictions, bore, 0.005) == all(
+                    value <= limit for value in upper
+                )
+                if axis == (0.0, 1.0, 0.0) and radius == 0.00315:
+                    assert upper[member] > limit
+                    unresolved = certify_bore_sweep(
+                        predictions[member], bore, previous_nodes_world=previous,
+                    )
+                    assert unresolved['sampled_max_penetration_m'] <= limit

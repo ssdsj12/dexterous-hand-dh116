@@ -1,6 +1,7 @@
 """Calibrated stereo measurements for the routing task."""
 
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import dataclass, replace
 from itertools import product
 
 import cv2
@@ -20,6 +21,9 @@ BORE_MARKER_COLORS = (
     (0.95, 0.06, 0.95),
     (0.06, 0.95, 0.95),
 )
+BORE_EXIT_MARKER_COLOR = (0.96, 0.04, 0.04)
+PEG_MARKER_COLOR = (0.95, 0.95, 0.05)
+PEG_MARKER_HEIGHT_M = 0.026
 BORE_MARKER_RADIUS_M = 0.019
 _MARKER_OFFSETS = np.array([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]])
 
@@ -29,6 +33,18 @@ def bore_marker_centers(bore: BoreSpec, *, radius_m: float = BORE_MARKER_RADIUS_
     across, forward, up = bore.frame.T
     entry = np.asarray(bore.center_m) - 0.5 * bore.axial_thickness_m * forward
     return entry + radius_m * (_MARKER_OFFSETS @ np.stack((across, up)))
+
+
+def bore_exit_marker_center(bore: BoreSpec) -> np.ndarray:
+    across, forward, up = bore.frame.T
+    return np.asarray(bore.center_m) + 0.5 * bore.axial_thickness_m * forward + 0.017 * (across + up)
+
+
+def peg_marker_centers(peg) -> np.ndarray:
+    return np.asarray(peg.center_m) + np.array([
+        [-peg.half_length_m, 0., PEG_MARKER_HEIGHT_M],
+        [peg.half_length_m, 0., PEG_MARKER_HEIGHT_M],
+    ])
 
 
 @dataclass(frozen=True)
@@ -46,6 +62,9 @@ class BoreFitPrior:
         (0., 1., 0.), (0., 0., 1.),
     )
 
+    marker_search_half_extent_m: tuple[float, float, float] | None = None
+    measure_thickness: bool = False
+
     def __post_init__(self):
         origin = np.asarray(self.grid_origin_m, dtype=float)
         axes = np.asarray(self.grid_axes_xyz, dtype=float)
@@ -61,6 +80,10 @@ class BoreFitPrior:
             or np.linalg.norm(np.cross(normal, hint)) < 1e-9
         ):
             raise ValueError('invalid routing bore fit prior')
+        if self.marker_search_half_extent_m is not None:
+            extent = np.asarray(self.marker_search_half_extent_m, dtype=float)
+            if extent.shape != (3,) or not np.isfinite(extent).all() or np.any(extent <= 0):
+                raise ValueError('invalid XYZ marker search half extent')
 
 
 @dataclass(frozen=True)
@@ -79,6 +102,9 @@ class RoutingWireEstimate:
     fov_clipped: bool
     reason: str
     matched_fraction: float
+    tip_source: str = 'measured'
+    tip_confidence: float | None = None
+    tip_rejection: str | None = None
 
     def as_dict(self):
         return dict(
@@ -89,6 +115,10 @@ class RoutingWireEstimate:
             valid=self.valid, tip_valid=self.tip_valid, confidence=self.confidence,
             occluded=self.occluded, fov_clipped=self.fov_clipped, reason=self.reason,
             matched_fraction=self.matched_fraction,
+            tip_source=self.tip_source if self.tip_valid else 'unavailable',
+            tip_confidence=(self.confidence if self.tip_confidence is None else self.tip_confidence)
+            if self.tip_valid else 0.,
+            tip_rejection=self.tip_rejection,
             source='bilateral_orange_silhouette_epipolar_matching',
         )
 
@@ -109,6 +139,10 @@ class RoutingBoreEstimate:
     reason: str = 'markers_not_observed'
     fov_clipped: bool = False
     occluded: bool = False
+    source: str = 'bilateral_colored_bore_face_marker_reprojection'
+    temporal_samples: int = 0
+    validation: str = 'raw'
+    axial_thickness_m: float | None = None
 
     def as_dict(self):
         return dict(
@@ -116,11 +150,35 @@ class RoutingBoreEstimate:
             center_m=None if self.center_m is None else self.center_m.tolist(),
             axis_xyz=None if self.axis_xyz is None else self.axis_xyz.tolist(),
             entry_m=None if self.entry_m is None else self.entry_m.tolist(),
+            axial_thickness_m=self.axial_thickness_m,
             valid=self.valid, confidence=self.confidence, grid_cell=self.grid_cell,
             grid_residual_m=self.grid_residual_m, reprojection_rms_px=self.reprojection_rms_px,
             reason=self.reason, fov_clipped=self.fov_clipped, occluded=self.occluded,
-            source='bilateral_colored_bore_face_marker_reprojection',
+            source=self.source, temporal_samples=self.temporal_samples, validation=self.validation,
         )
+
+
+@dataclass(frozen=True)
+class RoutingPegEstimate:
+    endpoints_m: np.ndarray | None = None
+    axis_xyz: np.ndarray | None = None
+    valid: bool = False
+    temporal_samples: int = 0
+    reason: str = 'peg_markers_not_observed'
+
+    @property
+    def center_m(self):
+        return None if self.endpoints_m is None else self.endpoints_m.mean(axis=0)
+
+    @property
+    def length_m(self):
+        return None if self.endpoints_m is None else float(np.linalg.norm(self.endpoints_m[1] - self.endpoints_m[0]))
+
+    def as_dict(self):
+        return dict(valid=self.valid, reason=self.reason, temporal_samples=self.temporal_samples,
+                    center_m=None if self.center_m is None else self.center_m.tolist(),
+                    endpoints_m=None if self.endpoints_m is None else self.endpoints_m.tolist(),
+                    axis_xyz=None if self.axis_xyz is None else self.axis_xyz.tolist(), length_m=self.length_m)
 
 
 @dataclass(frozen=True)
@@ -128,10 +186,12 @@ class RoutingStereoEstimate:
     wire: RoutingWireEstimate
     bores: tuple[RoutingBoreEstimate, ...]
     calibration_sha256: str
+    peg: RoutingPegEstimate | None = None
 
     def as_dict(self):
         return dict(wire=self.wire.as_dict(), bores=[bore.as_dict() for bore in self.bores],
-                    calibration_sha256=self.calibration_sha256)
+                    calibration_sha256=self.calibration_sha256,
+                    peg=None if self.peg is None else self.peg.as_dict())
 
 
 class _RectifiedPair:
@@ -228,6 +288,61 @@ def _marker_pixels(image, supported):
     return np.asarray(points), clipped, 'observed'
 
 
+def _colored_tag_pixels(image, valid, *, yellow, count):
+    r, g, b = np.moveaxis(image, -1, 0)
+    score = np.minimum(r, g) - b if yellow else r - np.maximum(g, b)
+    mask = (score > 0.23) & valid
+    mask &= (np.abs(r - g) < 0.18) if yellow else (g < 0.42)
+    (x0, y0), _, stats = _components(mask)
+    ids = [i for i, (_, _, w, h, area) in enumerate(stats) if i and 2 <= area <= 220 and max(w, h) <= 20]
+    if len(ids) != count:
+        return None
+    points = []
+    for i in ids:
+        x, y, w, h, _ = stats[i]
+        x, y = x + x0, y + y0
+        x0_patch, y0_patch = max(x - 1, 0), max(y - 1, 0)
+        roi = np.s_[y0_patch:y + h + 1, x0_patch:x + w + 1]
+        weights = np.maximum(score[roi] - 0.07, 0.) * valid[roi]
+        rr, cc = np.indices(weights.shape)
+        points.append((x0_patch + .5 + np.average(cc, weights=weights),
+                       y0_patch + .5 + np.average(rr, weights=weights)))
+    return np.asarray(points)
+
+
+def _triangulate_tags(images, masks, pair, near_m, far_m, *, yellow, count):
+    points = [_colored_tag_pixels(image, valid, yellow=yellow, count=count)
+              for image, valid in zip(images, masks, strict=True)]
+    if any(p is None for p in points):
+        return None, None
+    left, right = points
+    matches = []
+    orders = [right] if count == 1 else [right, right[::-1]]
+    for match in orders:
+        disparity = left[:, 0] - match[:, 0]
+        vertical = np.abs(left[:, 1] - match[:, 1])
+        if (np.any(vertical > 1.8) or np.any(disparity < pair.focal_baseline / far_m)
+                or np.any(disparity > pair.focal_baseline / near_m)):
+            continue
+        xyz = pair.triangulate(left, match)
+        if pair.in_workspace(xyz).all():
+            matches.append((float(np.square(vertical).sum()), xyz, np.stack((left, match))))
+    return min(matches, key=lambda row: row[0])[1:] if matches else (None, None)
+
+
+def _fit_peg(images, masks, pair, near_m, far_m):
+    endpoints, _ = _triangulate_tags(images, masks, pair, near_m, far_m, yellow=True, count=2)
+    if endpoints is None:
+        return RoutingPegEstimate()
+    endpoints = endpoints[np.argsort(endpoints[:, 0])]
+    direction = endpoints[1] - endpoints[0]
+    length = np.linalg.norm(direction)
+    if not .05 <= length <= .155 or direction[0] < .9 * length:
+        return RoutingPegEstimate(reason='peg_marker_geometry_inconsistent')
+    endpoints[:, 2] -= PEG_MARKER_HEIGHT_M
+    return RoutingPegEstimate(endpoints, direction / length, True, reason='ok')
+
+
 def _fit_bore(images, masks, pair, prior, near_m, far_m):
     observed = [_marker_pixels(image, mask) for image, mask in zip(images, masks)]
     clipped = any(row[1] for row in observed)
@@ -282,7 +397,26 @@ def _fit_bore(images, masks, pair, prior, near_m, far_m):
                                    reprojection_rms_px=reprojection)
 
     entry = fit.x[:3]
-    center = entry + 0.5 * prior.axial_thickness_m * axis
+    thickness = prior.axial_thickness_m
+    if prior.measure_thickness:
+        exit_tag, exit_pixels = _triangulate_tags(images, masks, pair, near_m, far_m, yellow=False, count=1)
+        if exit_tag is None:
+            return RoutingBoreEstimate(prior.slot, reason='exit_tag_not_observed', occluded=True)
+        across = normal - (normal @ axis) * axis
+        across /= np.linalg.norm(across)
+        up = np.cross(across, axis)
+        exit_origin = entry + .017 * (across + up)
+        projection = pair.project(np.stack((exit_origin, exit_origin + .008 * axis)))
+        origin_px, span_px = projection[:, 0], projection[:, 1] - projection[:, 0]
+        span_norm = np.square(span_px).sum()
+        if span_norm < .25:
+            thickness = float((exit_tag[0] - exit_origin) @ axis)
+        else:
+            thickness = .008 * float(np.sum(span_px * (exit_pixels[:, 0] - origin_px)) / span_norm)
+        exit_residual = pair.project((exit_origin + thickness * axis)[None]) - exit_pixels
+        if not .001 <= thickness <= .017 or np.linalg.norm(exit_residual) > 2.5:
+            return RoutingBoreEstimate(prior.slot, reason='exit_tag_geometry_inconsistent')
+    center = entry + 0.5 * thickness * axis
     if not pair.in_workspace(center[None])[0]:
         return RoutingBoreEstimate(prior.slot, reason='bore_outside_work_volume')
     grid_m = np.asarray(prior.grid_axes_xyz) @ (center - prior.grid_origin_m)
@@ -296,6 +430,7 @@ def _fit_bore(images, masks, pair, prior, near_m, far_m):
         confidence=confidence, grid_cell=tuple(map(int, cell)) if grid_clear else None,
         grid_residual_m=float(np.linalg.norm(offsets)), reprojection_rms_px=reprojection,
         reason='ok' if grid_clear else 'ambiguous_grid_cell',
+        axial_thickness_m=thickness if prior.measure_thickness else None,
     )
 
 
@@ -489,7 +624,7 @@ class RoutedStereoEstimator:
     def __init__(
         self, calibration: StereoCalibration, *, near_m: float = 0.45, far_m: float = 2.5,
         wire_radius_m: float = 0.005, bore_priors: tuple[BoreFitPrior, ...] = (),
-        workspace_bounds_m=None,
+        workspace_bounds_m=None, observe_compact_peg=False, peg_workspace_bounds_m=None,
     ):
         if not isinstance(calibration, StereoCalibration):
             raise TypeError('StereoCalibration required')
@@ -502,12 +637,20 @@ class RoutedStereoEstimator:
         self.far_m = far_m
         self.wire_radius_m = wire_radius_m
         self.bore_priors = tuple(bore_priors)
+        self.observe_compact_peg = observe_compact_peg
+        self.peg_workspace_bounds = None if peg_workspace_bounds_m is None else np.asarray(peg_workspace_bounds_m, dtype=float)
+        if self.peg_workspace_bounds is not None:
+            bounds = self.peg_workspace_bounds
+            if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or (bounds[0] >= bounds[1]).any():
+                raise ValueError('ordered finite XYZ peg search bounds required')
+        self._peg_masks = None
         self.workspace_bounds = None
         if workspace_bounds_m is not None:
             workspace = np.array(workspace_bounds_m, dtype=np.float64, copy=True)
             if workspace.shape != (2, 3) or not np.isfinite(workspace).all() or np.any(workspace[1] <= workspace[0]):
                 raise ValueError('ordered finite XYZ routing work volume required')
             self.workspace_bounds = workspace
+        self._bore_masks = {}
         self._workspace_masks = None
         self._workspace_calibration_sha256 = None
 
@@ -524,6 +667,16 @@ class RoutedStereoEstimator:
         calibration_sha = calibration.sha256
         if self._workspace_calibration_sha256 != calibration_sha:
             self._workspace_masks = pair.workspace_masks(calibration.height, calibration.width)
+            self._bore_masks.clear()
+            if self.peg_workspace_bounds is not None:
+                peg_pair = _RectifiedPair(calibration, self.peg_workspace_bounds)
+                self._peg_masks = peg_pair.workspace_masks(calibration.height, calibration.width)
+            for prior in self.bore_priors:
+                if prior.marker_search_half_extent_m is not None:
+                    center = np.asarray(prior.grid_origin_m)
+                    extent = np.asarray(prior.marker_search_half_extent_m)
+                    marker_pair = _RectifiedPair(calibration, (center - extent, center + extent))
+                    self._bore_masks[prior.slot] = marker_pair.workspace_masks(calibration.height, calibration.width)
             self._workspace_calibration_sha256 = calibration_sha
         if self._workspace_masks is not None:
             supported = [mask & workspace[None] for mask, workspace in zip(supported, self._workspace_masks, strict=True)]
@@ -534,12 +687,189 @@ class RoutedStereoEstimator:
             estimate = _fit_wire(
                 (left_mask, right_mask), valid, pair, self.near_m, self.far_m, self.wire_radius_m,
             )
-            bores = tuple(
-                _fit_bore(views, valid, pair, prior, self.near_m, self.far_m)
-                for prior in self.bore_priors
-            )
-            results.append(RoutingStereoEstimate(estimate, bores, calibration_sha))
+            bores = []
+            for prior in self.bore_priors:
+                marker_masks = self._bore_masks.get(prior.slot)
+                marker_valid = valid if marker_masks is None else [
+                    mask & marker_mask for mask, marker_mask in zip(valid, marker_masks, strict=True)
+                ]
+                bores.append(_fit_bore(views, marker_valid, pair, prior, self.near_m, self.far_m))
+            peg = None
+            if self.observe_compact_peg:
+                peg_masks = valid if self._peg_masks is None else [
+                    mask & workspace for mask, workspace in zip(valid, self._peg_masks, strict=True)
+                ]
+                peg_pair = pair if self.peg_workspace_bounds is None else _RectifiedPair(calibration, self.peg_workspace_bounds)
+                peg = _fit_peg(views, peg_masks, peg_pair, self.near_m, self.far_m)
+            results.append(RoutingStereoEstimate(estimate, tuple(bores), calibration_sha, peg))
         return tuple(results)
+
+
+class RoutingStereoTemporalFilter:
+    """Fuse optical observations within one lane and reset on a new trial or calibration."""
+
+    def __init__(self, bore_priors: tuple[BoreFitPrior, ...], *, wire_length_m: float | None = None):
+        if wire_length_m is not None and (not np.isfinite(wire_length_m) or wire_length_m <= 0):
+            raise ValueError('routing stereo requires a positive finite cable length')
+        self.wire_length_m = wire_length_m
+        self.priors = {prior.slot: prior for prior in bore_priors}
+        self.stream = None
+
+    def update(self, observation: RoutingStereoEstimate, *, timestamp_s: float, trial: int) -> RoutingStereoEstimate:
+        if not np.isfinite(timestamp_s) or timestamp_s < 0:
+            raise ValueError('routing stereo requires a finite nonnegative timestamp')
+        stream = (trial, observation.calibration_sha256)
+        if stream != self.stream:
+            self.stream = stream
+            self.time_s = -np.inf
+            self.bore_samples = {slot: deque(maxlen=10) for slot in self.priors}
+            self.bore_locks = {}
+            self.bore_conflicts = Counter()
+            self.peg_samples = deque(maxlen=10)
+            self.peg_lock = None
+            self.peg_conflicts = 0
+            self.tip = None
+        if timestamp_s <= self.time_s:
+            raise ValueError('routing stereo timestamps must advance within a trial')
+        self.time_s = timestamp_s
+        return replace(observation, wire=self._wire(observation.wire),
+                       bores=tuple(map(self._bore, observation.bores)), peg=self._peg(observation.peg))
+
+    def _peg(self, estimate):
+        if estimate is None:
+            return None
+        if self.peg_lock is not None:
+            if estimate.valid:
+                agrees = np.max(np.linalg.norm(estimate.endpoints_m - self.peg_lock.endpoints_m, axis=1)) <= .012
+                self.peg_conflicts = 0 if agrees else self.peg_conflicts + 1
+            if self.peg_conflicts >= 3:
+                return replace(self.peg_lock, valid=False, reason='static_peg_conflict')
+            return self.peg_lock
+        if not estimate.valid:
+            return estimate
+        self.peg_samples.append(estimate.endpoints_m)
+        if len(self.peg_samples) < self.peg_samples.maxlen:
+            return estimate
+        endpoints = np.stack(self.peg_samples)
+        median = np.median(endpoints, axis=0)
+        retained = endpoints[np.linalg.norm(endpoints - median, axis=-1).max(axis=1) <= .010]
+        if len(retained) >= 7:
+            median = np.median(retained, axis=0)
+            axis = median[1] - median[0]
+            self.peg_lock = RoutingPegEstimate(median, axis / np.linalg.norm(axis), True, len(retained), 'locked')
+            return self.peg_lock
+        return estimate
+
+    def _bore(self, estimate):
+        slot = estimate.slot
+        samples = self.bore_samples[slot]
+        lock = self.bore_locks.get(slot)
+        prior = self.priors[slot]
+        usable = estimate.valid and estimate.confidence >= 0.60 and (
+            estimate.grid_cell is not None or (prior.measure_thickness and estimate.axial_thickness_m is not None)
+        )
+        alignment = np.cos(np.deg2rad(12.))
+        if lock is not None:
+            if not usable:
+                if self.bore_conflicts[slot] >= 3:
+                    return replace(lock, valid=False, reason='static_fixture_conflict', validation='conflict_fallback')
+                self.bore_conflicts[slot] = 0
+                return replace(lock, validation='occluded')
+            agrees = (
+                (prior.measure_thickness or lock.grid_cell == estimate.grid_cell)
+                and np.linalg.norm(lock.center_m - estimate.center_m) <= 0.012
+                and lock.axis_xyz @ estimate.axis_xyz >= alignment
+            )
+            if agrees:
+                self.bore_conflicts[slot] = 0
+                return replace(lock, validation='confirmed')
+            self.bore_conflicts[slot] += 1
+            if self.bore_conflicts[slot] < 3:
+                return replace(lock, validation='conflict')
+            # The calibrated board is fixed within a trial. Repeated disagreement
+            # suspends use of the lock until corroboration, without fitting a later pose.
+            return replace(lock, valid=False, reason='static_fixture_conflict', validation='conflict_fallback')
+        if not usable:
+            return estimate
+        samples.append(estimate)
+        if len(samples) < samples.maxlen:
+            return estimate
+        cell, _ = Counter(sample.grid_cell for sample in samples).most_common(1)[0]
+        same_cell = list(samples) if prior.measure_thickness else [sample for sample in samples if sample.grid_cell == cell]
+        centers = np.stack([sample.center_m for sample in same_cell])
+        directions = np.stack([sample.axis_xyz for sample in same_cell])
+        center_median = np.median(centers, axis=0)
+        axis_median = np.median(directions, axis=0)
+        axis_norm = np.linalg.norm(axis_median)
+        if axis_norm <= 1e-9:
+            return estimate
+        inliers = (np.linalg.norm(centers - center_median, axis=1) <= 0.010) & (
+            directions @ (axis_median / axis_norm) >= alignment
+        )
+        if np.count_nonzero(inliers) < 7:
+            return estimate
+        retained = [sample for sample, inlier in zip(same_cell, inliers, strict=True) if inlier]
+        weights = np.array([sample.confidence for sample in retained])
+        center = np.average(centers[inliers], axis=0, weights=weights)
+        axis = np.average(directions[inliers], axis=0, weights=weights)
+        axis /= np.linalg.norm(axis)
+        thickness = (float(np.median([sample.axial_thickness_m for sample in retained]))
+                     if prior.measure_thickness else None)
+        grid_u = np.asarray(prior.grid_axes_xyz) @ (center - prior.grid_origin_m)
+        lock = replace(
+            retained[-1], center_m=center, axis_xyz=axis,
+            entry_m=center - 0.5 * (thickness if thickness is not None else prior.axial_thickness_m) * axis,
+            grid_cell=cell, axial_thickness_m=thickness,
+            grid_residual_m=(None if cell is None else
+                             float(np.linalg.norm(grid_u - prior.grid_spacing_m * np.asarray(cell)))),
+            confidence=float(np.median(weights)),
+            reprojection_rms_px=float(np.median([sample.reprojection_rms_px for sample in retained])),
+            source='stereo_static_fixture_latch', temporal_samples=len(retained), validation='locked',
+        )
+        self.bore_locks[slot] = lock
+        return lock
+
+    def _wire(self, wire):
+        plausible_arc = self.wire_length_m is not None and (
+            0.90 * self.wire_length_m <= wire.visible_length_m <= 1.10 * self.wire_length_m
+        )
+        if wire.tip_valid and wire.occluded and not plausible_arc:
+            # A fragment cap can agree between cameras even though it is not the end.
+            wire = replace(wire, tip_valid=False, tip_m=None, tip_tangent_xyz=None,
+                           tip_rejection='occluded_fragment')
+        observed = wire.tip_valid and wire.confidence >= 0.65 and not wire.fov_clipped
+        horizon_s = 3 / 60
+        if self.tip is not None:
+            position, tangent, velocity, time_s, confidence, count = self.tip
+            delta_s = self.time_s - time_s
+        if self.tip is None or delta_s > horizon_s + 1e-9:
+            if observed:
+                self.tip = (wire.tip_m, wire.tip_tangent_xyz, np.zeros(3), self.time_s, wire.confidence, 1)
+            return wire
+        displacement = velocity * delta_s
+        norm = np.linalg.norm(displacement)
+        prediction = position + displacement * min(1., 0.0125 / max(norm, 1e-9))
+        error = wire.tip_m - prediction if observed else None
+        if observed and (count < 2 or np.linalg.norm(error) <= 0.025 + 0.35 * delta_s):
+            updated = prediction + 0.65 * error
+            velocity = 0.50 * velocity + 0.50 * (updated - position) / delta_s
+            velocity *= min(1., 0.35 / max(np.linalg.norm(velocity), 1e-9))
+            observed_tangent = wire.tip_tangent_xyz
+            if tangent @ observed_tangent > 0.:
+                observed_tangent = 0.35 * tangent + 0.65 * observed_tangent
+                observed_tangent /= np.linalg.norm(observed_tangent)
+            # Unstable bilateral observations may be useful for the current frame, but
+            # should carry less weight once the tip is hidden. Use one 81-node segment scale.
+            track_confidence = wire.confidence * np.exp(-np.linalg.norm(error) / 0.0125)
+            self.tip = (updated, observed_tangent, velocity, self.time_s, track_confidence, count + 1)
+            return replace(wire, tip_m=updated, tip_tangent_xyz=observed_tangent,
+                           tip_source='measured_filtered', tip_confidence=wire.confidence)
+        predicted_confidence = confidence * (1. - 0.25 * min(1., delta_s / horizon_s))
+        if count >= 3 and not wire.fov_clipped and predicted_confidence >= 0.65:
+            return replace(wire, tip_m=prediction, tip_tangent_xyz=tangent, tip_valid=True,
+                           tip_source='predicted', tip_confidence=predicted_confidence)
+        return replace(wire, tip_m=None, tip_tangent_xyz=None, tip_valid=False,
+                       tip_source='unavailable', tip_confidence=0.)
 
 
 def _angle_deg(first, second):

@@ -109,7 +109,7 @@ def read_evaluation_attempt(directory):
             'skill_disturbance_mm', 'routing_policy', 'routing_checkpoint_sha256',
             'skill_fgn_checkpoint_sha256', 'board_spec_sha256',
             'max_windows', 'nodes', 'num_envs', 'trials', 'ppo_updates',
-        )},
+        )} | _case_conditions(attempt),
         source_sha256=sha256(json.dumps(attempt['source_sha256'], sort_keys=True).encode()).hexdigest(),
         segment_manifest_sha256=(attempt.get('segment_contact_candidate') or {}).get('manifest_sha256'),
         actual_ei=binding['wire_spec']['bend_stiffness_n_m2'],
@@ -128,9 +128,24 @@ def read_evaluation_attempt(directory):
         stereo_samples=skills.get('stereo_samples', []),
         control=control, skills=skills, demonstrations=acq.get('demonstrations', []),
     )
+    takeover = _case_conditions(attempt)['skill_takeover']
+    followup = {'thread_send': 'thread_bypass', 'thread_bypass': 'thread_receive'}.get(takeover)
+    if followup is not None:
+        row['takeover_entered'] = sum(takeover in lane['events_s'] for lane in lanes)
+        row['takeover_advanced'] = sum(followup in lane['events_s'] for lane in lanes)
     if row['verified_episodes'] != acq['total_episodes'] or row['strict_successes'] != acq['success_count']:
         raise ValueError('native acquisition totals disagree')
     return row
+
+
+
+def _case_conditions(case):
+    return {
+        'skill_takeover': case.get('skill_takeover', 'all'),
+        'skill_perturbation': case.get('skill_perturbation', 'clean'),
+        'fgn_observation_noise': case.get('fgn_observation_noise', 'clean'),
+        'micro_angle_profile': case.get('micro_angle_profile', 'legacy'),
+    }
 
 
 def _case_key(case):
@@ -143,13 +158,22 @@ def _validate(plan):
     cases, policies = plan['cases'], plan['policies']
     if not cases or not policies or not set(policies) <= set((*POLICIES, 'expert')):
         raise ValueError('supply known routing policies and one or more cases')
-    ids, groups, micro_boards = set(), {}, {}
+    ids, groups, micro_boards, micro_profiles = set(), {}, {}, {}
     for case in cases:
         name, split = case['id'], case['split']
         if not SAFE_ID.fullmatch(name) or name in ids or split not in SPLITS:
             raise ValueError('case must have a unique safe id and known split')
         ids.add(name)
+        if type(case.get('use_segment_contact', True)) is not bool:
+            raise ValueError(f'invalid segment contact selection: {name}')
         board, ei, seed, jitter, micro_seed, fixture_count, disturbance = _case_key(case)
+        conditions = _case_conditions(case)
+        if (conditions['skill_takeover'] not in ('all', 'thread_send', 'thread_bypass')
+                or conditions['skill_perturbation'] not in ('clean', 'noisy')
+                or conditions['fgn_observation_noise'] not in ('clean', 'noisy')
+                or conditions['micro_angle_profile'] not in ('legacy', 'tabletop_v2', 'compact_v3')
+                or (conditions['micro_angle_profile'] != 'legacy' and micro_seed is None)):
+            raise ValueError(f'invalid routing takeover or perturbation case: {name}')
         if (not all(math.isfinite(x) and x >= 0. for x in (jitter, disturbance)) or not math.isfinite(ei)
                 or ei <= 0. or seed < 0 or (micro_seed is None) != (fixture_count is None)
                 or (micro_seed is not None and (type(micro_seed) is not int or micro_seed < 0
@@ -166,6 +190,9 @@ def _validate(plan):
             raise ValueError(f'experiment condition crosses {previous} and {split}: {name}')
         if micro_seed is not None:
             micro_boards.setdefault((fixture_count, micro_seed), set()).add(split)
+            profile = micro_profiles.setdefault((fixture_count, micro_seed), conditions['micro_angle_profile'])
+            if profile != conditions['micro_angle_profile']:
+                raise ValueError(f'a board seed mixes geometry profiles: {name}')
     if any({'train', 'unseen_board'} <= splits for splits in micro_boards.values()):
         raise ValueError('an unseen board pose also occurs in training')
     for name, weights in policies.items():
@@ -178,7 +205,7 @@ def _validate(plan):
         raise ValueError('diffusion requires an explicit residual FGN checkpoint')
 
 
-def _run_job(job, gpu, plan, *, collect, stereo_collect, output):
+def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mib=None):
     case, policy = job
     directory = output / case['id'] / policy
     if directory.exists():
@@ -195,13 +222,18 @@ def _run_job(job, gpu, plan, *, collect, stereo_collect, output):
         '--outer-timeout-s', str(plan.get('timeout_s', 1800)), '--output', str(directory),
         '--routing-policy', policy,
     ]
+    if gpu_min_free_mib is not None:
+        argv.extend(('--gpu-min-free-mib', str(gpu_min_free_mib)))
     if case.get('max_windows') is not None:
         argv.extend(('--max-windows', str(case['max_windows'])))
+    for key, value in _case_conditions(case).items():
+        if key in case:
+            argv.extend(('--' + key.replace('_', '-'), value))
     if micro_seed is not None:
         argv.extend(('--micro-seed', str(micro_seed), '--micro-fixtures', str(fixture_count)))
     if disturbance:
         argv.extend(('--skill-disturbance-mm', str(disturbance)))
-    if plan.get('segment_contact_manifest'):
+    if plan.get('segment_contact_manifest') and case.get('use_segment_contact', True):
         argv.extend(('--segment-contact-manifest', str(Path(plan['segment_contact_manifest']).resolve(strict=True))))
     if policy in POLICIES:
         argv.extend(('--routing-checkpoint', str(Path(plan['policies'][policy]).resolve(strict=True))))
@@ -225,6 +257,7 @@ def _summarize(plan, output):
     manifest_sha = _sha(Path(manifest)) if manifest else None
     for case in plan['cases']:
         pairing = None
+        expected_segment_sha = manifest_sha if case.get('use_segment_contact', True) else None
         for policy, weights in plan['policies'].items():
             row = read_evaluation_attempt(output / case['id'] / policy)
             if row['status'] == 'verified':
@@ -234,11 +267,11 @@ def _summarize(plan, output):
                                 skill_disturbance_mm=disturbance, routing_policy=policy,
                                 routing_checkpoint_sha256=_sha(Path(weights)) if weights else None,
                                 skill_fgn_checkpoint_sha256=_sha(Path(plan['fgn_checkpoint'])) if policy == 'diffusion' else None,
-                                nodes=81, num_envs=2, trials=1, ppo_updates=0)
+                                nodes=81, num_envs=2, trials=1, ppo_updates=0, **_case_conditions(case))
                 if case.get('max_windows') is not None:
                     expected['max_windows'] = case['max_windows']
                 identity = row['actual_case']
-                if (row['actual_ei'] != ei or row['segment_manifest_sha256'] != manifest_sha
+                if (row['actual_ei'] != ei or row['segment_manifest_sha256'] != expected_segment_sha
                         or any(identity[key] != value for key, value in expected.items())):
                     raise ValueError(f'verified receipt differs from the paired evaluation plan: {case["id"]}/{policy}')
                 actual = (row['lane_offsets_m'], identity['board_spec_sha256'], row['solver_sha256'])
@@ -252,41 +285,46 @@ def _summarize(plan, output):
                     raise ValueError('native evaluation rows have different source freeze manifests')
             rows.append({'case': case, 'policy': policy, **row})
     groups = []
-    for split in SPLITS:
-        for policy in plan['policies']:
-            group = [r for r in rows if r['case']['split'] == split and r['policy'] == policy]
-            if not group:
-                continue
-            n = sum(r['verified_episodes'] for r in group)
-            strict = sum(r['strict_successes'] for r in group)
-            physical = sum(r['physical_completed'] for r in group)
-            quantiles = [r['skills']['active_decision_ms'] for r in group
-                         if r['status'] == 'verified' and r['skills'].get('active_decision_ms', {}).get('samples')]
-            provisional = [r['provisional_observations'] for r in group if 'provisional_observations' in r]
-            provisional_times = [r['skills']['active_decision_ms'] for r in provisional
-                                 if r['skills'].get('active_decision_ms', {}).get('samples')]
-            groups.append({
-                'split': split, 'policy': policy, 'planned_episodes': 2 * len(group),
-                'provisional_episodes': sum(r['episodes'] for r in provisional),
-                'provisional_physical_completed': sum(r['physical_completed'] for r in provisional),
-                'provisional_decision_ms_case_p95_range': (
-                    [min(x['p95'] for x in provisional_times), max(x['p95'] for x in provisional_times)]
-                    if provisional_times else None
-                ),
-                'verified_episodes': n, 'physical_completed': physical, 'strict_successes': strict,
-                'physical_rate': physical / n if n else None,
-                'strict_rate': strict / n if n else None,
-                'physical_wilson_95_ci': _wilson_95_ci(physical, n) if n else None,
-                'strict_wilson_95_ci': _wilson_95_ci(strict, n) if n else None,
-                'recovery_triggers': sum(r.get('recovery_triggers', 0) for r in group),
-                'native_expert_recoveries': sum(r.get('native_expert_recoveries', 0) for r in group),
-                'perturbation_windows': sum(r.get('perturbation_windows', 0) for r in group),
-                'decision_ms_case_p50_range': [min(x['p50'] for x in quantiles), max(x['p50'] for x in quantiles)]
-                if quantiles else None,
-                'decision_ms_case_p95_range': [min(x['p95'] for x in quantiles), max(x['p95'] for x in quantiles)]
-                if quantiles else None,
-                'statuses': dict(Counter(r['status'] for r in group)),
-            })
+    partitions = {}
+    for row in rows:
+        case = row['case']
+        key = (case['split'], row['policy'], tuple(_case_conditions(case).values()))
+        partitions.setdefault(key, []).append(row)
+    for (split, policy, conditions), group in partitions.items():
+        n = sum(r['verified_episodes'] for r in group)
+        strict = sum(r['strict_successes'] for r in group)
+        physical = sum(r['physical_completed'] for r in group)
+        quantiles = [r['skills']['active_decision_ms'] for r in group
+                     if r['status'] == 'verified' and r['skills'].get('active_decision_ms', {}).get('samples')]
+        provisional = [r['provisional_observations'] for r in group if 'provisional_observations' in r]
+        provisional_times = [r['skills']['active_decision_ms'] for r in provisional
+                             if r['skills'].get('active_decision_ms', {}).get('samples')]
+        groups.append({
+            'split': split, 'policy': policy, 'planned_episodes': 2 * len(group),
+            **dict(zip(_case_conditions({}), conditions, strict=True)),
+            'takeover_entered': sum(r.get('takeover_entered', 0) for r in group),
+            'takeover_advanced': sum(r.get('takeover_advanced', 0) for r in group),
+            'learner_applied_windows': sum(r.get('control', {}).get('applied_windows', 0) for r in group),
+            'provisional_episodes': sum(r['episodes'] for r in provisional),
+            'provisional_physical_completed': sum(r['physical_completed'] for r in provisional),
+            'provisional_decision_ms_case_p95_range': (
+                [min(x['p95'] for x in provisional_times), max(x['p95'] for x in provisional_times)]
+                if provisional_times else None
+            ),
+            'verified_episodes': n, 'physical_completed': physical, 'strict_successes': strict,
+            'physical_rate': physical / n if n else None,
+            'strict_rate': strict / n if n else None,
+            'physical_wilson_95_ci': _wilson_95_ci(physical, n) if n else None,
+            'strict_wilson_95_ci': _wilson_95_ci(strict, n) if n else None,
+            'recovery_triggers': sum(r.get('recovery_triggers', 0) for r in group),
+            'native_expert_recoveries': sum(r.get('native_expert_recoveries', 0) for r in group),
+            'perturbation_windows': sum(r.get('perturbation_windows', 0) for r in group),
+            'decision_ms_case_p50_range': [min(x['p50'] for x in quantiles), max(x['p50'] for x in quantiles)]
+            if quantiles else None,
+            'decision_ms_case_p95_range': [min(x['p95'] for x in quantiles), max(x['p95'] for x in quantiles)]
+            if quantiles else None,
+            'statuses': dict(Counter(r['status'] for r in group)),
+        })
     return rows, groups
 
 
@@ -295,6 +333,7 @@ def main(argv=None):
     parser.add_argument('--plan', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--gpus', nargs='+', choices=(0, 2), type=int, default=[0, 2])
+    parser.add_argument('--gpu-min-free-mib', type=int, help='Require this much free memory for each locked GPU')
     parser.add_argument('--case', action='append', help='Run a subset while keeping a common plan')
     parser.add_argument('--policy', action='append', choices=(*POLICIES, 'expert'))
     parser.add_argument('--collect-routing-data', action='store_true')
@@ -303,6 +342,8 @@ def main(argv=None):
     mode.add_argument('--summarize-only', action='store_true')
     mode.add_argument('--runs-only', action='store_true')
     args = parser.parse_args(argv)
+    if args.gpu_min_free_mib is not None and args.gpu_min_free_mib < 8192:
+        parser.error('--gpu-min-free-mib must be at least 8192')
     args.plan = args.plan.resolve(strict=True)
     plan = _load(args.plan)
     _validate(plan)
@@ -318,7 +359,8 @@ def main(argv=None):
         def queue(gpu, subset):
             for job in subset:
                 _run_job(job, gpu, plan, collect=args.collect_routing_data,
-                         stereo_collect=args.collect_stereo_skills, output=output)
+                         stereo_collect=args.collect_stereo_skills, output=output,
+                         gpu_min_free_mib=args.gpu_min_free_mib)
         with ThreadPoolExecutor(max_workers=len(args.gpus)) as pool:
             futures = [pool.submit(queue, gpu, jobs[i::len(args.gpus)]) for i, gpu in enumerate(args.gpus)]
             for future in futures:

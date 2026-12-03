@@ -133,6 +133,37 @@ class RoutingBoardSpec:
         }
 
 
+COMPACT_ROUTING_BOARD = 'one_peg_one_bore_compact'
+
+
+def _compact_board(base: RoutingBoardSpec, fixture_count: int, rng=None) -> RoutingBoardSpec:
+    # The support starts at the board face and ends at the rotated ring shoulder.
+    front = 0.420 if rng is None else float(rng.uniform(0.405, 0.425))
+    peg_length, radius = (0.090, 0.016) if rng is None else rng.uniform((.060, .012), (.140, .018))
+    strut_length, thickness = (.080, .006) if rng is None else rng.uniform((.045, .004), (.130, .012))
+    bore = base.bores[0].bore
+    peg = base.pegs[0]
+    if rng is not None:
+        pitch, yaw = np.deg2rad(rng.uniform((0., -25.), (25., 25.)))
+        axis = (math.cos(pitch)*math.sin(yaw), math.cos(pitch)*math.cos(yaw), math.sin(pitch))
+        bore_y, bore_z = np.asarray(bore.center_m[1:]) + rng.uniform((-.027, -.018), (.027, .018))
+        peg_y, peg_z = np.asarray(peg.center_m[1:]) + rng.uniform((-.035, -.018), (.035, .018))
+    else:
+        axis = bore.axis_xyz
+        bore_y, bore_z = bore.center_m[1:]
+        peg_y, peg_z = peg.center_m[1:]
+    probe = replace(bore, center_m=(front, float(bore_y), float(bore_z)), axis_xyz=axis,
+                    axial_thickness_m=float(thickness), board_front_x_m=front)
+    shoulder_x = build_convex_bore_sectors(probe)['strut_world']['end_m'][0]
+    bore = replace(probe, center_m=(float(2.*front + strut_length - shoulder_x), float(bore_y), float(bore_z)))
+    peg = replace(peg, center_m=(float(front + .5*peg_length), float(peg_y), float(peg_z)),
+                  radius_m=float(radius), half_length_m=float(.5*peg_length))
+    return replace(
+        base, name=COMPACT_ROUTING_BOARD, board_center_m=(front - .5*base.board_size_m[0], *base.board_center_m[1:]),
+        pegs=(peg,) if fixture_count == 2 else (), bores=(replace(base.bores[0], bore=bore),),
+    )
+
+
 def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
     """Canonical board presets aligned to MuJoCo reference coordinates (+Isaac offset)."""
     ox, oy, oz = MUJOCO_TO_ISAAC_TRANSLATION_M
@@ -196,6 +227,7 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
     slalom_three_guided = RoutingBoardSpec(
         name='slalom_three_guided',
         board_center_m=board_center,
+        tabletop_x_shift_m=0.155,
         pegs=(
             PegSpec('peg_0', (round(board_front_x + 0.145, 6), -0.150, round(oz + 0.260, 6)), 0.018, 0.145, 'below'),
             PegSpec('peg_1', (round(board_front_x + 0.145, 6), 0.000, round(oz + 0.260, 6)), 0.018, 0.145, 'above'),
@@ -215,11 +247,12 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
         'down15_single_bore': single_bore('down15_single_bore', (0.0, c15, -s15)),
         'outward15_single_bore': single_bore('outward15_single_bore', (s15, c15, 0.0)),
         'one_peg_one_bore': one_peg_one_bore,
+        COMPACT_ROUTING_BOARD: _compact_board(one_peg_one_bore, 2),
         'slalom_three_guided': slalom_three_guided,
     }
 
 
-def random_routing_micro_board(seed: int, *, fixture_count: int) -> RoutingBoardSpec:
+def random_routing_micro_board(seed: int, *, fixture_count: int, angle_profile: str = 'legacy') -> RoutingBoardSpec:
     """Sample supported fixture poses around a tested tabletop setup.
 
     The canonical name selects the expert's motion family. The seed and the
@@ -229,14 +262,23 @@ def random_routing_micro_board(seed: int, *, fixture_count: int) -> RoutingBoard
         raise ValueError('routing micro boards require one bore, optionally with one peg')
     generator = np.random.default_rng(seed)
     family = ('horizontal_single_bore', 'one_peg_one_bore')[fixture_count - 1]
-    base = preset_routing_boards()[family]
+    presets = preset_routing_boards()
+    if angle_profile == 'compact_v3':
+        return _compact_board(presets['one_peg_one_bore'], fixture_count, generator)
+    base = presets[family]
     slot = base.bores[0]
     bore_position = np.asarray(slot.bore.center_m) + generator.uniform(
         (-0.008, -0.012, -0.006), (0.008, 0.012, 0.006),
     )
-    angle = np.deg2rad(generator.uniform(0.0, 25.0))
-    azimuth = generator.uniform(-0.4, 0.4)
-    bore_axis = (math.sin(angle) * math.sin(azimuth), math.cos(angle), math.sin(angle) * math.cos(azimuth))
+    pitch = np.deg2rad(generator.uniform(0.0, 25.0))
+    if angle_profile == 'tabletop_v2':
+        yaw = np.deg2rad(generator.uniform(-25.0, 25.0))
+        bore_axis = (math.cos(pitch) * math.sin(yaw), math.cos(pitch) * math.cos(yaw), math.sin(pitch))
+    elif angle_profile == 'legacy':
+        azimuth = generator.uniform(-0.4, 0.4)
+        bore_axis = (math.sin(pitch) * math.sin(azimuth), math.cos(pitch), math.sin(pitch) * math.cos(azimuth))
+    else:
+        raise ValueError('unknown routing micro-board angle profile')
     bore = replace(slot.bore, center_m=tuple(map(float, bore_position)), axis_xyz=bore_axis)
     pegs = base.pegs
     if pegs:
@@ -354,6 +396,174 @@ def author_routing_fixtures_usd(stage, env_prefix: str, fixtures_cfg: dict, orig
     if collider_paths:
         _bind_support_material(stage, env_prefix, collider_paths, table_material_cfg['mu_s'], table_material_cfg['mu_k'])
     return collider_paths
+
+
+def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBoardSpec, scope):
+    """Decorate the first lane for the hero camera with USD render-purpose opinions."""
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+    from dh116.physics.geometry import DISTAL_PAD_LINKS
+
+    origin = np.asarray(origin, dtype=float)
+    base = f'{scope}/Realistic'
+    UsdGeom.Scope.Define(stage, base)
+
+    def material(name, rgb, roughness, metallic=0.0):
+        mat = UsdShade.Material.Define(stage, f'{base}/{name}')
+        shader = UsdShade.Shader.Define(stage, f'{base}/{name}/Surface')
+        shader.CreateIdAttr('UsdPreviewSurface')
+        shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
+        shader.CreateInput('roughness', Sdf.ValueTypeNames.Float).Set(roughness)
+        shader.CreateInput('metallic', Sdf.ValueTypeNames.Float).Set(metallic)
+        shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+        mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+        return mat
+
+    def bind(prim, mat, *, strong=False):
+        binding = UsdShade.MaterialBindingAPI.Apply(prim)
+        purposes = (UsdShade.Tokens.full, UsdShade.Tokens.preview)
+        if strong:
+            # Hydra can resolve allPurpose on an instanced hand visual. Its
+            # collision meshes are sibling prims with separate physics bindings.
+            purposes = (*purposes, UsdShade.Tokens.allPurpose)
+        for purpose in purposes:
+            binding.Bind(mat,
+                         bindingStrength=(UsdShade.Tokens.strongerThanDescendants if strong
+                                          else UsdShade.Tokens.weakerThanDescendants),
+                         materialPurpose=purpose)
+
+    def mesh(name, points, faces, mat):
+        item = UsdGeom.Mesh.Define(stage, f'{base}/{name}')
+        item.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+        item.CreateDoubleSidedAttr(True)
+        item.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.asarray(points, dtype=np.float32)))
+        item.CreateFaceVertexCountsAttr([len(face) for face in faces])
+        item.CreateFaceVertexIndicesAttr([i for face in faces for i in face])
+        bind(item.GetPrim(), mat)
+
+    def cube(name, local_center, size, mat):
+        item = UsdGeom.Cube.Define(stage, f'{base}/{name}')
+        item.CreateSizeAttr(1.)
+        item.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + local_center)))
+        item.AddScaleOp().Set(Gf.Vec3d(*size))
+        bind(item.GetPrim(), mat)
+
+    bench = material('AntistaticBench', (0.044, 0.060, 0.072), 0.76)
+    steel = material('SatinSteel', (0.44, 0.49, 0.52), 0.33, 0.87)
+    wall = material('LabWall', (0.39, 0.42, 0.45), 0.87)
+    hand_shell = material('SatinAnodizedHand', (0.32, 0.35, 0.38), 0.44, 0.58)
+    aluminum = material('AnodizedFrame', (0.21, 0.28, 0.34), 0.38, 0.68)
+    recess = material('PerforationShadow', (0.011, 0.016, 0.020), 0.85)
+    scale = material('GridEtching', (0.50, 0.63, 0.67), 0.48, 0.25)
+    nylon = material('Nylon', (0.085, 0.095, 0.102), 0.58)
+    rubber = material('Silicone', (0.020, 0.025, 0.027), 0.82)
+    pvc = material('OrangePVC', (0.64, 0.18, 0.037), 0.59)
+
+    for path, surface in ((f'{env_prefix}/Table', bench), (f'{env_prefix}/leftHand', hand_shell),
+                          (f'{env_prefix}/rightHand', hand_shell)):
+        root = stage.GetPrimAtPath(path)
+        if not root:
+            continue
+        if surface == hand_shell:
+            # Hydra batches instanced renders with the prototype's original
+            # material. Expand only the separate visual references in play mode.
+            from pxr import UsdPhysics
+
+            for prim in tuple(Usd.PrimRange(root)):
+                if prim.IsInstance() and prim.GetName() == 'visuals':
+                    subtree = Usd.PrimRange(prim, Usd.TraverseInstanceProxies())
+                    if not any(item.HasAPI(UsdPhysics.CollisionAPI) or item.HasAPI(UsdPhysics.RigidBodyAPI)
+                               for item in subtree):
+                        prim.SetInstanceable(False)
+                        parts = set(prim.GetPath().pathString.split('/'))
+                        bind(prim, rubber if parts.intersection(DISTAL_PAD_LINKS) else surface, strong=True)
+        for prim in Usd.PrimRange(root):
+            visible_surface = prim.IsA(UsdGeom.Gprim) and UsdGeom.Imageable(prim).ComputeVisibility() != UsdGeom.Tokens.invisible
+            if visible_surface:
+                parts = set(prim.GetPath().pathString.split('/'))
+                visual_only = surface == hand_shell and 'visuals' in parts
+                bind(prim, rubber if parts.intersection(DISTAL_PAD_LINKS) else surface, strong=visual_only)
+
+    fixtures = f'{env_prefix}/RoutingFixtures'
+    if board.board_center_m is not None:
+        board_prim = stage.GetPrimAtPath(f'{fixtures}/pegboard')
+        if board_prim:
+            bind(board_prim, aluminum)
+        bx, by, bz = board.board_center_m
+        sx, sy, sz = board.board_size_m
+        front = bx + 0.5 * sx
+        lower_z = bz - 0.5 * sz
+        y_cells = np.arange(-0.5 * sy + 0.025, 0.5 * sy, 0.050) + by
+        z_cells = np.arange(-0.5 * sz + 0.025, 0.5 * sz, 0.050) + bz
+        angles = np.arange(16) * (2 * np.pi / 16)
+        discs = [
+            np.column_stack((np.full(16, front + 0.0003),
+                             y + 0.0042 * np.cos(angles), z + 0.0042 * np.sin(angles))) + origin
+            for y in y_cells for z in z_cells
+        ]
+        mesh('RecessedPerforations', np.concatenate(discs), [tuple(range(16 * i, 16 * (i + 1)))
+             for i in range(len(discs))], recess)
+        etch = np.array(((0, -0.001, 0), (0, 0.001, 0), (0, 0.001, 0.007), (0, -0.001, 0.007)))
+        mesh('Etched50mmTicks', np.concatenate([
+            etch + origin + [front + 0.0004, y, lower_z + 0.011] for y in y_cells
+        ]), [tuple(range(4 * i, 4 * (i + 1))) for i in range(len(y_cells))], scale)
+        # Two beveled feet support the board visually, outside the fixture namespace.
+        outline = np.array(((-.050, -.028), (.062, -.028), (.072, -.018), (.072, .018),
+                            (.062, .028), (-.050, .028), (-.060, .018), (-.060, -.018)))
+        for i, y in enumerate((by - 0.38 * sy, by + 0.38 * sy)):
+            height = max(0.018, lower_z - 0.300 + 0.015)
+            xy = outline + [bx, y]
+            points = np.vstack((np.c_[xy, np.full(8, .300)], np.c_[xy, np.full(8, .300 + height)])) + origin
+            faces = [(j, (j + 1) % 8, (j + 1) % 8 + 8, j + 8) for j in range(8)]
+            mesh(f'BeveledFoot_{i}', points, faces + [tuple(range(8)), tuple(range(8, 16))], steel)
+
+    for peg in board.pegs:
+        peg_prim = stage.GetPrimAtPath(f'{fixtures}/{peg.slot}')
+        if peg_prim:
+            bind(peg_prim, steel)
+        flange = UsdGeom.Cylinder.Define(stage, f'{base}/{peg.slot}_Flange')
+        flange.CreateAxisAttr('X')
+        flange.CreateRadiusAttr(peg.radius_m + 0.008)
+        flange.CreateHeightAttr(0.012)
+        flange.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + peg.center_m
+                                                + [-peg.half_length_m + 0.006, 0., 0.])))
+        bind(flange.GetPrim(), steel)
+
+    for item in board.bores:
+        bore = item.bore
+        group = stage.GetPrimAtPath(f'{fixtures}/{item.slot}')
+        if group:
+            for prim in group.GetChildren():
+                if prim.GetName().startswith('sector_'):
+                    UsdGeom.Imageable(prim).MakeInvisible()
+                elif prim.GetName() == 'strut':
+                    bind(prim, steel)
+        inner = bore.profile_stations()
+        half = 0.5 * bore.axial_thickness_m
+        outer = bore.outer_radius_m()
+        radial = tuple(inner) + ((half, outer - .001), (half - .001, outer),
+                                 (-half + .001, outer), (-half, outer - .001))
+        sides = 96
+        angle = np.arange(sides) * (2 * np.pi / sides)
+        rings = np.concatenate([np.column_stack((r * np.cos(angle), np.full(sides, y), r * np.sin(angle)))
+                                for y, r in radial])
+        faces = [(i * sides + j, i * sides + (j + 1) % sides,
+                  ((i + 1) % len(radial)) * sides + (j + 1) % sides, ((i + 1) % len(radial)) * sides + j)
+                 for i in range(len(radial)) for j in range(sides)]
+        mesh(f'{item.slot}_NylonBushing', rings @ bore.frame.T + origin + bore.center_m, faces, nylon)
+
+    # Ground, enclosure and diffused studio key remain independent of the simulated table.
+    cube('EnclosureBack', np.array([-.35, .15, 1.40]), (.035, 8., 3.4), wall)
+    cube('EnclosureReturn', np.array([1.35, 2.35, 1.40]), (3.40, .035, 3.4), wall)
+    cube('LabFloor', np.array([.75, .15, -.032]), (4., 3.8, .060), bench)
+    key = UsdLux.RectLight.Define(stage, f'{base}/OverheadSoftbox')
+    key.CreateWidthAttr(1.35)
+    key.CreateHeightAttr(.95)
+    key.CreateIntensityAttr(3900.)
+    key.CreateColorAttr(Gf.Vec3f(0.96, 0.98, 1.0))
+    key.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + [.57, .08, 1.65])))
+    fill = UsdLux.DomeLight.Define(stage, f'{base}/StudioFill')
+    fill.CreateIntensityAttr(450.)
+    return pvc
 
 
 def verify_unused_fixture_slots_absent(stage, env_prefix: str, board_spec: RoutingBoardSpec, mesh_names: tuple[str, ...]) -> dict:

@@ -104,3 +104,41 @@ def test_routing_dataset_cli_assembles_and_verifies_existing_capture(tmp_path, m
     assert cli.main(['assemble', '--input', 'runs/capture', '--output', 'runs/dataset']) == 0
     assert cli.main(['verify', 'runs/dataset/manifest.json']) == 0
     assert '1' in capsys.readouterr().out
+
+
+
+def test_tabletop_micro_board_holdout_keeps_other_material_and_seed_together(tmp_path):
+    from dh116.rl.routing_data import assemble_routing_manifest, verify_routing_manifest
+
+    capture = tmp_path / 'native'
+    base = 'one_peg_one_bore@micro-2-'
+    for board, seed, ei in [(1, 1, .009), (1, 2, .012), (2, 3, .009),
+                            (3, 4, .006), (4, 5, .012), (4, 6, .006), (5, 7, .015)]:
+        writer = _writer(capture, f'{board}:{seed}', seed=seed, board=base + str(board), ei=ei)
+        _sample(writer)
+        writer.finish(success=True)
+    path = assemble_routing_manifest(
+        [capture], tmp_path / 'dataset', holdout_board=[base + '4'], holdout_ei=[.015],
+    )
+    manifest = verify_routing_manifest(path)
+    rows = {row['episode_id']: row for row in manifest['episodes']}
+    assert manifest['holdout_board'] == [base + '4']
+    assert rows['1:1']['split'] == rows['1:2']['split']
+    assert all(rows[name]['hard_holdout'] for name in ('4:5', '4:6', '5:7'))
+    assert {row['split'] for row in rows.values()} == {'train', 'val', 'test'}
+
+
+def test_tabletop_micro_board_samples_pitch_and_yaw_independently():
+    import math
+
+    from dh116.env.routing import random_routing_micro_board
+
+    pitches, yaws = [], []
+    for seed in range(24):
+        board = random_routing_micro_board(seed, fixture_count=2, angle_profile='tabletop_v2')
+        x, y, z = board.bores[0].bore.axis_xyz
+        pitches.append(math.degrees(math.asin(z)))
+        yaws.append(math.degrees(math.atan2(x, y)))
+        assert board.pegs and board.name == 'one_peg_one_bore'
+    assert 0 <= min(pitches) < max(pitches) <= 25
+    assert -25 <= min(yaws) < -15 < 15 < max(yaws) <= 25

@@ -12,6 +12,7 @@ LEFT_ANCHOR_MIN_N = 0.10
 TIP_ROLLBACK_LIMIT_M = 0.0025
 REGRASP_CONTACT_MIN_N = 0.08
 REGRASP_STATION_TOLERANCE_M = 0.035
+NON_PINCH_LINK_PREFIXES = ('right.finger3', 'right.finger4', 'right.finger5')
 
 
 class BypassReleaseController:
@@ -70,18 +71,23 @@ class BypassReleaseController:
             self._enter_phase(BypassPhase.PALM_RELEASE)
         return BypassDecision(self.phase, self._motion_age_s, hold_motion=rollback_hold)
 
-    def select_palm_motion(
+    def select_contact_relief(
         self,
         *,
         residual: dict | None,
         thumb_normal: np.ndarray | list[float] | None,
         fingers_unloaded: bool,
         clearance: Callable[[np.ndarray], float],
+        allow_non_pinch: bool = False,
     ) -> dict | None:
-        """Choose a clear displacement that separates the measured palm contact."""
+        """Choose a clear displacement away from the measured remaining contact."""
         if self.phase is not BypassPhase.PALM_RELEASE or self._rollback_hold:
             return None
-        if residual is None or residual['mesh'] != 'right.base_link':
+        if residual is None:
+            return None
+        mesh = residual['mesh']
+        non_pinch = mesh.startswith(NON_PINCH_LINK_PREFIXES) and mesh.endswith('_link')
+        if mesh != 'right.base_link' and not (allow_non_pinch and non_pinch and fingers_unloaded):
             return None
         normal = _unit_normal(residual['normal_on_wire_world'])
         if normal is None:
@@ -99,7 +105,8 @@ class BypassReleaseController:
                 if float(away @ -normal) < 0.20:
                     return None
 
-        for distance in (0.010, 0.008, 0.006, 0.004):
+        distances_m = (0.004, 0.006, 0.008, 0.010) if non_pinch else (0.010, 0.008, 0.006, 0.004)
+        for distance in distances_m:
             offset = distance * away
             clearance_m = float(clearance(offset))
             if math.isfinite(clearance_m) and clearance_m > 0.0:

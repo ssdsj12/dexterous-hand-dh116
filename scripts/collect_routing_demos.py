@@ -15,6 +15,8 @@ def _assembly_arguments(parser):
     parser.add_argument('--output', type=Path, required=True, help='New dataset directory inside runs/ or build/')
     parser.add_argument('--holdout-ei', type=float, action='append', default=[], metavar='EI',
                         help='Reserve this bending stiffness for test. Repeat to reserve several values.')
+    parser.add_argument('--holdout-board', action='append', default=[],
+                        help='Reserve the exact board identity across seeds and materials.')
     parser.add_argument('--holdout-board-tilt', type=str, nargs=2, action='append', default=[],
                         metavar=('BOARD', 'TILT'), help='Reserve a board and tilt combination for test.')
 
@@ -40,6 +42,8 @@ def main(argv=None):
 
     collect = commands.add_parser('collect', help='Invoke the native routing runner with data capture.')
     _assembly_arguments(collect)
+    collect.add_argument('--counterfactual-probability', type=float, default=0.,
+                         help='Start guarded native action bursts during expert collection.')
     collect.add_argument('routing_args', nargs=argparse.REMAINDER, metavar='-- ROUTING_ARGS')
 
     assemble = commands.add_parser('assemble', help='Assemble a dataset from existing native episode sidecars.')
@@ -68,7 +72,11 @@ def main(argv=None):
             if any(arg.split('=', maxsplit=1)[0] in reserved for arg in route_args):
                 raise ValueError('collect owns --output, --worker, --plan-only and --collect-routing-data')
             capture = output.with_name(f'{output.name}-capture')
-            result = run_routing_main([*route_args, '--collect-routing-data', '--output', str(capture)])
+            start = [] if any(arg.split('=', 1)[0] == '--start-mode' for arg in route_args) else [
+                '--start-mode', 'tabletop',
+            ]
+            probe = ['--counterfactual-probability', str(args.counterfactual_probability)] if args.counterfactual_probability else []
+            result = run_routing_main([*start, *route_args, *probe, '--collect-routing-data', '--output', str(capture)])
             if result:
                 return result
             inputs = [capture]
@@ -77,6 +85,7 @@ def main(argv=None):
 
         return _report(assemble_routing_manifest(
             inputs, output, holdout_ei=args.holdout_ei, holdout_board_tilt=args.holdout_board_tilt,
+            holdout_board=args.holdout_board,
         ))
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(2, f'{parser.prog}: {error}\n')

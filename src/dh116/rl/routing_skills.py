@@ -15,6 +15,9 @@ SKILL_STAGES = ('thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')
 SKILL_VARIANTS = ('bc', 'dagger', 'chunk', 'diffusion', 'stereo')
 SKILL_CONDITION_SIZE = 155
 SKILL_CHECKPOINT_SCHEMA = 'dh116-routing-skill-v1'
+LEGACY_ACTION_LAYOUT = 'canonical24_v1'
+LOCAL_RESIDUAL_LAYOUT = 'fixture_wrist_rotvec_feed_v2'
+ACTION_DIMS = {LEGACY_ACTION_LAYOUT: 24, LOCAL_RESIDUAL_LAYOUT: 7}
 CHUNK_HORIZON = 8
 DIFFUSION_CANDIDATES = 8
 STEREO_SIZE = (64, 96)
@@ -23,6 +26,30 @@ STEREO_FIELDS = frozenset((
     'left_rgb', 'right_rgb', 'image_valid', 'intrinsics', 'world_from_camera',
     'proprio', 'subgoal', 'wire',
 ))
+
+
+class RoutingRecoveryGate:
+    """Debounce recoveries independently of one-window safety rejection."""
+
+    def __init__(self):
+        self.stage = None
+        self.window = -2
+        self.high_windows = 0
+        self.clear_windows = 0
+        self.active = False
+
+    def update(self, window, stage, *, high, keep):
+        if stage != self.stage or window != self.window + 1:
+            self.high_windows = self.clear_windows = 0
+            self.active = False
+        self.stage, self.window = stage, window
+        self.high_windows = self.high_windows + 1 if high else 0
+        self.clear_windows = 0 if keep else self.clear_windows + 1
+        if self.active:
+            self.active = self.clear_windows < 2
+        else:
+            self.active = self.high_windows >= 3
+        return self.active
 
 
 def world_to_fixture_frame(center_m, axis_xyz):
@@ -71,6 +98,128 @@ def fixture_to_world_action(action, frame):
     return _rotate_action(action, frame, to_world=True)
 
 
+
+def _intrinsic_xyz(matrix):
+    if torch.is_tensor(matrix):
+        pitch = torch.atan2(matrix[..., 0, 2], torch.hypot(matrix[..., 0, 0], matrix[..., 0, 1]))
+        return torch.stack((torch.atan2(-matrix[..., 1, 2], matrix[..., 2, 2]),
+                            pitch, torch.atan2(-matrix[..., 0, 1], matrix[..., 0, 0])), dim=-1)
+    pitch = np.arctan2(matrix[..., 0, 2], np.hypot(matrix[..., 0, 0], matrix[..., 0, 1]))
+    return np.stack((np.arctan2(-matrix[..., 1, 2], matrix[..., 2, 2]),
+                     pitch, np.arctan2(-matrix[..., 0, 1], matrix[..., 0, 0])), axis=-1)
+
+
+def _increment_rotation(rotvec):
+    if not torch.is_tensor(rotvec):
+        return Rotation.from_rotvec(rotvec.reshape(-1, 3)).as_matrix().reshape(*rotvec.shape[:-1], 3, 3)
+    x, y, z = rotvec.unbind(-1)
+    zero = torch.zeros_like(x)
+    skew = torch.stack((zero, -z, y, z, zero, -x, -y, x, zero), dim=-1).reshape(*x.shape, 3, 3)
+    theta = torch.linalg.vector_norm(rotvec, dim=-1)[..., None, None]
+    identity = torch.eye(3, dtype=rotvec.dtype, device=rotvec.device)
+    return identity + torch.sinc(theta / torch.pi) * skew + 0.5 * torch.sinc(theta / (2. * torch.pi)).square() * (skew @ skew)
+
+
+def encode_routing_residual(canonical_action, frame, right_wrist_rot, right_anchor_rot, *, rotation_increment_rad=1. / 60.):
+    """Encode one control tick in fixture XYZ, local rotvec, and common axial feed."""
+    action = np.asarray(canonical_action, dtype=np.float64)
+    frame = np.asarray(frame)
+    wrist = np.asarray(right_wrist_rot)
+    anchor = np.asarray(right_anchor_rot)
+    if action.shape[-1] != 24 or any(m.shape[-2:] != (3, 3) for m in (frame, wrist, anchor)):
+        raise ValueError('expected canonical controls and 3×3 wrist/anchor/fixture rotations')
+    if not np.isfinite(rotation_increment_rad) or not rotation_increment_rad > 0.:
+        raise ValueError('rotation increment scale must be positive')
+    local = world_to_fixture_action(action, frame)[..., 12:18].reshape(*action.shape[:-1], 2, 3)
+    result = np.empty((*action.shape[:-1], 7), dtype=np.float64)
+    result[..., :3] = local[..., 1, :]
+    result[..., 1] = 0.5 * (local[..., 1, 1] - local[..., 0, 1])
+    result[..., 6] = 0.5 * (local[..., 1, 1] + local[..., 0, 1])
+    local_angles = _intrinsic_xyz(anchor.swapaxes(-1, -2) @ wrist)
+    target = local_angles + rotation_increment_rad * action[..., 21:24]
+    new_wrist = anchor @ Rotation.from_euler('XYZ', target.reshape(-1, 3)).as_matrix().reshape(*target.shape[:-1], 3, 3)
+    change = (new_wrist @ wrist.swapaxes(-1, -2)).reshape(-1, 3, 3)
+    rotvec = Rotation.from_matrix(change).as_rotvec().reshape(*target.shape)
+    result[..., 3:6] = ((rotvec[..., None, :] @ frame)[..., 0, :] / rotation_increment_rad)
+    return result
+
+
+def apply_routing_residual(residual, nominal, frame, right_wrist_rot, right_anchor_rot, *,
+                           rotation_increment_rad=1. / 60.):
+    """Decode fixture increments into the existing 24D control and retain expert-owned axes."""
+    if torch.is_tensor(residual):
+        def array(value):
+            return torch.as_tensor(value, dtype=residual.dtype, device=residual.device)
+        control = array(nominal).expand(*residual.shape[:-1], 24).clone()
+        sine, cosine, angle = torch.sin, torch.cos, torch.atan2
+    else:
+        residual = np.asarray(residual)
+        array = np.asarray
+        control = np.broadcast_to(nominal, (*residual.shape[:-1], 24)).copy()
+        sine, cosine, angle = np.sin, np.cos, np.arctan2
+    frame, wrist, anchor = (array(value) for value in (frame, right_wrist_rot, right_anchor_rot))
+    if residual.shape[-1] != 7 or any(m.shape[-2:] != (3, 3) for m in (frame, wrist, anchor)):
+        raise ValueError('expected seven residual channels and 3×3 wrist/anchor/fixture rotations')
+    if not np.isfinite(rotation_increment_rad) or not rotation_increment_rad > 0.:
+        raise ValueError('rotation increment scale must be positive')
+    local = world_to_fixture_action(control, frame)
+    local[..., 13] = residual[..., 6] - residual[..., 1]
+    local[..., 15] = residual[..., 0]
+    local[..., 16] = residual[..., 6] + residual[..., 1]
+    local[..., 17] = residual[..., 2]
+    control = fixture_to_world_action(local, frame)
+    world_rotvec = (residual[..., None, 3:6] @ frame.swapaxes(-1, -2))[..., 0, :] * rotation_increment_rad
+    target = _increment_rotation(world_rotvec) @ wrist
+    local_anchor = anchor.swapaxes(-1, -2)
+    delta = _intrinsic_xyz(local_anchor @ target) - _intrinsic_xyz(local_anchor @ wrist)
+    control[..., 21:24] = angle(sine(delta), cosine(delta)) / rotation_increment_rad
+    return control
+
+
+def augment_routing_stereo(observation, *, generator=None):
+    """Vary appearance with shared bench texture and lighting, and independent camera noise."""
+    if observation.keys() != STEREO_FIELDS:
+        raise ValueError('stereo appearance augmentation accepts only deployment sensor fields')
+    pair = torch.stack((observation['left_rgb'], observation['right_rgb']), dim=1)
+    if pair.dtype != torch.uint8 or pair.ndim != 5:
+        raise ValueError('paired uint8 [batch, camera, channel, height, width] RGB required')
+    n, _, _, h, w = pair.shape
+    device = pair.device
+
+    def random(shape):
+        return torch.rand(shape, device=device, generator=generator)
+
+    pixels = pair.float() / 255.
+    shared = (n, 1, 1, 1, 1)
+    # Mix only into smooth neutral areas, preserving high-frequency hand/fixture
+    # edges and the orange cable from the original sensor pair.
+    base = pixels.mean(dim=2, keepdim=True)
+    avg = torch.nn.functional.avg_pool2d(base.flatten(0, 1), 3, stride=1, padding=1,
+                                         count_include_pad=False).reshape_as(base)
+    saturation = (pixels.amax(dim=2, keepdim=True) - pixels.amin(dim=2, keepdim=True))
+    bench = (saturation < 0.07) & ((base - avg).abs() < 0.035) & (base > 0.19) & (base < 0.84)
+    coarse = random((n, 1, 4, 6))
+    smooth = torch.nn.functional.interpolate(coarse, (h, w), mode='bilinear', align_corners=False)
+    texture = (0.32 + 0.38 * smooth + 0.09 * (random((n, 1, h, w)) - 0.5))[:, None]
+    tint = 0.86 + 0.28 * random((n, 1, 3, 1, 1))
+    pixels = torch.lerp(pixels, (texture * tint), bench * (0.15 + 0.40 * random(shared)))
+    temperature = 0.19 * (random(shared) - 0.5) * pixels.new_tensor([-1., 0., 1.])[None, None, :, None, None]
+    gain = 0.78 + 0.40 * random(shared)
+    contrast = 0.75 + 0.50 * random(shared)
+    pixels = (0.5 + (pixels - 0.5) * contrast) * gain + temperature + 0.14 * (random(shared) - 0.5)
+    blurred = torch.nn.functional.avg_pool2d(pixels.flatten(0, 1), 3, stride=1, padding=1,
+                                             count_include_pad=False).reshape_as(pixels)
+    pixels = torch.lerp(pixels, blurred, 0.65 * random(shared))
+    pixels += (random(pixels.shape) - 0.5) * 0.075 * random(shared)
+    py, px = torch.meshgrid(torch.arange(h, device=device) / h, torch.arange(w, device=device) / w, indexing='ij')
+    occluder = ((py - random(shared)).abs() <= 0.025 + 0.065 * random(shared)) & (
+        (px - random(shared)).abs() <= 0.025 + 0.070 * random(shared))
+    occluder &= random(shared) < 0.45
+    pixels = torch.where(occluder, 0.15 + 0.60 * random((n, 1, 3, 1, 1)), pixels)
+    edited = (255. * pixels.clamp(0., 1.)).round().to(torch.uint8)
+    return dict(observation, left_rgb=edited[:, 0], right_rgb=edited[:, 1])
+
+
 def _proprioception(wrist_pos, wrist_rot, active_q, center, frame):
     wrist_pos = np.asarray(wrist_pos)
     q = np.asarray(wrist_rot)
@@ -97,7 +246,7 @@ def _stage_features(stage):
     return features
 
 
-def skill_condition(state, *, center_m, axis_xyz, stage):
+def skill_condition(state, *, center_m, axis_xyz, stage, axial_thickness_m=0.):
     """Pack known simulator state for the privileged training and control baselines."""
     center = np.asarray(center_m)
     frame = world_to_fixture_frame(center, axis_xyz)
@@ -107,7 +256,11 @@ def skill_condition(state, *, center_m, axis_xyz, stage):
     velocities = np.take(np.asarray(state['nodes_vel']), xyz_indices, axis=-2)
     positions = (spatial - center[..., None, :]) @ frame
     velocities = velocities @ frame
-    proprio = _proprioception(state['wrist_pos'], state['wrist_rot'], state['active_q'], center, frame)
+    # Compact inputs measure axial positions from the bore entry plane.
+    half_thickness = 0.5 * np.asarray(axial_thickness_m, dtype=float)
+    positions[..., 1] += half_thickness[..., None]
+    origin = center - half_thickness[..., None] * frame[..., :, 1]
+    proprio = _proprioception(state['wrist_pos'], state['wrist_rot'], state['active_q'], origin, frame)
     prefix = nodes.shape[:-2]
     omega = (np.asarray(state['wrist_angular_vel']) @ frame).reshape(*prefix, 6)
     contacts = np.concatenate((np.asarray(state['per_finger_n']).reshape(*prefix, 10),
@@ -172,33 +325,38 @@ def stereo_observation(*, left_rgb, right_rgb, image_valid, intrinsics, world_fr
 class RoutingSkillActor(nn.Module):
     """Single-step BC or rolling H8 action prediction with a masked recovery head."""
 
-    def __init__(self, horizon=1, hidden=192):
+    def __init__(self, horizon=1, hidden=192, *, action_layout=LEGACY_ACTION_LAYOUT):
         super().__init__()
         if horizon not in (1, CHUNK_HORIZON):
             raise ValueError('routing skill horizon must be 1 or 8')
         self.horizon = horizon
+        self.action_layout = action_layout
+        self.action_dim = ACTION_DIMS[action_layout]
         self.encoder = nn.Sequential(nn.Linear(SKILL_CONDITION_SIZE, hidden), nn.LayerNorm(hidden), nn.SiLU(),
                                      nn.Linear(hidden, hidden), nn.SiLU())
-        self.action_head = nn.Linear(hidden, horizon * 24)
+        self.action_head = nn.Linear(hidden, horizon * self.action_dim)
         self.recovery_head = nn.Linear(hidden, horizon)
 
     def forward(self, condition):
         hidden = self.encoder(condition)
-        actions = 2. * self.action_head(hidden).tanh().reshape(-1, self.horizon, 24)
+        actions = 2. * self.action_head(hidden).tanh().reshape(-1, self.horizon, self.action_dim)
         return actions, self.recovery_head(hidden)
 
 
 class RoutingDDIM(nn.Module):
     """Four-step conditional DDIM over horizon-8 normalized action blocks."""
 
-    def __init__(self, hidden=192, steps=4):
+    def __init__(self, hidden=192, steps=4, *, action_layout=LEGACY_ACTION_LAYOUT):
         super().__init__()
         if not 4 <= steps <= 8:
             raise ValueError('DDIM requires 4–8 steps')
         self.steps = steps
+        self.schedule = tuple(np.rint(np.linspace(64, 0, steps + 1)).astype(int).tolist())
+        self.action_layout = action_layout
+        self.action_dim = ACTION_DIMS[action_layout]
         self.condition = nn.Sequential(nn.Linear(SKILL_CONDITION_SIZE, hidden), nn.LayerNorm(hidden), nn.SiLU())
-        self.denoiser = nn.Sequential(nn.Linear(hidden + CHUNK_HORIZON * 24 + 2, hidden), nn.SiLU(),
-                                      nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, CHUNK_HORIZON * 24))
+        self.denoiser = nn.Sequential(nn.Linear(hidden + CHUNK_HORIZON * self.action_dim + 2, hidden), nn.SiLU(),
+                                      nn.Linear(hidden, hidden), nn.SiLU(), nn.Linear(hidden, CHUNK_HORIZON * self.action_dim))
         grid = torch.linspace(0., 1., 65)
         alpha = torch.cos(((grid + 0.008) / 1.008) * (torch.pi / 2.)).square()
         self.register_buffer('alpha', (alpha / alpha[0]).clamp(1e-4, 1.0))
@@ -217,18 +375,17 @@ class RoutingDDIM(nn.Module):
         noisy = torch.where(mask[..., None], signal * clean + sigma * noise, 0.)
         target = signal * noise - sigma * clean
         velocity = self._predict(self.condition(condition), noisy, t)
-        return ((velocity - target).square() * mask[..., None]).sum() / (24 * mask.sum().clamp_min(1))
+        return ((velocity - target).square() * mask[..., None]).sum() / (self.action_dim * mask.sum().clamp_min(1))
 
     @torch.inference_mode()
-    def propose(self, condition, *, generator=None):
-        if condition.shape != (1, SKILL_CONDITION_SIZE):
-            raise ValueError('DDIM requires one fixture observation per eight candidates')
-        encoded = self.condition(condition).expand(DIFFUSION_CANDIDATES, -1)
-        sample = torch.randn(DIFFUSION_CANDIDATES, CHUNK_HORIZON, 24, dtype=condition.dtype,
+    def propose(self, condition, *, generator=None, candidates=DIFFUSION_CANDIDATES):
+        if condition.shape != (1, SKILL_CONDITION_SIZE) or not 1 <= candidates <= DIFFUSION_CANDIDATES:
+            raise ValueError('DDIM requires one fixture observation and a bounded candidate count')
+        encoded = self.condition(condition).expand(candidates, -1)
+        sample = torch.randn(candidates, CHUNK_HORIZON, self.action_dim, dtype=condition.dtype,
                              device=condition.device, generator=generator)
-        schedule = np.rint(np.linspace(64, 0, self.steps + 1)).astype(int).tolist()
-        for current, previous in zip(schedule, schedule[1:]):
-            t = torch.full((DIFFUSION_CANDIDATES,), current, device=sample.device, dtype=torch.long)
+        for current, previous in zip(self.schedule, self.schedule[1:]):
+            t = torch.full((candidates,), current, device=sample.device, dtype=torch.long)
             velocity = self._predict(encoded, sample, t)
             alpha, prior = self.alpha[current], self.alpha[previous]
             signal, sigma = alpha.sqrt(), (1. - alpha).sqrt()
@@ -241,12 +398,15 @@ class RoutingDDIM(nn.Module):
 class RoutingStereoStudent(nn.Module):
     """Stereo RGB and camera/proprio conditioning with a supervision-only force output."""
 
-    def __init__(self, embed_dim=32, hidden=128):
+    def __init__(self, embed_dim=32, hidden=128, *, action_layout=LEGACY_ACTION_LAYOUT):
         super().__init__()
+        self.action_layout = action_layout
+        self.action_dim = ACTION_DIMS[action_layout]
+        self.horizon = CHUNK_HORIZON if action_layout == LOCAL_RESIDUAL_LAYOUT else 1
         self.visual = StereoEncoder(embed_dim=embed_dim, num_heads=4)
         self.condition = nn.Sequential(nn.Linear(embed_dim + 18 + 32 + 30 + 5 + 13, hidden),
                                        nn.LayerNorm(hidden), nn.SiLU(), nn.Linear(hidden, hidden), nn.SiLU())
-        self.actor = nn.Linear(hidden, 24)
+        self.actor = nn.Linear(hidden, self.horizon * self.action_dim)
         self.contact = nn.Linear(hidden, 12)
 
     def forward(self, observation):
@@ -259,16 +419,18 @@ class RoutingStereoStudent(nn.Module):
         pooled = (tokens * keep[..., None]).sum(dim=1) / keep.sum(dim=1, keepdim=True).clamp_min(1)
         fields = ('intrinsics', 'world_from_camera', 'proprio', 'subgoal', 'wire')
         condition = self.condition(torch.cat((pooled, *(observation[key].flatten(1) for key in fields)), dim=-1))
-        return 2. * self.actor(condition).tanh()[:, None], self.contact(condition)
+        return 2. * self.actor(condition).tanh().reshape(-1, self.horizon, self.action_dim), self.contact(condition)
 
 
-def make_routing_skill(variant):
+def make_routing_skill(variant, *, action_layout=LEGACY_ACTION_LAYOUT):
+    if action_layout not in ACTION_DIMS:
+        raise ValueError(f'unknown routing action layout: {action_layout}')
     if variant == 'stereo':
-        return RoutingStereoStudent()
+        return RoutingStereoStudent(action_layout=action_layout)
     if variant == 'diffusion':
-        return RoutingDDIM()
+        return RoutingDDIM(action_layout=action_layout)
     if variant in ('bc', 'dagger', 'chunk'):
-        return RoutingSkillActor(CHUNK_HORIZON if variant == 'chunk' else 1)
+        return RoutingSkillActor(CHUNK_HORIZON if variant == 'chunk' else 1, action_layout=action_layout)
     raise ValueError(f'unknown routing skill variant: {variant}')
 
 
@@ -281,15 +443,21 @@ def load_routing_skill(path, device, *, variant=None):
         raise ValueError(f'routing skill checkpoint is {saved_variant}, expected {variant}')
     if saved_variant == 'diffusion' and checkpoint.get('parameterization') != DIFFUSION_PARAMETERIZATION:
         raise ValueError('routing DDIM checkpoint requires the current velocity parameterization')
-    model = make_routing_skill(saved_variant).to(device)
+    model = make_routing_skill(saved_variant, action_layout=checkpoint.get('action_layout', LEGACY_ACTION_LAYOUT)).to(device)
     model.load_state_dict(checkpoint['state_dict'])
+    if saved_variant == 'chunk':
+        threshold = float(checkpoint.get('recovery_threshold', .65))
+        if not 0. < threshold < 1.:
+            raise ValueError('routing recovery threshold must be in (0,1)')
+        model.recovery_threshold = threshold
     return model.eval()
 
 
 @torch.inference_mode()
 def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, stage, bore_index,
-                     guard, project_chunk=None, active_pegs=(), expect_crossing=False,
-                     existing_anchor_drift=0., started_at=None, generator=None, deadline_ms=None):
+                     guard, project_chunk=None, decode_chunk=None, active_pegs=(), expect_crossing=False,
+                     existing_anchor_drift=0., started_at=None, generator=None, deadline_ms=None,
+                     nominal_tensor=None):
     """Propose eight action chunks and execute only a guarded first control in receding horizon."""
     started_at = perf_counter() if started_at is None else started_at
     deadline_ms = fgn_mpc.latency_limit_ms if deadline_ms is None else deadline_ms
@@ -297,18 +465,29 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         raise ValueError('an active bore skill is required for diffusion control')
     if guard is None:
         return RoutingChoice(nominal.copy(), 'native_guard_missing', (perf_counter() - started_at) * 1000)
-    chunks = fixture_to_world_action(model.propose(condition, generator=generator), frame).clamp(-1., 1.)
+    compare_to_expert = getattr(fgn_mpc.model, 'architecture', 'v1') == 'v2'
+    count = 6 if compare_to_expert else DIFFUSION_CANDIDATES
+    sampling = {'candidates': count} if count != DIFFUSION_CANDIDATES else {}
+    proposals = model.propose(condition, generator=generator, **sampling)
+    if model.action_layout == LOCAL_RESIDUAL_LAYOUT and decode_chunk is None:
+        raise ValueError('7D diffusion requires a native canonical action decoder')
+    chunks = (fixture_to_world_action(proposals, frame) if decode_chunk is None else decode_chunk(proposals)).clamp(-1., 1.)
+    if chunks.shape != (count, CHUNK_HORIZON, 24):
+        raise ValueError('decoded diffusion candidates must be canonical 24D action chunks')
     if project_chunk is not None:
         chunks = project_chunk(chunks)
     fixture = fgn_state['fixtures'][0, 4 + bore_index]
     axis = torch.nn.functional.normalize(fixture[3:6], dim=-1)
-    delta = chunks[:, 0, 15:18] - chunks.new_tensor(nominal[15:18])
+    nominal_tensor = chunks.new_tensor(nominal) if nominal_tensor is None else nominal_tensor
+    if compare_to_expert:
+        chunks = torch.cat((chunks, nominal_tensor[None, None].expand(1, CHUNK_HORIZON, -1)))
+    delta = chunks[:, 0, 15:18] - nominal_tensor[15:18]
     first = end = None
     if chunks.is_cuda:
         first, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         first.record()
     infer_started = perf_counter()
-    prediction = fgn_mpc.model.forward_candidates(fgn_state, chunks)
+    prediction = fgn_mpc.forecast(fgn_state, chunks)
     if end is not None:
         end.record()
     cpu_inference = (perf_counter() - infer_started) * 1000.
@@ -317,43 +496,62 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         abs(existing_anchor_drift) <= 0.008, True,
     )
     shape_reference = fgn_state['nodes_xyz'][0] + (CHUNK_HORIZON / 60.) * fgn_state['nodes_vel'][0]
+    positions = prediction['positions'].mean(dim=1)
+    fixture_batch = fgn_state['fixtures'].expand(len(chunks), -1, -1)
+    clearance = fixture_signed_distance(positions, fixture_batch)
     score, risk, spread, future = fgn_mpc._scores(
         prediction, fgn_state, axis, fixture[:3], bore_index, delta, delta.new_zeros(3),
         tuple(active_pegs), expect_crossing, existing_anchor_drift, failure_context, shape_reference,
+        horizon_mean=positions, horizon_sdf=clearance,
     )
-    positions = prediction['positions'].mean(dim=1)
     if stage != 'thread_send':
         exposure = prediction['exposure'].mean(dim=1)
         score += 1.2 * torch.relu(exposure[:, :1] - exposure).amax(-1) / 0.004
     # Horizon SDF estimates improve ranking. The committed first command must
     # pass the separate native continuous sweep on every ensemble prediction.
-    fixture_batch = fgn_state['fixtures'].expand(DIFFUSION_CANDIDATES, -1, -1)
-    clearance = fixture_signed_distance(positions, fixture_batch)
     intrusion = torch.relu(fgn_state['material'][0, 0] - clearance)
     score += 150.0 * intrusion.amax(dim=(1, 2, 3))
     horizon_clear = intrusion[..., 4 + bore_index].amax(dim=(1, 2)) <= 0.00015
-    changes = torch.diff(chunks, dim=1, prepend=chunks.new_tensor(nominal)[None,None].expand(len(chunks),1,-1))
+    changes = torch.diff(chunks, dim=1, prepend=nominal_tensor[None, None].expand(len(chunks), 1, -1))
     score += 0.08 * changes.square().mean(dim=(1, 2))
     finite = torch.isfinite(score) & torch.isfinite(risk) & torch.isfinite(spread)
     eligible = finite & horizon_clear
-    ordered = torch.where(eligible, score, torch.inf).argsort()
-    payload = torch.cat((finite[:, None], horizon_clear[:, None], risk[:, None], spread[:, None],
-                         chunks[:, 0], future.flatten(1)), dim=1)
+    if compare_to_expert:
+        improves = ~eligible[-1] | (score < score[-1] - 1e-5)
+    else:
+        improves = torch.ones_like(eligible)
+    # Compare to the expert at the same task objective. The shortlist limits
+    # native clearance checks; neither score authorizes an action by itself.
+    uncertainty_limit = min(0.012, max(0.001, float(fgn_mpc.calibration.get('uncertainty_limit_m', 0.012))))
+    shortlist = eligible & improves
+    if compare_to_expert and fgn_mpc.risk_aware:
+        shortlist = shortlist & (risk <= 0.70) & (spread <= uncertainty_limit)
+    # A risky low-cost proposal must not crowd a safe alternative out of the shortlist.
+    ordered_score = torch.where(shortlist, score, torch.inf)
+    ranked = ordered_score[:count].argsort(stable=True)
+    ordered = ranked[:2] if compare_to_expert else ranked
+    payload = torch.cat((finite[:, None], horizon_clear[:, None], improves[:, None],
+                         risk[:, None], spread[:, None], chunks[:, 0], future.flatten(1)), dim=1)
     payload = payload.index_select(0, ordered).cpu().numpy()
     model_ms = first.elapsed_time(end) if first is not None else cpu_inference
     reason = 'nonfinite_prediction'
     risk_value = spread_value = None
-    uncertainty_limit = min(0.012, max(0.001, float(fgn_mpc.calibration.get('uncertainty_limit_m', 0.012))))
     command = nominal
-    for valid, clear, risk_score, spread_score, *row in payload:
-        if (perf_counter() - started_at) * 1000. >= deadline_ms:
+    guard_reserve_ms = 2.0 if compare_to_expert else 0.0
+    for row in payload:
+        if (perf_counter() - started_at) * 1000. >= deadline_ms - guard_reserve_ms:
             reason = 'deadline'
             break
+        valid, clear, beats_nominal, risk_score, spread_score = row[:5]
         if not valid:
             continue
         if not clear:
             if reason == 'nonfinite_prediction':
                 reason = 'predicted_bore_horizon'
+            continue
+        if not beats_nominal:
+            if reason == 'nonfinite_prediction':
+                reason = 'expert_lower_cost'
             continue
         risk_value, spread_value = float(risk_score), float(spread_score)
         if fgn_mpc.risk_aware and spread_value > uncertainty_limit:
@@ -361,12 +559,12 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         elif fgn_mpc.risk_aware and risk_value > 0.70:
             reason = 'failure_risk'
         else:
-            proposed = np.asarray(row[:24], dtype=np.float64)
-            reason = guard(proposed, np.asarray(row[24:]).reshape(future.shape[1:])) or 'applied'
+            proposed = row[5:29].astype(np.float64)
+            reason = guard(proposed, row[29:].reshape(future.shape[1:])) or 'applied'
             if reason == 'applied':
                 command = proposed
                 break
     elapsed = (perf_counter() - started_at) * 1000.
     if elapsed >= deadline_ms:
         command, reason = nominal, 'deadline'
-    return RoutingChoice(command.copy(), reason, elapsed, model_ms, DIFFUSION_CANDIDATES, risk_value, spread_value)
+    return RoutingChoice(command.copy(), reason, elapsed, model_ms, count, risk_value, spread_value)

@@ -1639,7 +1639,7 @@ class TiledStereoCapture:
             self.sim = self.reader = self.snapshot = self.render_setting = self.origins = None
 
 
-def rod_preview_mesh(nodes, radius):
+def rod_preview_mesh(nodes, radius, *, sides=12):
     """Return a capped display tube centered on the measured material nodes."""
     np = depth_hand_point__np
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -1656,7 +1656,8 @@ def rod_preview_mesh(nodes, radius):
     tangents = np.vstack((directions[0], bisectors, directions[-1]))
     tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
 
-    sides = 12
+    if type(sides) is not int or not 3 <= sides <= 128:
+        raise ValueError('preview tube needs 3..128 sides')
     angles = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
     cosine, sine = np.cos(angles)[:, None], np.sin(angles)[:, None]
     normal = np.zeros(3)

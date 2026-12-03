@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 import torch
 
 from dh116.env.routing import RoutingBoardSpec
-from dh116.physics.bore import BoreSpec, certify_bore_sweep, trilinear_sdf_sample
+from dh116.physics.bore import BoreSpec, certify_bore_ensemble_clear, certify_bore_sweep, trilinear_sdf_sample
 
 
 ROUTING_MPC_CANDIDATES = 32
@@ -101,6 +101,11 @@ def routing_contact_stable(previous_load, load) -> bool:
     )
 
 
+def soft_wire_bore_margin_m(ei_nm2):
+    """Planning buffer for soft wire; the native qualification radius stays fixed."""
+    return 0.0004 * min(1.0, max(0.0, (0.007 - float(ei_nm2)) / 0.002))
+
+
 def predict_bore_motion_clear(
     nodes: np.ndarray,
     predicted: np.ndarray,
@@ -112,14 +117,17 @@ def predict_bore_motion_clear(
     predicted = np.asarray(predicted, dtype=np.float64)
     if predicted.ndim == 2:
         predicted = predicted[None]
-    if predicted.ndim != 3 or predicted.shape[1:] != nodes.shape or not np.isfinite(predicted).all():
+    if (predicted.ndim != 3 or not len(predicted) or predicted.shape[1:] != nodes.shape
+            or not np.isfinite(predicted).all()):
         return False
+    if len(predicted) > 1:
+        return all(certify_bore_ensemble_clear(nodes, predicted, bore, radius_m) for bore in bores)
     return all(
         certify_bore_sweep(
-            member, bore, previous_nodes_world=nodes,
-            wire_radius_m=radius_m, penetration_limit_m=0.00015,
+            predicted[0], bore, previous_nodes_world=nodes,
+            wire_radius_m=radius_m, penetration_limit_m=0.00015, threshold_only=True,
         )['max_penetration_upper_bound_m'] <= 0.00015
-        for bore in bores for member in predicted
+        for bore in bores
     )
 
 
@@ -156,14 +164,17 @@ class NativeRightWristGuard:
     def verify(
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,
-        dt_s=1.0 / 60.0,
+        dt_s=1.0 / 60.0, spatial=False, _skip_shared_wire=False, bore_margin_m=0.0,
     ) -> str | None:
         """Check command bounds and conservative clearance before applying the residual."""
         action = np.asarray(candidate).reshape(24)
         delta = action - nominal
-        unchanged = np.r_[delta[:15], delta[18:]]
-        if (not np.isfinite(action).all() or np.abs(action).max() > 1.0
-                or np.any(np.abs(unchanged) > 2e-7)
+        if type(spatial) is not bool or not np.isfinite(action).all() or np.abs(action).max() > 1.0:
+            return 'action_contract'
+        if spatial:
+            if np.any(np.abs(delta[:12]) > 2e-7):
+                return 'action_contract'
+        elif (np.any(np.abs(np.r_[delta[:15], delta[18:]]) > 2e-7)
                 or np.linalg.norm(delta[RIGHT_TRANSLATION]) > MPC_MAX_RESIDUAL + 1e-6
                 or abs(float(delta[RIGHT_TRANSLATION] @ bore_axis)) > 2e-6):
             return 'action_contract'
@@ -198,8 +209,14 @@ class NativeRightWristGuard:
             bound = np.where(outside > 0.0, np.maximum(outside, sdf - outside), sdf)
             if np.any(bound - margin - math.sqrt(3.0) * spacing <= 0.0):
                 return 'native_fixture_sdf'
-        if predicted is None or not predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m):
+        if not _skip_shared_wire and (
+            predicted is None or not predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m)
+        ):
             return 'native_bore_sweep'
+        if bore_margin_m > 0.0 and not _skip_shared_wire and not predict_bore_motion_clear(
+            nodes, predicted, self.bores, self.wire_radius_m + bore_margin_m,
+        ):
+            return 'soft_wire_bore_margin'
         return None
 
 
@@ -258,6 +275,41 @@ class RoutingPolicyMetrics:
         }
 
 
+class RoutingActionProbe:
+    """Seeded bursts of small right-wrist deviations for native data collection."""
+
+    def __init__(self, *, seed, probability):
+        if not 0. <= probability <= 1.:
+            raise ValueError('counterfactual probability must be in [0,1]')
+        self.rng = np.random.default_rng(seed)
+        self.probability = probability
+        self.stage, self.remaining = None, 0
+        self.delta = np.zeros(24)
+
+    def propose(self, stage, nominal, axis, anchor_rot):
+        if stage != self.stage:
+            self.stage, self.remaining = stage, 0
+        if stage not in ('route_peg', 'thread_send'):
+            return False, nominal
+        started = self.remaining == 0 and self.rng.random() < self.probability
+        if started:
+            axis = axis / np.linalg.norm(axis)
+            side = np.array([0., 0., 1.]) if abs(axis[2]) < .95 else np.array([0., 1., 0.])
+            across = np.cross(side, axis)
+            across /= np.linalg.norm(across)
+            up = np.cross(axis, across)
+            theta = self.rng.uniform(0., 2 * np.pi)
+            radial = np.cos(theta) * across + np.sin(theta) * up
+            displacement = self.rng.uniform(.045, .095) * radial + self.rng.uniform(-.055, .055) * axis
+            self.delta[15:18] = displacement
+            self.delta[21:24] = self.rng.choice((-1., 1.)) * self.rng.uniform(.025, .065) * (anchor_rot.T @ across)
+            self.remaining = int(self.rng.integers(5, 16))
+        if self.remaining == 0:
+            return False, nominal
+        self.remaining -= 1
+        return started, np.clip(nominal + self.delta, -1., 1.)
+
+
 class RoutingMPC:
     """Score deterministic radial residuals in one batched, eager candidate forward."""
 
@@ -265,10 +317,54 @@ class RoutingMPC:
         if not math.isfinite(latency_limit_ms) or latency_limit_ms <= 0:
             raise ValueError('routing MPC deadline must be positive')
         self.model = model
+        self.spatial_actions = getattr(model, 'architecture', 'v1') == 'v2'
         self.calibration = dict(calibration or {})
         self.risk_aware = bool(risk_aware)
         self.latency_limit_ms = float(latency_limit_ms)
         self._device_cache = {}
+        self._candidate_graphs = {}
+
+    @torch.inference_mode()
+    def forecast(self, state, actions):
+        # Each replay loads the current state and actions into the captured tensors.
+        if not (self.spatial_actions and actions.is_cuda):
+            return self.model.forward_candidates(state, actions)
+        key = (actions.device, actions.dtype, tuple(actions.shape),
+               tuple((name, value.dtype, tuple(value.shape)) for name, value in sorted(state.items())))
+        if key not in self._candidate_graphs:
+            fixed = {name: torch.empty_like(value) for name, value in state.items()}
+            commands = torch.empty_like(actions)
+            capture_stream = torch.cuda.Stream(device=actions.device)
+            current = torch.cuda.current_stream(actions.device)
+            capture_stream.wait_stream(current)
+            try:
+                with torch.cuda.stream(capture_stream):
+                    for name, value in state.items():
+                        fixed[name].copy_(value)
+                    commands.copy_(actions)
+                    self.model.forward_candidates(fixed, commands)
+                current.wait_stream(capture_stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=capture_stream, capture_error_mode='thread_local'):
+                    prediction = self.model.forward_candidates(fixed, commands)
+            except RuntimeError:
+                current.wait_stream(capture_stream)
+                self._candidate_graphs[key] = None
+            else:
+                self._candidate_graphs[key] = graph, fixed, commands, prediction
+        cached = self._candidate_graphs[key]
+        if cached is None:
+            return self.model.forward_candidates(state, actions)
+        graph, fixed, commands, prediction = cached
+        for name, value in state.items():
+            fixed[name].copy_(value)
+        commands.copy_(actions)
+        graph.replay()
+        return prediction
+
+    @property
+    def replayed_candidate_batches(self):
+        return sum(graph is not None for graph in self._candidate_graphs.values())
 
     def _static(self, ref):
         if ref.device not in self._device_cache:
@@ -286,41 +382,48 @@ class RoutingMPC:
         return self._device_cache[ref.device]
 
     def _scores(self, output, state, axis, center, bore_index, delta, previous, active_pegs,
-                expect_crossing, existing_anchor_drift, failure_context, shape_reference=None):
-        from dh116.rl.cosserat_fgn import fixture_signed_distance
-
+                expect_crossing, existing_anchor_drift, failure_context, shape_reference=None, *, peg_index=None,
+                horizon_mean=None, horizon_sdf=None, bore_margin_m=0.):
         positions = output['positions']
-        horizon_mean = positions.mean(dim=1)
-        # The whole line should remain close to the nominal line shape while the
-        # distal segment approaches the required bore axis.
-        tip = horizon_mean[:, :, -1]
-        off = tip - center
-        radial = off - (off * axis).sum(-1, keepdim=True) * axis
-        align = (output['tangents'][:, :, -1, -1, :] * axis).sum(-1).mean(1).clamp(-1.0, 1.0)
-        if shape_reference is None:
-            shape_reference = horizon_mean[0, -1]
-        line_shape = ((horizon_mean[:, -1] - shape_reference) ** 2).sum(-1).mean(-1)
-        cost = (radial.square().sum(-1).mean(-1) / 0.008**2
-                + 0.28 * (1.0 - align) + 0.25 * line_shape / 0.008**2)
+        if horizon_mean is None:
+            horizon_mean = positions.mean(dim=1)
+        cost = horizon_mean.new_zeros(len(horizon_mean))
+        if shape_reference is not None:
+            line_shape = ((horizon_mean[:, -1] - shape_reference) ** 2).sum(-1).mean(-1)
+            cost = 0.25 * line_shape / 0.008**2
+        if peg_index is None:
+            tip = horizon_mean[:, :, -1]
+            off = tip - center
+            radial = off - (off * axis).sum(-1, keepdim=True) * axis
+            align = (output['tangents'][:, :, -1, -1, :] * axis).sum(-1).mean(1).clamp(-1.0, 1.0)
+            cost = cost + radial.square().sum(-1).mean(-1) / 0.008**2 + 0.28 * (1.0 - align)
         # Sparse horizon slices are a ranking aid. The selected first interval
         # is separately screened in FP64 against the native bore.
-        late = horizon_mean[:, 1::4]
-        fixture = state['fixtures'].expand(late.shape[0], -1, -1)
-        sd = fixture_signed_distance(late, fixture)
+        if horizon_sdf is None:
+            from dh116.rl.cosserat_fgn import fixture_signed_distance
+
+            late = horizon_mean[:, 1::4]
+            fixture = state['fixtures'].expand(late.shape[0], -1, -1)
+            sd = fixture_signed_distance(late, fixture)
+        else:
+            sd = horizon_sdf[:, 1::4]
         penetration = torch.relu(state['material'][0, 0] - sd).amax(dim=(1, 2, 3))
-        score = cost + 120.0 * penetration + 0.14 * (delta - previous).square().sum(-1) / MPC_MAX_RESIDUAL**2
+        smooth_weight = 0.006 if self.spatial_actions else 0.14
+        score = cost + 120.0 * penetration + smooth_weight * (delta - previous).square().sum(-1) / MPC_MAX_RESIDUAL**2
+        if peg_index is None and bore_margin_m > 0.:
+            near_rim = torch.relu(state['material'][0, 0] + bore_margin_m - sd[..., 4 + bore_index])
+            score = score + 650.0 * near_rim.amax(dim=(1, 2))
         anchor_drift = output['anchor_drift'] + existing_anchor_drift
         score = score + 0.28 * anchor_drift.abs().mean(dim=1).amax(dim=-1) / 0.008
 
         topo_t = max(0.1, float(self.calibration.get('topology_temperature', 1.0)))
         topo_bias = score.new_tensor(self.calibration.get('topology_bias', [0.0] * 5))
         topo = torch.sigmoid(output['topology_logits'][:, :, -1].mean(dim=1) / topo_t + topo_bias)
-        if active_pegs:
-            # For a peg already crossed, score retaining its measured routing
-            # side. A new crossing-event probability is not a retention target.
+        route_pegs = active_pegs if peg_index is None or peg_index in active_pegs else (*active_pegs, peg_index)
+        if route_pegs:
             line = horizon_mean[:, -1]
-            for peg_index in active_pegs:
-                peg = state['fixtures'][0, 1 + peg_index]
+            for route_index in route_pegs:
+                peg = state['fixtures'][0, 1 + route_index]
                 a = line[:, :-1] - peg[:3]
                 d = line[:, 1:] - line[:, :-1]
                 crossing = (a[..., 1] <= 0.0) != (a[..., 1] + d[..., 1] <= 0.0)
@@ -331,14 +434,23 @@ class RoutingMPC:
                 clearance = torch.minimum(side_margin, extent_margin)
                 clearance = torch.where(crossing, clearance, -0.02).amax(1)
                 score = score + 0.45 * torch.relu(-clearance) / 0.008
+                if self.spatial_actions and route_index == peg_index:
+                    # Settle onto the prescribed side while staying inside the
+                    # physical peg extent. Far staging poses retain their clearance.
+                    seat_error = (side_margin - .001).abs()
+                    seat_error = torch.where(crossing & (extent_margin > .005), seat_error, .035)
+                    score = score + .25 * seat_error.amin(1).clamp_max(.035) / .008
         topology_active = self.calibration.get('topology_active', [True] * 5)
-        if expect_crossing and topology_active[bore_index + 3]:
-            crossing_chance = topo[:, bore_index + 3]
+        event_index = bore_index + 3 if peg_index is None else peg_index
+        if expect_crossing and topology_active[event_index]:
+            crossing_chance = topo[:, event_index]
             if 'topology_direction_logits' in output:
-                direction = output['topology_direction_logits'][:, :, -1, bore_index + 3]
-                crossing_chance = crossing_chance * direction.mean(1).softmax(-1)[:, 1]
+                direction = output['topology_direction_logits'][:, :, -1, event_index]
+                signed_index = 1 if peg_index is None else (state['fixtures'][0, 1 + peg_index, 7] > 0).long()
+                crossing_chance = crossing_chance * direction.mean(1).softmax(-1)[:, signed_index]
             score = score + 0.6 * (1.0 - crossing_chance)
-            score = score + 0.1 * torch.relu(0.012 - output['exposure'][:, :, -1].mean(1)) / 0.012
+            if peg_index is None:
+                score = score + 0.1 * torch.relu(0.012 - output['exposure'][:, :, -1].mean(1)) / 0.012
 
         spread = positions[:, :, -1, -1, :].std(dim=1, unbiased=False).norm(dim=-1)
         scale = max(0.0, float(self.calibration.get('uncertainty_scale', 1.0)))
@@ -356,27 +468,38 @@ class RoutingMPC:
 
     @torch.inference_mode()
     def choose(
-        self, state, nominal: np.ndarray, *, bore_index: int, guard: Callable,
+        self, state, nominal: np.ndarray, *, bore_index: int | None = None, peg_index: int | None = None,
+        guard: Callable,
         previous_residual: np.ndarray | None = None, active_pegs=(), expect_crossing=False,
         existing_anchor_drift: float = 0.0, failure_context: tuple[bool, ...] | None = None,
-        started_at: float | None = None,
+        started_at: float | None = None, command_axis: np.ndarray | None = None, rotation_basis=None, bore_margin_m=0.,
     ) -> RoutingChoice:
         started_at = perf_counter() if started_at is None else started_at
         nominal = np.asarray(nominal, dtype=np.float64)
+        fixture_ok = (bore_index in (0, 1) and peg_index is None) or (peg_index in (0, 1, 2) and bore_index is None)
         if (nominal.shape != (24,) or not np.isfinite(nominal).all() or np.abs(nominal).max() > 1.0
-                or bore_index not in (0, 1)):
-            raise ValueError('bounded 24D nominal action and valid bore slot required')
+                or not fixture_ok):
+            raise ValueError('bounded 24D nominal action and exactly one valid routing fixture required')
 
         ref = state['nodes_xyz']
         if ref.ndim != 3 or ref.shape[0] != 1:
             raise ValueError('MPC requires one observed scene per candidate batch')
-        f = state['fixtures'][0, 4 + bore_index]
+        f = state['fixtures'][0, 4 + bore_index if peg_index is None else 1 + peg_index]
         disk, _, _, x_axis, y_axis = self._static(ref)
         axis = torch.nn.functional.normalize(f[3:6], dim=0)
-        across = torch.where(axis[0].abs() < 0.99, x_axis, y_axis)
-        across = torch.nn.functional.normalize(across - (across * axis).sum() * axis, dim=0)
-        up = torch.linalg.cross(across, axis, dim=0)
+        safe_axis = axis
+        if command_axis is not None:
+            command_axis = np.asarray(command_axis)
+            if command_axis.shape != (3,) or not np.isfinite(command_axis).all() or np.linalg.norm(command_axis) <= 1e-8:
+                raise ValueError('finite nonzero command axis required')
+            safe_axis = torch.nn.functional.normalize(ref.new_tensor(command_axis), dim=0)
+        across = torch.where(safe_axis[0].abs() < 0.99, x_axis, y_axis)
+        across = torch.nn.functional.normalize(across - (across * safe_axis).sum() * safe_axis, dim=0)
+        up = torch.linalg.cross(across, safe_axis, dim=0)
         delta = disk @ torch.stack((across, up))
+        if self.spatial_actions:
+            axial = disk[:, 1:2] * .55
+            delta = delta * .85 + axial * safe_axis
         base = ref.new_tensor(nominal)
         candidate = base.expand(ROUTING_MPC_CANDIDATES, -1).clone()
         right = base[RIGHT_TRANSLATION]
@@ -384,6 +507,9 @@ class RoutingMPC:
         scale = feasible_room.amin(dim=-1, keepdim=True).clamp(0.0, 1.0)
         candidate[:, RIGHT_TRANSLATION] = (right + scale * delta).clamp(-1.0, 1.0)
         delta = candidate[:, RIGHT_TRANSLATION] - right
+        if self.spatial_actions:
+            rotation_axis = across if rotation_basis is None else ref.new_tensor(rotation_basis).T @ across
+            candidate[:, 21:24] = (base[21:24] + disk[:, :1] * .5 * rotation_axis).clamp(-1., 1.)
         previous = ref.new_zeros(3) if previous_residual is None else ref.new_tensor(previous_residual)
 
         start = end = None
@@ -391,15 +517,20 @@ class RoutingMPC:
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record(torch.cuda.current_stream(ref.device))
         model_start = perf_counter()
-        prediction = self.model.forward_candidates(state, candidate)
+        prediction = self.forecast(state, candidate)
         if end is not None:
             end.record(torch.cuda.current_stream(ref.device))
         cpu_inference_ms = (perf_counter() - model_start) * 1e3
 
         cost, risk, spread, future = self._scores(
             prediction, state, axis, f[:3], bore_index, delta, previous, tuple(active_pegs), expect_crossing,
-            existing_anchor_drift, failure_context,
+            existing_anchor_drift, failure_context, peg_index=peg_index, bore_margin_m=bore_margin_m,
         )
+        if self.spatial_actions:
+            cost = cost + .003 * (candidate[:, 21:24] - base[21:24]).square().sum(-1) / .06**2
+            if bore_index is not None:
+                tip_axial = (prediction['positions'][:, :, -1, -1].mean(1) - f[:3]) @ axis
+                cost = cost + .15 * torch.relu((.012 if expect_crossing else -.004) - tip_axial) / .02
         finite = torch.isfinite(cost) & torch.isfinite(risk) & torch.isfinite(spread)
         score = torch.where(finite, cost, torch.inf)
         # 0 is always the unmodified expert command. Marshal one candidate and
@@ -414,6 +545,8 @@ class RoutingMPC:
         valid_base, valid_best, base_cost, best_cost, risk_value, spread_value, best = payload[:7]
         candidate_command = nominal.copy()
         candidate_command[RIGHT_TRANSLATION] = payload[7:31][RIGHT_TRANSLATION]
+        if self.spatial_actions:
+            candidate_command[21:24] = payload[7:31][21:24]
 
         uncertainty_limit = min(0.012, max(0.001, float(self.calibration.get('uncertainty_limit_m', 0.012))))
         reason = 'applied'
@@ -479,4 +612,4 @@ def load_routing_mpc(path, device, *, variant: str):
     model = CosseratFGN(**kwargs)
     model.load_state_dict(data['model_state_dict'], strict=True)
     model.to(device).eval()
-    return RoutingMPC(model, calibration=data.get('calibration'), risk_aware=variant == 'full')
+    return RoutingMPC(model, calibration=data.get('calibration'), risk_aware=variant == 'full' or data.get('risk_v2') is True)

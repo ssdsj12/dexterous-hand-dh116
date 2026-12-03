@@ -318,26 +318,32 @@ def load_routing_episode(path: Path, *, sha256: str) -> tuple[dict, dict]:
     return metadata, samples
 
 
-def _split_rows(rows, holdout_ei, holdout_board_tilt):
-    """Keep lane/trial replicates together, including any group linked to a held-out condition."""
+def _split_rows(rows, holdout_ei, holdout_board_tilt, holdout_board=()):
+    """Keep lane/trial replicates and held-out micro-board poses together."""
     members = defaultdict(list)
     for row in rows:
-        members[(row['board'], row['wire_spec'], row['seed'])].append(row)
+        name = row['board']
+        group = (name,) if holdout_board and '@micro-' in name else (name, row['wire_spec'], row['seed'])
+        members[group].append(row)
 
     hard_test = set()
     matched_ei = set()
     matched_board_tilt = set()
+    matched_board = set()
     for group, entries in members.items():
         for row in entries:
             ei_keys = {ei for ei in holdout_ei if math.isclose(row['EI'], ei, rel_tol=1e-6)}
             board_key = (row['board'], row['tilt'])
-            if ei_keys or board_key in holdout_board_tilt:
+            if ei_keys or board_key in holdout_board_tilt or row['board'] in holdout_board:
                 hard_test.add(group)
+                if row['board'] in holdout_board:
+                    matched_board.add(row['board'])
                 matched_ei.update(ei_keys)
                 if board_key in holdout_board_tilt:
                     matched_board_tilt.add(board_key)
-    if matched_ei != set(holdout_ei) or matched_board_tilt != set(holdout_board_tilt):
-        raise ValueError('each requested EI and board/tilt holdout must have captured episodes')
+    if (matched_ei != set(holdout_ei) or matched_board_tilt != set(holdout_board_tilt)
+            or matched_board != set(holdout_board)):
+        raise ValueError('each requested material or board holdout must have captured episodes')
 
     # Hash the group identity so the split does not depend on input discovery order.
     nominal = sorted(members.keys() - hard_test, key=lambda key: hashlib.sha256(canonical_json(key).encode()).digest())
@@ -382,13 +388,14 @@ def _load_manifest_entry(base, entry, *, relative_file):
 
 
 def assemble_routing_manifest(
-    inputs: Iterable[Path], output_dir: Path, *, holdout_ei=(), holdout_board_tilt=(),
+    inputs: Iterable[Path], output_dir: Path, *, holdout_ei=(), holdout_board_tilt=(), holdout_board=(),
 ) -> Path:
     """Publish a self-contained dataset from native episode sidecars and verified bytes."""
     output_dir = Path(output_dir)
     if output_dir.exists():
         raise FileExistsError(output_dir)
     ei, board_tilt = _holdouts(holdout_ei, holdout_board_tilt)
+    boards = sorted({_text(board, 'holdout board') for board in holdout_board})
     sidecars = set()
     for value in inputs:
         path = Path(value)
@@ -424,11 +431,13 @@ def assemble_routing_manifest(
                 raise ValueError(f'routing episode SHA-256 changed during assembly: {source}')
             entries.append(dict(row, file=filename))
 
-        rows = _split_rows(entries, ei, board_tilt)
+        rows = _split_rows(entries, ei, board_tilt, boards)
         manifest = dict(
             schema=MANIFEST_SCHEMA, control_hz=CONTROL_HZ, holdout_ei=ei,
             holdout_board_tilt=board_tilt, episodes=rows,
         )
+        if boards:
+            manifest['holdout_board'] = boards
         _write_json_new(staged / 'manifest.json', manifest)
         staged.rename(output_dir)
     return output_dir / 'manifest.json'
@@ -450,6 +459,10 @@ def verify_routing_manifest(path: Path) -> dict:
         if row['episode_id'] in identities:
             raise ValueError('routing manifest contains duplicate episode ids')
         identities.add(row['episode_id'])
-    if rows != _split_rows(rows, ei, board_tilt):
+    boards = manifest.get('holdout_board', [])
+    if (not isinstance(boards, list) or any(not isinstance(board, str) or not board for board in boards)
+            or boards != sorted(set(boards))):
+        raise ValueError('invalid board holdout identities')
+    if rows != _split_rows(rows, ei, board_tilt, boards):
         raise ValueError('routing manifest contains inconsistent group or holdout assignments')
     return manifest

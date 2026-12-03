@@ -499,12 +499,28 @@ def _bore_patch_upper_bounds(
     return np.maximum(0.0, wire_radius_m - lower_sd + roundoff_m)
 
 
+def _split_bore_patch_corners(corners: np.ndarray) -> np.ndarray:
+    """Bisect each patch along its longer parameter direction."""
+    u = np.sum((corners[:, 1::2] - corners[:, ::2]) ** 2, axis=2).max(axis=1)
+    v = np.sum((corners[:, 2:] - corners[:, :2]) ** 2, axis=2).max(axis=1)
+    swap = v > u
+    corners[swap] = corners[swap][:, (0, 2, 1, 3)]
+    edge_mid = 0.5 * corners[:, ::2] + 0.5 * corners[:, 1::2]
+    children = np.empty((2, len(corners), 4, 3), dtype=np.float64)
+    children[0, :, ::2], children[0, :, 1::2] = corners[:, ::2], edge_mid
+    children[1, :, ::2], children[1, :, 1::2] = edge_mid, corners[:, 1::2]
+    return children.reshape(-1, 4, 3)
+
+
 def _bore_sweep_bounds(
     current: np.ndarray, previous: np.ndarray, spec: BoreSpec, wire_radius_m: float,
-    penetration_limit_m: float, roundoff_m: float, envelope: tuple[float, float, float],
+    penetration_limit_m: float, roundoff_m: float, envelope: tuple[float, float, float], *,
+    threshold_only: bool = False,
 ) -> tuple[float, float]:
     corners = np.stack((previous[:-1], previous[1:], current[:-1], current[1:]), axis=1)
     upper = _bore_patch_upper_bounds(corners, envelope, wire_radius_m, roundoff_m)
+    if threshold_only and np.all(upper <= penetration_limit_m):
+        return 0.0, float(upper.max())
     possible = upper > 0.0
     if not np.any(possible):
         return 0.0, 0.0
@@ -519,6 +535,8 @@ def _bore_sweep_bounds(
     remaining_centers = 4096
     for remaining_splits in range(23, -1, -1):
         sampled = max(sampled, float(mid_penetration.max()))
+        if threshold_only and sampled > penetration_limit_m:
+            break
         remaining_centers -= len(mid)
 
         # Signed distance is 1-Lipschitz in the meridian plane, and
@@ -539,15 +557,7 @@ def _bore_sweep_bounds(
 
         # Split the longer parameter direction, using the longer of its
         # two opposing edges. The same rule covers a stationary segment.
-        u = np.sum((corners[:, 1::2] - corners[:, ::2]) ** 2, axis=2).max(axis=1)
-        v = np.sum((corners[:, 2:] - corners[:, :2]) ** 2, axis=2).max(axis=1)
-        swap = v > u
-        corners[swap] = corners[swap][:, (0, 2, 1, 3)]
-        edge_mid = 0.5 * corners[:, ::2] + 0.5 * corners[:, 1::2]
-        children = np.empty((2, len(corners), 4, 3), dtype=np.float64)
-        children[0, :, ::2], children[0, :, 1::2] = corners[:, ::2], edge_mid
-        children[1, :, ::2], children[1, :, 1::2] = edge_mid, corners[:, 1::2]
-        corners = children.reshape(-1, 4, 3)
+        corners = _split_bore_patch_corners(corners)
         upper = np.minimum(np.tile(upper, 2), _bore_patch_upper_bounds(corners, envelope, wire_radius_m, roundoff_m))
         mid = corners.mean(axis=1)
         mid_penetration = wire_radius_m - axisymmetric_bushing_signed_distance(mid, spec)
@@ -556,9 +566,22 @@ def _bore_sweep_bounds(
     return sampled, max(sampled, settled_upper, float(upper.max()))
 
 
+def _bore_sweep_geometry(spec: BoreSpec, wire_radius_m: float) -> tuple[np.ndarray, tuple[float, float, float], float]:
+    center = np.asarray(spec.center_m, dtype=np.float64)
+    half_t = 0.5 * spec.axial_thickness_m
+    stations = spec.profile_stations()
+    radii = [radius for _, radius in stations] + [spec.outer_radius_m()]
+    if not all(map(math.isfinite, radii)) or not all(math.isfinite(y) for y, _ in stations):
+        raise ValueError('finite bore profile required')
+    envelope = (half_t, min(radii), max(radii))
+    bound_radius = math.hypot(half_t, max(map(abs, radii))) + wire_radius_m
+    return center, envelope, bound_radius
+
+
 def certify_bore_sweep(
     nodes_world: np.ndarray, spec: BoreSpec, *, previous_nodes_world: np.ndarray | None = None,
     wire_radius_m: float = 0.005, penetration_limit_m: float = 0.00015,
+    threshold_only: bool = False,
 ) -> dict:
     """Bound peak penetration of the capsule chain against the stationary analytic bore.
 
@@ -566,7 +589,8 @@ def certify_bore_sweep(
     frame, corresponding nodes travel linearly over the interval, sweeping
     a bilinear patch per segment. The sampled peak is a lower estimate.
     The upper bound covers the entire modeled interval, including any
-    unresolved region after refinement reaches its work cap.
+    unresolved region after refinement reaches its work cap. With threshold_only, stop
+    when the initial upper bound proves clearance or a sample proves a violation.
     """
     current = _sweep_nodes(nodes_world)
     previous = current if previous_nodes_world is None else _sweep_nodes(previous_nodes_world)
@@ -577,18 +601,11 @@ def certify_bore_sweep(
     if not math.isfinite(penetration_limit_m) or penetration_limit_m < 0.0:
         raise ValueError('nonnegative finite bore penetration limit required')
 
-    center = np.asarray(spec.center_m, dtype=np.float64)
-    half_t = 0.5 * spec.axial_thickness_m
-    stations = spec.profile_stations()
-    radii = [radius for _, radius in stations] + [spec.outer_radius_m()]
-    if not all(map(math.isfinite, radii)) or not all(math.isfinite(y) for y, _ in stations):
-        raise ValueError('finite bore profile required')
-    envelope = (half_t, min(radii), max(radii))
+    center, envelope, bound_radius = _bore_sweep_geometry(spec, wire_radius_m)
     low, high = current.min(axis=0), current.max(axis=0)
     if previous is not current:
         low = np.minimum(low, previous.min(axis=0))
         high = np.maximum(high, previous.max(axis=0))
-    bound_radius = math.hypot(half_t, max(map(abs, radii))) + wire_radius_m
     scale = max(1.0, np.abs(low).max(), np.abs(high).max(), np.abs(center).max(), bound_radius)
     roundoff_m = 64 * np.finfo(np.float64).eps * scale
 
@@ -602,8 +619,88 @@ def certify_bore_sweep(
         prior_local = local if previous is current else (previous - center) @ frame
         sampled, upper = _bore_sweep_bounds(
             local, prior_local, spec, wire_radius_m, penetration_limit_m, roundoff_m, envelope,
+            threshold_only=threshold_only,
         )
     return {'sampled_max_penetration_m': sampled, 'max_penetration_upper_bound_m': upper}
+
+
+def certify_bore_ensemble_clear(
+    previous: np.ndarray, predicted: np.ndarray, spec: BoreSpec, wire_radius_m: float,
+    penetration_limit_m: float = 0.00015,
+) -> bool:
+    """Apply the existing boolean gate independently to every ensemble member.
+
+    Each member keeps its own 4096-center and 24-layer caps. Only the operations
+    within one layer run on a combined, ragged candidate-cell array.
+    """
+    previous = _sweep_nodes(previous)
+    predicted = np.asarray(predicted, dtype=np.float64)
+    if (predicted.ndim != 3 or not len(predicted) or predicted.shape[1:] != previous.shape
+            or not np.isfinite(predicted).all()):
+        return False
+    if not math.isfinite(wire_radius_m) or wire_radius_m < 0.0:
+        raise ValueError('nonnegative finite wire radius required')
+    if not math.isfinite(penetration_limit_m) or penetration_limit_m < 0.0:
+        raise ValueError('nonnegative finite bore penetration limit required')
+
+    center, envelope, bound_radius = _bore_sweep_geometry(spec, wire_radius_m)
+    low = np.minimum(predicted.min(axis=1), previous.min(axis=0))
+    high = np.maximum(predicted.max(axis=1), previous.max(axis=0))
+    common_scale = max(1.0, np.abs(center).max(), bound_radius)
+    scale = np.maximum(common_scale, np.maximum(np.abs(low).max(axis=1), np.abs(high).max(axis=1)))
+    roundoff = 64 * np.finfo(np.float64).eps * scale
+    local_aabb_gap = np.maximum(0.0, np.maximum(low - center, center - high))
+    active = np.flatnonzero(
+        [math.hypot(*gap) <= bound_radius + eps for gap, eps in zip(local_aabb_gap, roundoff)]
+    )
+    if not len(active):
+        return True
+
+    frame = spec.frame
+    current = (predicted[active] - center) @ frame
+    prior = np.broadcast_to((previous - center) @ frame, current.shape)
+    corners = np.stack((prior[:, :-1], prior[:, 1:], current[:, :-1], current[:, 1:]), axis=2)
+    members = np.repeat(active, corners.shape[1])
+    corners = corners.reshape(-1, 4, 3)
+    upper = _bore_patch_upper_bounds(corners, envelope, wire_radius_m, roundoff[members])
+
+    # Keep the same initial patch accounting as the single-member certificate.
+    member_may_violate = upper.reshape(len(active), -1).max(axis=1) > penetration_limit_m
+    possible = (upper > 0.0) & np.repeat(member_may_violate, len(previous) - 1)
+    if not np.any(possible):
+        return True
+
+    corners, upper, members = corners[possible], upper[possible], members[possible]
+    mid = corners.mean(axis=1)
+    samples = np.concatenate((corners, mid[:, None]), axis=1)
+    initial_penetration = wire_radius_m - axisymmetric_bushing_signed_distance(samples, spec)
+    if np.any(initial_penetration > penetration_limit_m):
+        return False
+    mid_penetration = initial_penetration[:, -1]
+    remaining_centers = np.full(len(predicted), 4096)
+
+    for remaining_splits in range(23, -1, -1):
+        if np.any(mid_penetration > penetration_limit_m):
+            return False
+        remaining_centers -= np.bincount(members, minlength=len(predicted))
+        reach = np.linalg.norm(corners - mid[:, None], axis=2).max(axis=1)
+        upper = np.minimum(upper, mid_penetration + reach + roundoff[members])
+        refine = upper > penetration_limit_m
+        if not np.any(refine):
+            return True
+        corners, upper, members = corners[refine], upper[refine], members[refine]
+        active_counts = np.bincount(members, minlength=len(predicted))
+        # Any unresolved member keeps the full candidate outside the guard.
+        if remaining_splits == 0 or np.any(2 * active_counts > remaining_centers):
+            return False
+
+        corners = _split_bore_patch_corners(corners)
+        members = np.tile(members, 2)
+        envelope_bound = _bore_patch_upper_bounds(corners, envelope, wire_radius_m, roundoff[members])
+        upper = np.minimum(np.tile(upper, 2), envelope_bound)
+        mid = corners.mean(axis=1)
+        mid_penetration = wire_radius_m - axisymmetric_bushing_signed_distance(mid, spec)
+    return False
 
 
 def sweep_spatiotemporal_against_bore(

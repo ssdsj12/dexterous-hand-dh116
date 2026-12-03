@@ -217,3 +217,78 @@ def test_skill_gates_preserve_release_threshold_and_require_live_airborne_send()
                                                            right_index_n=0., right_other_n=.014))
     expert.peak_bore_conservative_upper_m = .000151
     assert not _skill_contact_gate("thread_send", expert, held)
+
+
+def test_spatial_guard_certifies_shared_wire_once_and_still_checks_left_pose(monkeypatch):
+    from functools import partial
+    from dh116.rl import routing_mpc
+    from dh116.rl.routing import _verify_spatial_routing_action
+
+    guard = object.__new__(routing_mpc.NativeRightWristGuard)
+    guard.centers = np.zeros((1, 3))
+    guard.radii = np.zeros(1)
+    guard.fixtures = ()
+    guard.bores = tuple(slot.bore for slot in preset_routing_boards()['horizontal_single_bore'].bores)
+    guard.table_top_m, guard.wire_radius_m = 0.3, 0.005
+    spec = guard.bores[0]
+    center = np.asarray(spec.center_m)
+    nodes = center + np.linspace(-0.15, 0.08, 41)[:, None] * spec.frame[:, 1]
+    nominal = np.zeros(24)
+    kwargs = dict(
+        nominal=nominal, nodes=nodes, q=np.ones((2, 6)),
+        pos=np.array([[0.5, 0., 0.6], [0.5, 0., 0.6]]), angles=np.zeros((2, 3)),
+        q_low=np.zeros(6), q_high=np.full(6, 2.0), anchor_pos=np.array([0.5, 0.0, 0.6]),
+        anchor_rot=np.eye(3), mount_limit=0.42, wrist_rate=0.25, angular_limit=1.42,
+        bore_axis=np.array([0., 1., 0.]), spatial=True,
+    )
+    upper_pose = [[0.500, 0.0, 0.600, 1., 0., 0., 0.]]
+    lower_pose = [[0.500, 0.0, 0.301, 1., 0., 0., 0.]]
+    right = partial(guard.verify, right_mesh_poses=upper_pose, **kwargs)
+    left_clear = partial(guard.verify, right_mesh_poses=upper_pose, **kwargs)
+    left_blocked = partial(guard.verify, right_mesh_poses=lower_pose, **kwargs)
+    real_sweep = routing_mpc.predict_bore_motion_clear
+    calls = []
+
+    def count_sweeps(*args):
+        calls.append(True)
+        return real_sweep(*args)
+
+    monkeypatch.setattr(routing_mpc, 'predict_bore_motion_clear', count_sweeps)
+    verify = _verify_spatial_routing_action
+    assert verify(nominal, nodes, right=right, left=left_clear, nominal=nominal) is None
+    assert len(calls) == 1
+    assert verify(nominal, nodes, right=right, left=left_blocked, nominal=nominal) == 'left_native_table_sdf'
+    assert len(calls) == 2
+    danger = nodes + 0.006 * spec.frame[:, 0]
+    assert verify(nominal, danger, right=right, left=left_clear, nominal=nominal) == 'native_bore_sweep'
+    assert len(calls) == 3
+
+
+def test_counterfactual_probe_has_a_bounded_causal_burst_and_stops_on_stage_change():
+    from dh116.rl.routing_mpc import RoutingActionProbe
+
+    probe = RoutingActionProbe(seed=19, probability=1.)
+    nominal = np.zeros(24)
+    started, choice = probe.propose('route_peg', nominal, np.array([1., 0., 0.]), np.eye(3))
+    assert started
+    length = probe.remaining + 1
+    assert 5 <= length <= 15
+    assert 0. < np.linalg.norm(choice[15:18]) <= .12
+    assert 0. < np.linalg.norm(choice[21:24]) <= .08
+    assert np.array_equal(choice[:15], nominal[:15])
+    for _ in range(length - 1):
+        new_burst, command = probe.propose('route_peg', nominal, np.array([1., 0., 0.]), np.eye(3))
+        assert not new_burst
+        np.testing.assert_allclose(command, choice)
+    assert probe.remaining == 0
+    new_burst, command = probe.propose('thread_pull', nominal, np.array([1., 0., 0.]), np.eye(3))
+    assert not new_burst and np.array_equal(command, nominal)
+
+
+def test_soft_wire_keeps_a_separate_planning_clearance():
+    from dh116.rl.routing_mpc import soft_wire_bore_margin_m
+
+    assert soft_wire_bore_margin_m(.005) == .0004
+    assert soft_wire_bore_margin_m(.009) == 0.
+    assert soft_wire_bore_margin_m(.015) == 0.
+    assert 0. < soft_wire_bore_margin_m(.006) < .0004

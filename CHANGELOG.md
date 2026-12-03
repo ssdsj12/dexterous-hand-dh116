@@ -1,5 +1,35 @@
 # Changelog
 
+## R20 guarded routing follow-up
+
+- Compute compact-board seating and transfer bounds from the mounted peg and board face. Record the nominal pull-through and the loss of prior peg support.
+- Confirm learned recovery risk over consecutive windows and keep immediate native safety rejection. Calibrate on grouped validation sequences.
+- Apply material-dependent soft-wire bore clearance to MPC prediction and preserve the native sweep qualification.
+- Recheck the original long board at 2/2 strict, preserve the historical 26/30 result, and bind the new native, stereo and skill receipts.
+- Pass 437 CPU and CUDA regression tests.
+
+## R19 routing experiments
+
+- Add compact peg and bore fixtures, held-out dimensions, stereo localization, and a visual-only industrial preview.
+- Record guarded counterfactual action bursts and freeze group-split coverage for peg and bore risk events.
+- Add recurrent Cosserat-FGN v2, material-coordinate contact motion, and shared CUDA candidate replay for MPC and DDIM.
+- Calibrate the H8 recovery head on validation windows and retain explicit native qualification and camera exit evidence.
+- Verify four same-seed nominal native policies, all 0/2 under strict qualification. DDIM reaches 11.16 ms P95 with 206 applied windows.
+- Bind a paired 64-lane tabletop matrix, with 5 strict passes and an intact compact-board pre-takeover failure record. Pass 432 CPU and CUDA tests.
+- Archive and revert the compact seating retreat trial after both held-out lanes fail to load the peg.
+
+## Routing qualification, tabletop collection and realistic preview — R17/R18
+
+- Report 13/30 strict R17 peg-and-bore tabletop trials over 15 paired seeds and preserve the complete recovery and sweep failures.
+- Latch the fixed fixture from ten stereo frames, gate fragment endpoints by visible arc and retain the actual RGB provenance and native exit status. Record the remaining receiver and bypass failures.
+- Move tabletop pickup outside the fixture row for the three-peg, two-bore route. Record measured first-peg contact and the zero-stage-completion boundary.
+- Add reproducible randomized tabletop boards, whole-board holdouts, risk-v2 Cosserat-FGN and a seven-channel fixture-frame skill layout decoded to canonical 24D controls.
+- Raise strict tabletop peg-and-bore completion to 26/30 on the same 15 paired seeds, with all 30 conservative sweeps below 0.15 mm.
+- Add the opt-in ACES studio profile. Verify the original collider/clock contract and archive a 1600×1000 native RGB hero frame. Record Kit shutdown exit −11 independently.
+- Seal the R18 tabletop corpus and archive the Cosserat-FGN and stereo student measurements.
+- Record four authenticated online skill aggregation rounds, fault outcomes and DDIM deadline measurements.
+- Queue paired native skill evaluation and CUDA regression on the permitted physical GPUs.
+
 ## Routing perception, material trials and skill learning — R16
 
 - Register stereo diagnostics, 14 naturally exiting specification trials, 14 controlled identification lanes, and the three-peg/two-bore failure boundary.

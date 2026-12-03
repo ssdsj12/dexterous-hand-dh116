@@ -57,18 +57,23 @@ def resolve_physical_gpu_uuid(gpu):
 
 
 @contextmanager
-def native_gpu_lock(gpu):
-    """Hold the legacy shared lock and the physical GPU's exclusive launch lock."""
+def native_gpu_lock(gpu, *, min_free_mib=None):
+    """Hold the per-device DH116 lock and verify occupancy or an explicit capacity floor."""
+    if min_free_mib is not None and (type(min_free_mib) is not int or min_free_mib < 8192):
+        raise ValueError('capacity admission requires at least 8192 free MiB')
     gpu_uuid = resolve_physical_gpu_uuid(gpu)
     if os.environ.get('CUDA_VISIBLE_DEVICES') != gpu_uuid:
         raise ValueError('CUDA_VISIBLE_DEVICES must match the verified physical GPU UUID')
     gpu_path = NATIVE_LOCK.with_name(f'dh116-isaac-{gpu_uuid}.lock')
     with native_file_lock(NATIVE_LOCK, shared=True), native_file_lock(gpu_path):
-        reported_uuid, memory_used = _physical_gpu_query(gpu_uuid, 'uuid,memory.used')
-        if reported_uuid != gpu_uuid or not memory_used.isascii() or not memory_used.isdecimal():
+        field = 'memory.used' if min_free_mib is None else 'memory.free'
+        reported_uuid, memory = _physical_gpu_query(gpu_uuid, f'uuid,{field}')
+        if reported_uuid != gpu_uuid or not memory.isascii() or not memory.isdecimal():
             raise ValueError(f'nvidia-smi did not verify physical GPU occupancy for {gpu_uuid}')
-        if int(memory_used) > 512:
+        if min_free_mib is None and int(memory) > 512:
             raise RuntimeError(f'physical GPU is occupied: {gpu_uuid}')
+        if min_free_mib is not None and int(memory) < min_free_mib:
+            raise RuntimeError(f'{gpu_uuid} has {memory} free MiB, requires {min_free_mib}')
         yield gpu_uuid
 
 

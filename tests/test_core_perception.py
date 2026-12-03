@@ -720,3 +720,172 @@ def test_routing_stereo_ignores_a_neighbor_outside_the_calibrated_work_volume():
     assert isolated.wire.valid and isolated.wire.tip_valid
     assert repeated.wire.reason == isolated.wire.reason
     np.testing.assert_array_equal(repeated.wire.points_m, isolated.wire.points_m)
+
+
+
+def test_routing_bore_marker_window_rejects_peer_without_snapping_center():
+    import numpy as np
+
+    from dh116.physics.bore import BoreSpec
+    from dh116.physics.routing_perception import (
+        BORE_MARKER_COLORS, BoreFitPrior, RoutedStereoEstimator, bore_marker_centers,
+    )
+
+    cal = _routing_stereo_calibration()
+    local = BoreSpec((0.124, -0.004, 0.77), (0.2, -0.13, 1.0))
+    peer = BoreSpec((-0.124, -0.004, 0.77), (0.2, -0.13, 1.0))
+    markers = [(pos, col) for bore in (local, peer)
+               for pos, col in zip(bore_marker_centers(bore), BORE_MARKER_COLORS, strict=True)]
+    images = _routing_rgb(cal, markers=markers)
+    opts = dict(grid_origin_m=(0.12, 0., 0.77), grid_axes_xyz=((1, 0, 0), (0, 1, 0)),
+                forward_hint_xyz=(0, 0, 1))
+    ambiguous, = RoutedStereoEstimator(cal, bore_priors=(BoreFitPrior('bore_0', **opts),)).estimate(*images)
+    assert ambiguous.bores[0].reason == 'ambiguous_markers'
+    prior = BoreFitPrior('bore_0', marker_search_half_extent_m=(0.09, 0.08, 0.06), **opts)
+    estimate, = RoutedStereoEstimator(cal, bore_priors=(prior,)).estimate(*images)
+    bore, = estimate.bores
+    assert bore.valid and bore.grid_cell == (0, 0)
+    assert np.linalg.norm(bore.center_m - local.center_m) < 0.007
+    assert abs(bore.center_m[0] - prior.grid_origin_m[0]) > 0.0005
+
+
+def test_routing_static_fixture_fusion_persists_during_occlusion_and_resets():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        BoreFitPrior, RoutingBoreEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter,
+        RoutingWireEstimate,
+    )
+
+    prior = BoreFitPrior('bore_0', (0.514, 0.480, 0.575))
+    fusion = RoutingStereoTemporalFilter((prior,))
+    absent = RoutingBoreEstimate('bore_0', reason='ambiguous_markers', occluded=True)
+    axis = np.array([0., 1., 0.])
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0), 0., None, None, False,
+                               False, 0., True, False, 'wire_not_observed', 0.)
+    fit = RoutingBoreEstimate('bore_0', axis_xyz=axis, valid=True, confidence=0.8,
+                              grid_cell=(0, 0), reprojection_rms_px=0.1)
+    raw = RoutingStereoEstimate(wire, (absent,), 'camera1')
+    assert not fusion.update(raw, timestamp_s=0., trial=0).bores[0].valid
+    for k in range(10):
+        center = np.array(prior.grid_origin_m) + [0.002 + 0.001 * (-1)**k, 0.003, 0.]
+        if k == 2:
+            center[1] += 0.05
+        observed = replace(fit, center_m=center, entry_m=center - 0.002 * axis,
+                           grid_cell=(1, 0) if k == 2 else (0, 0))
+        fused = fusion.update(replace(raw, bores=(observed,)), timestamp_s=(k + 1) / 60, trial=0)
+        assert (fused.bores[0].source == 'stereo_static_fixture_latch') == (k == 9)
+    locked = fusion.update(raw, timestamp_s=11 / 60, trial=0).bores[0]
+    assert locked.valid and locked.temporal_samples == 9 and locked.validation == 'occluded'
+    assert locked.center_m == pytest.approx([0.514 + (4 * 0.003 + 5 * 0.001) / 9, 0.483, 0.575])
+    bad = replace(fit, center_m=locked.center_m + [0., 0.05, 0.],
+                  entry_m=locked.entry_m + [0., 0.05, 0.], grid_cell=(1, 0))
+    for k in range(12, 15):
+        conflict = fusion.update(replace(raw, bores=(bad,)), timestamp_s=k / 60, trial=0).bores[0]
+        assert conflict.valid == (k < 14)
+        np.testing.assert_array_equal(conflict.center_m, locked.center_m)
+    assert conflict.validation == 'conflict_fallback'
+    assert not fusion.update(raw, timestamp_s=15 / 60, trial=0).bores[0].valid
+    recovered = fusion.update(replace(raw, bores=(observed,)), timestamp_s=16 / 60, trial=0).bores[0]
+    assert recovered.valid and recovered.validation == 'confirmed'
+    np.testing.assert_array_equal(recovered.center_m, locked.center_m)
+    assert not fusion.update(raw, timestamp_s=0., trial=1).bores[0].valid
+
+
+def test_routing_tip_filter_never_promotes_prediction_to_centerline_evidence():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    points = np.array([[0., 0.2, 0.7], [0., 0.4, 0.7]])
+    wire = RoutingWireEstimate(points, np.array([0, 0]), 0.2, points[-1],
+                               np.array([0., 1., 0.]), True, True, 0.99,
+                               False, False, 'ok', 0.99)
+    frame = RoutingStereoEstimate(wire, (), 'camera2')
+    fusion = RoutingStereoTemporalFilter((), wire_length_m=0.2)
+    fusion.update(frame, timestamp_s=0., trial=0)
+    moving = replace(wire, tip_m=wire.tip_m + [0., 0.002, 0.])
+    actual = fusion.update(replace(frame, wire=moving), timestamp_s=1 / 60, trial=0).wire
+    assert actual.tip_source == 'measured_filtered'
+    assert 0.4 < actual.tip_m[1] < moving.tip_m[1]
+    successive = replace(wire, tip_m=wire.tip_m + [0., 0.003, 0.])
+    actual = fusion.update(replace(frame, wire=successive), timestamp_s=2 / 60, trial=0).wire
+    absent = replace(wire, tip_valid=False, tip_m=None, tip_tangent_xyz=None, occluded=True)
+    missing = replace(frame, wire=absent)
+    predicted = fusion.update(missing, timestamp_s=3 / 60, trial=0).wire
+    assert predicted.tip_source == 'predicted' and predicted.tip_valid
+    assert predicted.tip_m[1] > actual.tip_m[1]
+    np.testing.assert_array_equal(predicted.points_m, absent.points_m)
+
+    from types import SimpleNamespace
+
+    from dh116.rl.routing import _RoutingStereo
+
+    camera = object.__new__(_RoutingStereo)
+    camera.calibration = SimpleNamespace(sha256='camera2')
+    camera.args = SimpleNamespace(wire_length_m=0.2)
+    camera.active_sample_count = camera.valid_wire_count = camera.valid_tip_count = camera.valid_bore_count = 0
+    camera.bore_frames = {'raw': 0, 'raw_usable': 0, 'usable': 0, 'latched': 0}
+    camera.audit_metrics = {}
+    camera.tip_sources = {}
+    camera.tip_rejections = {}
+    camera.grid_priors = ()
+    expert = SimpleNamespace(bores_by_id={})
+    obs, record = camera._observe(replace(frame, wire=predicted), missing, points, expert)
+    assert obs.wire_nodes_m is None and obs.tip_m is not None
+    assert record['raw_physical_reference_error']['wire']['tip_error_mm'] is None
+    low_centerline_confidence = replace(frame, wire=replace(predicted, confidence=0.10))
+    obs, _ = camera._observe(low_centerline_confidence, missing, points, expert)
+    np.testing.assert_array_equal(obs.tip_m, predicted.tip_m)
+    low_tip_confidence = replace(frame, wire=replace(predicted, tip_confidence=0.64))
+    obs, _ = camera._observe(low_tip_confidence, missing, points, expert)
+    assert obs.tip_m is None
+
+    with pytest.raises(ValueError, match='advance'):
+        fusion.update(missing, timestamp_s=3 / 60, trial=0)
+    clipped = replace(missing, wire=replace(absent, fov_clipped=True))
+    assert not fusion.update(clipped, timestamp_s=4 / 60, trial=0).wire.tip_valid
+    assert not fusion.update(missing, timestamp_s=6 / 60, trial=0).wire.tip_valid
+    assert not fusion.update(missing, timestamp_s=0., trial=1).wire.tip_valid
+    false_cap = replace(wire, occluded=True, visible_length_m=0.15, tip_m=wire.tip_m + [0., -0.10, 0.])
+    rejected = fusion.update(replace(frame, wire=false_cap), timestamp_s=1 / 60, trial=1).wire
+    assert not rejected.tip_valid and rejected.tip_rejection == 'occluded_fragment'
+
+def test_compact_stereo_recovers_unseen_bore_thickness_and_peg_endpoints():
+    import numpy as np
+
+    from dh116.env.routing import PegSpec
+    from dh116.physics.bore import BoreSpec
+    from dh116.physics.routing_perception import (
+        BORE_MARKER_COLORS, BORE_EXIT_MARKER_COLOR, PEG_MARKER_COLOR, BoreFitPrior,
+        RoutedStereoEstimator, RoutingStereoTemporalFilter, bore_exit_marker_center,
+        bore_marker_centers, peg_marker_centers,
+    )
+
+    cal = _routing_stereo_calibration()
+    prior = BoreFitPrior('bore_0', (.12, 0., .80), forward_hint_xyz=(0, 0, 1), measure_thickness=True)
+    estimator = RoutedStereoEstimator(cal, bore_priors=(prior,), observe_compact_peg=True)
+    peg = PegSpec('peg_0', (.080, -.082, .81), .016, .050)
+    bore = BoreSpec((.153, .024, .78), (.125, -.10, 1.), axial_thickness_m=.011)
+    tags = list(zip(bore_marker_centers(bore), BORE_MARKER_COLORS, strict=True))
+    tags += [(bore_exit_marker_center(bore), BORE_EXIT_MARKER_COLOR)]
+    tags += [(point, PEG_MARKER_COLOR) for point in peg_marker_centers(peg)]
+    estimate, = estimator.estimate(*_routing_rgb(cal, markers=tags))
+    assert estimate.bores[0].valid and estimate.peg.valid
+    assert np.linalg.norm(estimate.peg.center_m - peg.center_m) < .004
+    assert abs(estimate.peg.length_m - 2.*peg.half_length_m) < .004
+    assert abs(estimate.bores[0].axial_thickness_m - bore.axial_thickness_m) < .004
+    temporal = RoutingStereoTemporalFilter((prior,))
+    for i in range(10):
+        fused = temporal.update(estimate, timestamp_s=i / 60, trial=0)
+    assert fused.peg.temporal_samples == 10
+    missing, = estimator.estimate(*_routing_rgb(cal, markers=tags[:4]))
+    assert not missing.peg.valid and not missing.bores[0].valid
+    continued = temporal.update(missing, timestamp_s=1., trial=0)
+    assert continued.peg.valid and continued.bores[0].valid

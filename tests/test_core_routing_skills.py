@@ -57,7 +57,59 @@ def test_ddim_proposals_are_eager_deterministic_and_multimodal_given_seed():
     assert (first.abs() > 1.95).float().mean() < 0.30
 
 
-def test_diffusion_rank_executes_certified_control_and_preserves_nominal_if_rejected():
+@pytest.mark.parametrize('noisy', (False, True))
+def test_diffusion_window_staging_preserves_the_per_field_float32_inputs(noisy):
+    from dh116.rl.routing import _stage_diffusion_inputs
+    from dh116.rl.cosserat_fgn import perturb_routing_observation
+    from dh116.rl.routing_skills import apply_routing_residual, skill_condition, world_to_fixture_frame
+
+    nodes = np.linspace(-.3, .5, 41 * 6).reshape(41, 6)[:, ::2]
+    nodes[0, 0] = -0.
+    values = dict(
+        nodes_xyz=nodes, nodes_vel=nodes / 60., wrist_pos=nodes[:2],
+        wrist_rot=np.tile([1., 0., 0., 0.], (2, 1)), active_q=np.full((2, 6), .3),
+        wrist_angular_vel=np.zeros((2, 3)), per_finger_n=np.full((2, 5), .7),
+        palm_n=np.zeros(2), material=np.array([.005, .25, .009, 0., .05], dtype=np.float32),
+    )
+    fixtures = np.zeros((6, 13))
+    fixtures[:, 6] = -1.
+    fixtures[4, :7] = [.3, .1, .5, 0., 1., 0., 2.]
+    observation = values
+    if noisy:
+        sampled = perturb_routing_observation(
+            {key: torch.as_tensor(value, dtype=torch.float32)[None]
+             for key, value in dict(values, fixtures=fixtures).items()},
+            generator=torch.Generator().manual_seed(17),
+        )
+        observation = {key: value[0].numpy() for key, value in sampled.items()}
+    bore = observation.get('fixtures', fixtures)[4]
+    condition = skill_condition(observation, center_m=bore[:3], axis_xyz=bore[3:6], stage='thread_send')
+    values.update(fixtures=fixtures, rest_material_s=np.linspace(0., 1., 41),
+                  pad_poses=np.zeros((2, 6, 7)), contact_normal=np.zeros((2, 6, 3)),
+                  anchor_s=np.float64(.678), anchor_xyz=np.array([.3, .01, .25]))
+    nominal = np.linspace(-.6, .6, 24)
+    wrist, anchor = Rotation.from_euler('xyz', [[.2, -.1, .15], [0., .3, -.2]]).as_matrix()
+    controls = (condition, nominal, world_to_fixture_frame(bore[:3], bore[3:6]), wrist, anchor, fixtures[4, 3:6])
+
+    fgn_state, staged = _stage_diffusion_inputs(values, observation, controls, device='cpu')
+    previous = {key: torch.as_tensor(value, dtype=torch.float32)[None] for key, value in values.items()}
+    if noisy:
+        previous.update({key: torch.as_tensor(value, dtype=torch.float32)[None]
+                         for key, value in observation.items()})
+    host_inputs = tuple(torch.as_tensor(value, dtype=torch.float32) for value in controls)
+    assert fgn_state.keys() == previous.keys()
+    for actual, expected in zip((*fgn_state.values(), *staged), (*previous.values(), *host_inputs), strict=True):
+        assert actual.untyped_storage().data_ptr() == staged[0].untyped_storage().data_ptr()
+        assert torch.equal(actual.contiguous().view(torch.int32), expected.contiguous().view(torch.int32))
+    residual = torch.linspace(-.1, .1, 8 * 8 * 7).reshape(8, 8, 7)
+    original = apply_routing_residual(residual, *controls[1:5])
+    decoded = apply_routing_residual(residual, *staged[1:5])
+    assert torch.equal(decoded.view(torch.int32), original.view(torch.int32))
+
+
+@pytest.mark.parametrize('architecture', ('v1', 'v2'))
+def test_diffusion_rank_executes_certified_control_and_preserves_nominal_if_rejected(monkeypatch, architecture):
+    from dh116.rl import cosserat_fgn, routing_skills
     from dh116.rl.routing_skills import RoutingDDIM, SKILL_CONDITION_SIZE, choose_diffusion
     from dh116.rl.cosserat_fgn import CosseratFGN
     from dh116.rl.routing_mpc import RoutingMPC
@@ -79,17 +131,41 @@ def test_diffusion_rank_executes_certified_control_and_preserves_nominal_if_reje
         'anchor_s': torch.tensor([-1.]), 'anchor_xyz': torch.zeros(1,3),
     }
     model = RoutingDDIM().eval()
-    mpc = RoutingMPC(CosseratFGN(position_model="cv_residual", action_chunk=True).eval(), risk_aware=False, latency_limit_ms=5000.)
+    mpc = RoutingMPC(CosseratFGN(position_model="cv_residual", action_chunk=True, architecture=architecture).eval(),
+                     risk_aware=False, latency_limit_ms=5000.)
+    if architecture == 'v2':
+        original_scores = mpc._scores
+
+        def score_with_safer_expert(*args, **kwargs):
+            score, risk, spread, future = original_scores(*args, **kwargs)
+            assert len(score) == 7
+            score[-1] = -10.
+            return score, risk, spread, future
+
+        monkeypatch.setattr(mpc, '_scores', score_with_safer_expert)
     nominal = np.zeros(24)
     calls = []
     def check(action, prediction):
         assert prediction.shape == (4, n, 3)
         calls.append(action)
         return 'native_fixture_sdf'
+    fixture_sdf = cosserat_fgn.fixture_signed_distance
+    sdf_shapes = []
+
+    def record_sdf(positions, fixtures):
+        sdf_shapes.append(positions.shape)
+        return fixture_sdf(positions, fixtures)
+
+    monkeypatch.setattr(cosserat_fgn, 'fixture_signed_distance', record_sdf)
+    monkeypatch.setattr(routing_skills, 'fixture_signed_distance', record_sdf)
     result = choose_diffusion(model, torch.zeros(1, SKILL_CONDITION_SIZE), np.eye(3), mpc, state, nominal,
         stage='thread_send', bore_index=0, guard=check, generator=torch.Generator().manual_seed(2),
         deadline_ms=5000.)
-    assert calls and result.reason == 'native_fixture_sdf'
+    assert sdf_shapes == [((7 if architecture == 'v2' else 8), 8, n, 3)], sdf_shapes
+    if architecture == 'v2':
+        assert not calls and result.reason == 'expert_lower_cost'
+    else:
+        assert calls and result.reason == 'native_fixture_sdf'
     np.testing.assert_array_equal(result.action, nominal)
 
 
@@ -108,8 +184,17 @@ def test_recovery_target_survives_the_masked_action_boundary():
     }
     value = prepare_skill_windows({'radius': 0.005, 'Lg': 0.25}, samples)
     assert value['mask'][0, :3].tolist() == [True, False, False]
-    assert value['risk_mask'][0, :3].tolist() == [True, True, False]
-    assert value['risk'][0, :2].tolist() == [False, True]
+    assert value['risk_mask'][0, :3].tolist() == [True, False, False]
+    assert value['risk'][0, 0]
+    assert not value['risk_mask'][0, 1]
+
+    from dh116.rl.routing_skills import LOCAL_RESIDUAL_LAYOUT
+
+    local = prepare_skill_windows({'radius': 0.005, 'Lg': 0.25}, samples, action_layout=LOCAL_RESIDUAL_LAYOUT)
+    assert local['actions'].shape == (1, 8, 7)
+    assert local['noisy_actions'].shape == (1, 8, 7)
+    assert not np.array_equal(local['noisy_condition'], local['condition'])
+    assert local['delayed_observation'].tolist() == [False]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='native RGB arrives on CUDA')
@@ -134,3 +219,187 @@ def test_stereo_observation_downsizes_cuda_rgb_and_keeps_actual_camera_calibrati
     assert np.all(sensors['left_rgb'] == 64) and np.all(sensors['right_rgb'] == 128)
     assert sensors['image_valid'].tolist() == [True, True]
     np.testing.assert_allclose(sensors['intrinsics'][0, :2, 2], [.5, .5])
+
+
+def test_local_wrist_rotvec_feed_round_trips_and_preserves_other_controls():
+    from dh116.rl.routing_skills import apply_routing_residual, encode_routing_residual, world_to_fixture_frame
+
+    direction = np.array([0.18, 0.95, 0.26])
+    frame = world_to_fixture_frame(np.zeros(3), direction)
+    anchor = Rotation.from_euler('xyz', [0.2, -0.3, 0.4]).as_matrix()
+    wrist = anchor @ Rotation.from_euler('XYZ', [-0.31, 0.22, 0.49]).as_matrix()
+    teacher = np.linspace(-0.28, 0.29, 24)
+    # Only the right-hand wrist plus both fixture-axis feed channels are learned.
+    nominal = np.r_[np.full(12, 0.15), teacher[12:15], np.zeros(3), np.full(3, -0.05), np.zeros(3)]
+    encoded = encode_routing_residual(teacher, frame, wrist, anchor, rotation_increment_rad=0.016)
+    decoded = apply_routing_residual(encoded, nominal, frame, wrist, anchor, rotation_increment_rad=0.016)
+    assert encoded.shape == (7,)
+    np.testing.assert_allclose(decoded[12:18], teacher[12:18], atol=2e-7)
+    np.testing.assert_allclose(decoded[21:24], teacher[21:24], atol=2e-7)
+    np.testing.assert_array_equal(decoded[:12], nominal[:12])
+    np.testing.assert_array_equal(decoded[18:21], nominal[18:21])
+    batch = torch.as_tensor(encoded, dtype=torch.float32).expand(8, 8, 7)
+    result = apply_routing_residual(batch, nominal, frame, wrist, anchor, rotation_increment_rad=0.016)
+    assert result.shape == (8, 8, 24)
+    torch.testing.assert_close(result[0, -1], torch.from_numpy(decoded).float(), atol=2e-5, rtol=1e-4)
+
+
+def test_r18_action_chunks_and_stereo_augmentation_stay_in_sensor_contract():
+    from dh116.rl.routing_skills import (
+        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, STEREO_FIELDS, augment_routing_stereo, make_routing_skill,
+    )
+
+    condition = torch.zeros(2, SKILL_CONDITION_SIZE)
+    chunk = make_routing_skill('chunk', action_layout=LOCAL_RESIDUAL_LAYOUT)
+    actions, logits = chunk(condition)
+    assert actions.shape == (2, 8, 7) and logits.shape == (2, 8)
+    diffuser = make_routing_skill('diffusion', action_layout=LOCAL_RESIDUAL_LAYOUT)
+    proposal = diffuser.propose(condition[:1], generator=torch.Generator().manual_seed(2))
+    assert proposal.shape == (8, 8, 7) and torch.isfinite(proposal).all()
+    cameras = torch.full((2, 3, 32, 32), 130, dtype=torch.uint8)
+    sensors = dict(
+        left_rgb=cameras, right_rgb=cameras, image_valid=torch.ones(2, 2, dtype=torch.bool),
+        intrinsics=torch.eye(3).repeat(2, 2, 1, 1), world_from_camera=torch.eye(4).repeat(2, 2, 1, 1),
+        proprio=torch.zeros(2, 30), subgoal=torch.zeros(2, 5), wire=torch.zeros(2, 13),
+    )
+    outputs = augment_routing_stereo(sensors, generator=torch.Generator().manual_seed(10))
+    assert outputs.keys() == STEREO_FIELDS and cameras.unique().tolist() == [130]
+    assert outputs['left_rgb'].dtype == torch.uint8 and not torch.equal(outputs['left_rgb'], cameras)
+    torch.testing.assert_close(outputs['intrinsics'], sensors['intrinsics'])
+    stereo = make_routing_skill('stereo', action_layout=LOCAL_RESIDUAL_LAYOUT)
+    stereo_action, force = stereo(outputs)
+    assert stereo_action.shape == (2, 8, 7) and force.shape == (2, 12)
+    with pytest.raises(ValueError, match='privileged'):
+        stereo(dict(outputs, contact_target=force))
+
+
+def test_paired_skill_evaluation_keeps_clean_and_noisy_takeover_cases_distinct(tmp_path):
+    from scripts.evaluate_routing import _summarize, _validate
+
+    base = dict(board='horizontal_single_bore', split='unseen_board', seed=11, micro_seed=7601,
+                micro_fixtures=1, micro_angle_profile='tabletop_v2', skill_takeover='thread_send')
+    plan = dict(policies={'expert': None}, cases=[
+        dict(base, id='send_clean', skill_perturbation='clean'),
+        dict(base, id='send_noisy', skill_perturbation='noisy'),
+    ])
+    _validate(plan)
+    rows, groups = _summarize(plan, tmp_path)
+    assert len(rows) == len(groups) == 2
+    assert {group['skill_perturbation'] for group in groups} == {'clean', 'noisy'}
+    assert all(group['skill_takeover'] == 'thread_send' and group['verified_episodes'] == 0 for group in groups)
+    plan['cases'][1]['micro_angle_profile'] = 'legacy'
+    with pytest.raises(ValueError, match='mixes geometry profiles'):
+        _validate(plan)
+
+
+def test_stereo_unqualified_validation_preserves_provenance_and_group_isolation(tmp_path):
+    import json
+
+    from dh116.rl.routing_data import file_sha256
+    from dh116.rl.routing_skills import LOCAL_RESIDUAL_LAYOUT
+    from scripts.train_routing_skills import load_stereo_data
+
+    def write(path, obj):
+        path.write_text(json.dumps(obj) + '\n')
+        return file_sha256(path)
+
+    def fixture(name, seed):
+        run = tmp_path / name
+        native = run / 'native'
+        native.mkdir(parents=True)
+        file = 'stereo_skill_lane0.npz'
+        rgb = np.full((1, 3, 16, 24), 140, dtype=np.uint8)
+        np.savez(native / file, left_rgb=rgb, right_rgb=rgb, image_valid=np.ones((1, 2), dtype=bool),
+                 intrinsics=np.zeros((1, 2, 3, 3)), world_from_camera=np.zeros((1, 2, 4, 4)),
+                 proprio=np.zeros((1, 30)), subgoal=np.zeros((1, 5)), wire=np.zeros((1, 13)),
+                 expert_local_action=np.zeros((1, 24)), expert_local_residual=np.zeros((1, 7)),
+                 contact_target=np.zeros((1, 12)), control_step=np.array([10]))
+        board_sha, calibration_sha = 'a' * 64, 'b' * 64
+        frame_sha = write(native / 'stereo_frames.jsonl', {
+            'stage': 'thread_send', 'physical_time_s': 1 / 6, 'trial': 0, 'env': 0, 'window': 10,
+            'clock': {'simulation_time': 1 / 6, 'frame_id': 10, 'render_frame_number': 10},
+            'observation': {'calibration_sha256': calibration_sha, 'bores': [{'valid': True, 'confidence': .95}]},
+        })
+        attempt_sha = write(run / 'attempt.json', {
+            'board_spec_sha256': board_sha, 'seed': seed, 'collect_stereo_skills': True,
+            'bundle_meta': {'wire_ei_n_m2': .009}, 'micro_seed': None, 'micro_fixtures': None,
+            'trials': 1, 'num_envs': 1,
+        })
+        capture = dict(source='native_tiled_reader', file=file, sha256=file_sha256(native / file), samples=1,
+                       trial=0, env_id=0, seed=seed, board_spec_sha256=board_sha, micro_seed=None,
+                       micro_fixtures=None, ei=.009, calibration_sha256=calibration_sha)
+        write(native / 'result.json', {
+            'failure': None, 'close_mode': 'normal', 'ppo_updates': 0, 'lifetime_released_before_close': True,
+            'acquisition': {'routing_control': {'stereo_skill_captures': [capture]},
+                            'perception': {'frames_sha256': frame_sha, 'calibration_sha256': calibration_sha}},
+        })
+        write(native / 'source_freeze_audit.json', {
+            'startup_checked': True, 'admissible': True, 'drift': [], 'attempt_sha256': attempt_sha,
+        })
+        write(run / 'process_exit.json', {'returncode': -11})
+        write(native / 'app_close_returned.json', {'app_close_returned': True})
+        return run
+
+    fit, validation = fixture('fit', 51), fixture('validation', 52)
+    settings = dict(stride=1, device='cpu', unqualified_train=(fit,), action_layout=LOCAL_RESIDUAL_LAYOUT)
+    partitions, audit, sources = load_stereo_data([], [], [], unqualified_val=(validation,), **settings)
+    assert audit['train']['origins'] == audit['val']['origins'] == 1
+    assert partitions['val']['expert_local_residual'].shape == (1, 8, 7)
+    assert [row['split'] for row in sources] == ['train', 'val']
+    assert all(row['process_exit'] == -11 and not row['qualification'] for row in sources)
+    assert not (validation / 'routing_receipt.json').exists()
+    with pytest.raises(ValueError, match='shares a training initial condition'):
+        load_stereo_data([], [], [], unqualified_val=(fit,), **settings)
+    with pytest.raises(ValueError, match='overlaps a holdout'):
+        load_stereo_data([], [], [52], unqualified_val=(validation,), **settings)
+
+
+def test_recovery_calibration_chooses_threshold_for_next_window_events():
+    from scripts.train_routing_skills import _best_recovery_threshold
+
+    scores = np.array([.02, .04, .16, .20, .24, .65])
+    labels = np.array([False, False, True, True, False, False])
+    threshold = _best_recovery_threshold(scores, labels)
+    assert threshold == pytest.approx(.16)
+    predicted = scores >= threshold
+    assert np.count_nonzero(predicted & labels) == 2
+    assert np.count_nonzero(predicted) == 4
+    assert _best_recovery_threshold(scores, np.zeros_like(labels)) is None
+
+
+def test_recovery_requires_consecutive_windows_and_hysteresis():
+    from dh116.rl.routing_skills import RoutingRecoveryGate
+
+    gate = RoutingRecoveryGate()
+    for step, signal in enumerate((True, False, True, True, True)):
+        assert gate.update(step, 'thread_send', high=signal, keep=signal) == (step == 4)
+    assert gate.update(5, 'thread_send', high=False, keep=True)
+    assert gate.update(6, 'thread_send', high=False, keep=False)
+    assert not gate.update(7, 'thread_send', high=False, keep=False)
+    assert not gate.update(9, 'thread_send', high=True, keep=True)
+    assert not gate.update(10, 'thread_send', high=True, keep=True)
+    assert not gate.update(11, 'thread_bypass', high=True, keep=True)
+
+
+
+def test_h8_validation_applies_the_same_recovery_debounce_as_deployment():
+    from scripts.train_routing_skills import _confirmed_recovery_windows
+
+    scores = np.array([.95, .80, .95, .70, .70, .70, .66, .30, .30])
+    start = np.array([True, False, True, False, False, False, False, False, False])
+    assert _confirmed_recovery_windows(scores, start, .70).tolist() == [
+        False, False, False, False, True, True, True, True, False,
+    ]
+
+
+
+def test_h8_calibration_caps_persistent_false_positive_rate():
+    from scripts.train_routing_skills import _best_confirmed_recovery_threshold, _confirmed_recovery_windows
+
+    scores = np.full(12, .8)
+    labels = np.arange(12) == 4
+    known = np.ones(12, dtype=bool)
+    start = np.arange(12) == 0
+    threshold = _best_confirmed_recovery_threshold(scores, labels, known, start)
+    selected = _confirmed_recovery_windows(scores, start, threshold)
+    assert not selected[~labels].any()

@@ -344,3 +344,117 @@ def test_chunk_scoring_distinguishes_actions_only_after_they_are_applied():
         torch.testing.assert_close(result[key][0], single[key][0, :, :8])
         torch.testing.assert_close(result[key][0, :, :4], result[key][1, :, :4])
         assert not torch.equal(result[key][0, :, 4:], result[key][1, :, 4:])
+
+
+
+def test_routing_sensor_noise_is_bounded_and_preserves_native_inputs():
+    state = _state(batch=3)
+    original = {key: tensor.clone() for key, tensor in state.items()}
+    noise = _api().perturb_routing_observation(state, generator=torch.Generator().manual_seed(31))
+    node_displacement = (noise['nodes_xyz'] - state['nodes_xyz']).norm(dim=-1)
+    assert (node_displacement[:, :-1] >= 0.001 - 1e-7).all()
+    assert (node_displacement[:, :-1] <= 0.0025 + 1e-7).all()
+    assert ((node_displacement[:, -1] >= 0.002 - 1e-7) & (node_displacement[:, -1] <= 0.004 + 1e-7)).all()
+    displacement = (noise['fixtures'][:, [1, 4], :3] - state['fixtures'][:, [1, 4], :3]).norm(dim=-1)
+    assert ((displacement >= 0.0015 - 1e-7) & (displacement <= 0.0025 + 1e-7)).all()
+    cosine = (noise['fixtures'][:, [1, 4], 3:6] * state['fixtures'][:, [1, 4], 3:6]).sum(-1)
+    angle_deg = torch.rad2deg(cosine.clamp(-1.0, 1.0).acos())
+    assert ((angle_deg >= 0.999) & (angle_deg <= 2.001)).all()
+    torch.testing.assert_close(noise['fixtures'][:, [0, 2, 3, 5]], state['fixtures'][:, [0, 2, 3, 5]])
+    lg_relative = (noise['material'][:, 1] / state['material'][:, 1] - 1.).abs()
+    assert ((lg_relative >= 0.05) & (lg_relative <= 0.10)).all()
+    for key, tensor in original.items():
+        assert torch.equal(tensor, state[key])
+
+
+def test_routing_mpc_peg_commands_are_normal_to_native_axis_with_noisy_fixture():
+    import numpy as np
+    from dh116.rl.routing_mpc import RoutingMPC
+
+    state = _state()
+    state['fixtures'][0, 1, 3:6] = torch.tensor([0.999, 0.035, 0.017])
+    model = _api().CosseratFGN(variant='data').eval()
+    actions = []
+    run = model.forward_candidates
+
+    def capture(scene, proposal):
+        actions.append(proposal.detach().numpy())
+        return run(scene, proposal)
+
+    model.forward_candidates = capture
+    mpc = RoutingMPC(model, latency_limit_ms=1000)
+    axis = np.array([1.0, 0., 0.])
+    choice = mpc.choose(state, np.zeros(24), peg_index=0, command_axis=axis, guard=lambda *args: None)
+    assert choice.candidates == 32
+    np.testing.assert_allclose(actions[0][:, 15:18] @ axis, 0., atol=2e-7)
+    assert np.any(np.abs(actions[0][:, 16:18]) > 0.0)
+
+
+def test_spatial_guard_keeps_fingers_fixed_and_rechecks_native_bore(monkeypatch):
+    import numpy as np
+    from dh116.rl import routing_mpc
+
+    guard = object.__new__(routing_mpc.NativeRightWristGuard)
+    guard.centers = np.zeros((1, 3))
+    guard.radii = np.zeros(1)
+    guard.fixtures = guard.bores = ()
+    guard.table_top_m, guard.wire_radius_m = 0.3, 0.005
+    nominal = np.zeros(24)
+    action = nominal.copy()
+    action[13], action[16], action[22] = 0.05, 0.10, 0.05
+    history = dict(nominal=nominal, nodes=np.zeros((3, 3)), right_mesh_poses=[[0.5, 0.0, 0.6, 1., 0., 0., 0.]],
+                   q=np.ones((2, 6)), pos=np.array([[.5, 0., .6], [.5, 0., .6]]), angles=np.zeros((2, 3)),
+                   q_low=np.zeros(6), q_high=np.full(6, 2.0), anchor_pos=np.array([.5, 0., .6]), anchor_rot=np.eye(3),
+                   mount_limit=.42, wrist_rate=.25, angular_limit=1.42, bore_axis=np.array([0., 1., 0.]))
+    monkeypatch.setattr(routing_mpc, 'predict_bore_motion_clear', lambda *args: False)
+    assert guard.verify(action, history['nodes'], **history) == 'action_contract'
+    assert guard.verify(action, history['nodes'], spatial=True, **history) == 'native_bore_sweep'
+    action[0] = 0.001
+    assert guard.verify(action, history['nodes'], spatial=True, **history) == 'action_contract'
+
+def test_v2_candidate_forecast_is_causal_and_members_respond_independently():
+    torch.manual_seed(62)
+    api = _api()
+    model = api.CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval()
+    state = _state(81)
+    actions = torch.zeros(3, 10, 24)
+    actions[1, 3:, 16] = 0.15
+    actions[2, 3:, 16] = -0.15
+    with torch.no_grad():
+        result = model.forward_candidates(state, actions)
+        assert result['positions'].shape == (3, 4, 10, 81, 3)
+        torch.testing.assert_close(result['positions'][0, :, :3], result['positions'][1, :, :3])
+        response = result['positions'][1, :, -1, -1] - result['positions'][2, :, -1, -1]
+        assert response[:, 1].mean() > 1e-6
+        assert response.std(dim=0).norm() > 1e-7
+
+
+def test_v2_noise_contains_clean_examples_and_no_positive_radial_floor():
+    state = _state(81, batch=96)
+    rng = torch.Generator().manual_seed(24)
+    perturbed = _api().perturb_routing_observation(state, generator=rng, clean_probability=.35)
+    displacement = (perturbed['nodes_xyz'] - state['nodes_xyz']).norm(dim=-1)
+    clean = displacement.amax(dim=-1) == 0.
+    assert 15 < clean.sum() < 54
+    assert (displacement[~clean, -1] < .001).any()
+    assert (displacement[:, -1] <= .0040001).all()
+    assert torch.equal(perturbed['fixtures'][clean], state['fixtures'][clean])
+    assert torch.equal(perturbed['wrist_rot'][clean], state['wrist_rot'][clean])
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='native CUDA candidate replay')
+def test_v2_candidate_replay_consumes_fresh_state_and_actions():
+    from dh116.rl.routing_mpc import RoutingMPC
+
+    controller = RoutingMPC(_api().CosseratFGN(architecture='v2', action_chunk=True).cuda().eval())
+    scene = {name: value.cuda() for name, value in _state(81).items()}
+    actions = torch.zeros((6, 8, 24), device='cuda')
+    with torch.inference_mode():
+        baseline = controller.forecast(scene, actions)['positions'].clone()
+        actions[:, :, 15] = 0.12
+        moved = dict(scene, nodes_xyz=scene['nodes_xyz'] + scene['nodes_xyz'].new_tensor([0., 0.001, 0.]))
+        reused = controller.forecast(moved, actions)['positions'].clone()
+        eager = controller.model.forward_candidates(moved, actions)['positions']
+    assert len(controller._candidate_graphs) == 1
+    assert next(iter(controller._candidate_graphs.values())) is not None
+    torch.testing.assert_close(reused, eager)
+    assert not torch.allclose(baseline, reused)

@@ -386,6 +386,7 @@ def physical_gpus(tmp_path, monkeypatch):
         1: 'GPU-1d290889-01ad-85ec-f69d-bfe9e1762c5e',
     }
     memory = {}
+    free = {}
     occupancy_queries = []
     monkeypatch.setattr(lifecycle, 'NATIVE_LOCK', tmp_path / 'dh116-isaac-single-instance.lock')
 
@@ -394,13 +395,14 @@ def physical_gpus(tmp_path, monkeypatch):
         selector = argv[2]
         if argv[3] == '--query-gpu=index,uuid':
             return f'{selector}, {uuids[int(selector)]}\n'
-        assert argv[3] == '--query-gpu=uuid,memory.used'
+        assert argv[3] in ('--query-gpu=uuid,memory.used', '--query-gpu=uuid,memory.free')
         assert selector in uuids.values()
         occupancy_queries.append(selector)
-        return f'{selector}, {memory.get(selector, 0)}\n'
+        value = free if argv[3].endswith('memory.free') else memory
+        return f'{selector}, {value.get(selector, 0)}\n'
 
     monkeypatch.setattr(subprocess, 'check_output', query)
-    return SimpleNamespace(uuids=uuids, memory=memory, occupancy_queries=occupancy_queries)
+    return SimpleNamespace(uuids=uuids, memory=memory, free=free, occupancy_queries=occupancy_queries)
 
 
 def test_native_gpu_lock_excludes_same_gpu_and_allows_distinct_gpus(physical_gpus, monkeypatch):
@@ -478,3 +480,20 @@ def test_cleanup_clock_accepts_installed_float32_sdk_step_without_accepting_neig
     assert _clock(lambda: row, step) == row
     with pytest.raises(ValueError):
         _clock(lambda: dict(row, sdk_time_s=(step + 1) * dt), step)
+
+
+def test_native_gpu_capacity_opt_in_still_requires_exclusive_dh116_owner(physical_gpus, monkeypatch):
+    from dh116.env.lifecycle import native_gpu_lock
+
+    gpu_uuid = physical_gpus.uuids[0]
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', gpu_uuid)
+    physical_gpus.memory[gpu_uuid] = 13000
+    physical_gpus.free[gpu_uuid] = 9600
+    with pytest.raises(RuntimeError, match='physical GPU is occupied'), native_gpu_lock(0):
+        pytest.fail('default admission remains exclusive')
+    with native_gpu_lock(0, min_free_mib=9500):
+        with pytest.raises(BlockingIOError), native_gpu_lock(0, min_free_mib=9500):
+            pytest.fail('capacity admission cannot share an active DH116 launch')
+    physical_gpus.free[gpu_uuid] = 9499
+    with pytest.raises(RuntimeError, match='free MiB'), native_gpu_lock(0, min_free_mib=9500):
+        pytest.fail('insufficient capacity must fail closed')

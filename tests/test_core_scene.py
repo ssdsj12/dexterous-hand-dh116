@@ -516,3 +516,140 @@ def test_power_raised_supports_keep_the_rod_and_wrist_reset_on_the_same_height_c
         assert values[x, y, z - 1] < 0 < values[x, y, z + 1]
     assert raised['manifest_sha256'] != source['manifest_sha256']
     assert source['archive']['task']['support_scene']['clearance_m'] == pytest.approx(.060)
+
+
+def test_compact_fixture_lengths_are_physical_and_old_board_dimensions_stay_fixed():
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards, random_routing_micro_board
+    from dh116.physics.bore import build_convex_bore_sectors
+
+    presets = preset_routing_boards()
+    legacy = presets['one_peg_one_bore']
+    assert 2. * legacy.pegs[0].half_length_m == pytest.approx(.310)
+    assert legacy.bores[0].bore.axial_thickness_m == pytest.approx(.004)
+    compact = presets['one_peg_one_bore_compact']
+
+    def strut_length(board):
+        bore = board.bores[0].bore
+        strut = build_convex_bore_sectors(bore)['strut_world']
+        front = board.board_center_m[0] + .5 * board.board_size_m[0]
+        assert strut['start_m'][0] == pytest.approx(front)
+        return np.linalg.norm(np.subtract(strut['end_m'], strut['start_m']))
+
+    assert .080 <= 2. * compact.pegs[0].half_length_m <= .100
+    assert .070 <= strut_length(compact) <= .090
+    boards = [random_routing_micro_board(seed, fixture_count=2, angle_profile='compact_v3') for seed in range(12)]
+    assert len(set(boards)) == len(boards)
+    for board in boards:
+        peg, bore = board.pegs[0], board.bores[0].bore
+        assert board.name == compact.name
+        assert .060 <= 2. * peg.half_length_m <= .140
+        assert .012 <= peg.radius_m <= .018
+        assert .045 <= strut_length(board) <= .130
+        assert .004 <= bore.axial_thickness_m <= .012
+        assert peg.center_m[0] - peg.half_length_m == pytest.approx(bore.board_front_x_m)
+
+
+@pytest.mark.parametrize('board_name', ('one_peg_one_bore', 'one_peg_one_bore_compact'))
+def test_routing_realistic_render_profile_preserves_native_collision_and_wire_radius(board_name):
+    pytest.importorskip('pxr.Usd')
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
+
+    from dh116.env.cameras import rod_preview_mesh
+    from dh116.env.routing import author_routing_fixtures_usd, author_routing_realistic_visuals, preset_routing_boards
+    from dh116.rl.routing import _needs_routing_cameras
+
+    from types import SimpleNamespace
+
+    camera_only = SimpleNamespace(perception_mode='ground_truth', routing_policy='expert', collect_stereo_skills=False)
+    assert not _needs_routing_cameras(camera_only)
+    camera_only.render_profile = 'realistic'
+    assert _needs_routing_cameras(camera_only)
+    board = preset_routing_boards()[board_name]
+    fixtures = board.to_support_scene_dict()
+    stage = Usd.Stage.CreateInMemory()
+    stage.SetTimeCodesPerSecond(480.)
+    world_physics = UsdPhysics.Scene.Define(stage, '/World/Physics')
+    world_physics.CreateGravityMagnitudeAttr(9.81)
+    world_physics.CreateGravityDirectionAttr(Gf.Vec3f(0., 0., -1.))
+    env = '/World/envs/env_0'
+    table = UsdGeom.Cube.Define(stage, f'{env}/Table')
+    table.CreateSizeAttr(1.)
+    table.AddScaleOp().Set(Gf.Vec3d(1.3, 1.8, .3))
+    UsdPhysics.CollisionAPI.Apply(table.GetPrim())
+    pad = UsdGeom.Cube.Define(stage, f'{env}/rightHand/finger23_link/Pad')
+    UsdPhysics.CollisionAPI.Apply(pad.GetPrim())
+    author_routing_fixtures_usd(stage, env, fixtures, [0., 0., 0.], {'mu_s': 0.70, 'mu_k': 0.50})
+
+    def collision_contract():
+        profile = {}
+        for prim in stage.Traverse():
+            attributes = tuple(
+                (attr.GetName(), repr(attr.Get())) for attr in prim.GetAuthoredAttributes()
+                if attr.GetName().startswith(('physx', 'physics:', 'xformOp'))
+                or prim.HasAPI(UsdPhysics.CollisionAPI) and attr.GetName() in (
+                    'points', 'axis', 'radius', 'height', 'size', 'faceVertexCounts', 'faceVertexIndices',
+                )
+            )
+            if attributes or prim.HasAPI(UsdPhysics.CollisionAPI):
+                if not prim.GetPath().pathString.startswith('/World/Look/'):
+                    binding = prim.GetRelationship('material:binding:physics')
+                    profile[str(prim.GetPath())] = (
+                        prim.GetTypeName(),
+                        tuple(schema for schema in prim.GetAppliedSchemas() if schema.startswith(('Physics', 'Physx'))),
+                        attributes, tuple(binding.GetTargets()) if binding else (),
+                    )
+        return profile, stage.GetTimeCodesPerSecond()
+
+    assert not stage.GetPrimAtPath('/World/Look')
+    before = collision_contract()
+    cable = author_routing_realistic_visuals(stage, env, [0., 0., 0.], board, '/World/Look')
+    assert cable.GetPrim().GetName() == 'OrangePVC'
+    assert collision_contract() == before
+    assert fixtures == board.to_support_scene_dict()
+    assert not any(prim.HasAPI(UsdPhysics.CollisionAPI) for prim in Usd.PrimRange(stage.GetPrimAtPath('/World/Look')))
+    assert UsdShade.MaterialBindingAPI(pad).ComputeBoundMaterial('full')[0].GetPrim().GetName() == 'Silicone'
+
+    sleeve = UsdGeom.Mesh.Get(stage, '/World/Look/Realistic/bore_0_NylonBushing')
+    spec = board.bores[0].bore
+    local = (np.array(sleeve.GetPointsAttr().Get()) - spec.center_m) @ spec.frame
+    radii = np.linalg.norm(local[:, [0, 2]], axis=1)
+    assert radii.min() == pytest.approx(spec.inner_radius_m, abs=6e-8)
+    assert np.ptp(local[:, 1]) == pytest.approx(spec.axial_thickness_m, abs=6e-8)
+
+    nodes = np.array([[0., 0., 0.], [0., 0.0125, 0.], [0., 0.025, 0.]])
+    default, _ = rod_preview_mesh(nodes, .005)
+    display, _ = rod_preview_mesh(nodes, .005, sides=48)
+    assert len(default) == 12 * len(nodes) and len(display) == 48 * len(nodes)
+    assert np.allclose(np.linalg.norm(display[:, [0, 2]], axis=1), .005, atol=1e-9)
+    assert np.allclose(display.reshape((-1, 48, 3)).mean(axis=1), nodes, atol=1e-8)
+
+def test_routing_realistic_resolves_all_purpose_on_native_instanced_hand():
+    pytest.importorskip('pxr.Usd')
+    from pxr import Usd, UsdGeom, UsdShade
+
+    from dh116.env.contracts import PROJECT_ROOT
+    from dh116.env.routing import author_routing_realistic_visuals, preset_routing_boards
+
+    stage = Usd.Stage.CreateInMemory()
+    env = '/World/envs/env_0'
+    hand = UsdGeom.Xform.Define(stage, f'{env}/rightHand').GetPrim()
+    asset = PROJECT_ROOT / 'assets/fixed_dual_panda_dh116_v1/dependencies/3046ad2ed855_DH116_right.usd'
+    hand.GetReferences().AddReference(str(asset))
+    link = f'{env}/rightHand/base_link'
+    visuals = stage.GetPrimAtPath(f'{link}/visuals')
+    collisions = stage.GetPrimAtPath(f'{link}/collisions')
+    geometry = next(prim for prim in Usd.PrimRange(visuals, Usd.TraverseInstanceProxies())
+                    if prim.IsA(UsdGeom.Gprim))
+    geometry_path = geometry.GetPath()
+    collision_before = tuple(str(prim.GetPath()) for prim in Usd.PrimRange(collisions, Usd.TraverseInstanceProxies()))
+
+    board = preset_routing_boards()['one_peg_one_bore_compact']
+    author_routing_realistic_visuals(stage, env, [0., 0., 0.], board, '/World/Look')
+    material = UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(geometry_path)).ComputeBoundMaterial(
+        UsdShade.Tokens.allPurpose,
+    )[0]
+    assert material.GetPrim().GetName() == 'SatinAnodizedHand'
+    assert not visuals.IsInstance() and collisions.IsInstance()
+    assert tuple(str(prim.GetPath()) for prim in Usd.PrimRange(collisions, Usd.TraverseInstanceProxies())) == collision_before

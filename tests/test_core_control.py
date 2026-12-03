@@ -1784,14 +1784,14 @@ def test_bypass_palm_release_preserves_measured_separation_with_loaded_thumb():
     controller.advance(age_s=0.35, left_force_n=0.15, exposed_m=0.030, threaded=True, fingers_ready=True)
     residual = dict(mesh='right.base_link', normal_on_wire_world=[0.0, 0.0, -1.0])
     thumb = np.array([-0.6, -0.8, 0.0])
-    motion = controller.select_palm_motion(
+    motion = controller.select_contact_relief(
         residual=residual, thumb_normal=thumb, fingers_unloaded=False, clearance=lambda offset: 0.002,
     )
     offset = np.asarray(motion['offset_m'])
     assert offset[2] > 0.009
     assert offset @ thumb < 0.0
     assert motion['clearance_m'] == pytest.approx(0.002)
-    assert controller.select_palm_motion(
+    assert controller.select_contact_relief(
         residual=residual, thumb_normal=None, fingers_unloaded=True, clearance=lambda offset: 0.0,
     ) is None
 
@@ -1894,3 +1894,276 @@ def test_kit_post_close_camera_diagnostics_do_not_grant_native_qualification(tmp
     assert row["provisional_observations"]["physical_completed"] == 1
     assert row["provisional_observations"]["skills"]["learned_actions"] == 12
     assert row["verified_episodes"] == row["strict_successes"] == row["physical_completed"] == 0
+
+
+
+def test_routing_material_span_keeps_right_grasp_and_reserves_slack():
+    import numpy as np
+
+    from dh116.rl.routing import _fit_routing_material_span
+
+    right = np.array([0.505, 0.385, 0.710])
+    left = np.array([0.482, -0.085, 0.710])
+    stance = np.stack((left, right))
+    span_m = 0.444
+    chord = _fit_routing_material_span(stance, span_m)
+    np.testing.assert_array_equal(chord[1], right)
+    assert chord[0, 1] > left[1]
+    assert np.linalg.norm(chord[1] - chord[0]) == pytest.approx(span_m - 0.012)
+
+    peg_top = np.array([0.492, 0.175, 0.599])
+    seated = _fit_routing_material_span(stance, span_m, peg_top)
+    np.testing.assert_array_equal(seated[1], right)
+    assert left[1] < seated[0, 1] <= peg_top[1] - 0.065
+    np.testing.assert_array_equal(seated[0, [0, 2]], left[[0, 2]])
+    assert np.linalg.norm(seated - peg_top, axis=1).sum() == pytest.approx(span_m - 0.012)
+    np.testing.assert_array_equal(_fit_routing_material_span(seated, span_m + 0.001, peg_top), seated)
+    np.testing.assert_array_equal(stance, np.stack((left, right)))
+
+
+def test_routing_material_span_moves_right_when_left_setback_is_exhausted():
+    import numpy as np
+
+    from dh116.rl.routing import _fit_routing_material_span
+
+    peg_top = np.array([0.492, 0.175, 0.599])
+    stance = np.array([[0.482, -0.030, 0.515], [0.505, 0.460, 0.710]])
+    span_m = 0.350
+    projected = _fit_routing_material_span(stance, span_m, peg_top)
+
+    assert projected[0, 1] == pytest.approx(peg_top[1] - 0.065)
+    assert peg_top[1] < projected[1, 1] < stance[1, 1]
+    np.testing.assert_array_equal(projected[:, 2], stance[:, 2])
+    assert np.linalg.norm(projected - peg_top, axis=1).sum() == pytest.approx(span_m - 0.012)
+
+
+
+def test_slalom_tabletop_pickup_clears_outer_peg_tip_and_retains_route_order():
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import plan_board_route
+
+    board = preset_routing_boards()['slalom_three_guided']
+    pickup_x = 0.430 + board.tabletop_x_shift_m
+    peg_tip_x = max(peg.center_m[0] + peg.half_length_m for peg in board.pegs)
+    assert pickup_x - peg_tip_x >= 0.030
+    plan = plan_board_route(board)
+    assert plan['visited_order'] == ['peg_0', 'bore_0', 'peg_1', 'peg_2', 'bore_1']
+    assert plan['dp_matches_enumeration']
+
+
+
+def test_slalom_terminal_departure_audits_and_moves_outward_before_rising(monkeypatch, horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl import routing
+
+    expert, _, pads, contacts, wire = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['slalom_three_guided']
+    expert._enter('terminal_regrasp', 0.0, pads)
+    captured_waypoints = []
+
+    def audit(meshes, poses, fixtures, offset, table_z, *, trajectory):
+        captured_waypoints.extend((offset, *trajectory))
+        return 0.002
+
+    monkeypatch.setattr(routing, '_bypass_release_clearance', audit)
+    wrist = pads['right']['base_pos']
+    target, _, _ = expert.step(1.45, wire, pads, contacts, right_mesh_poses=np.zeros((1, 7)))
+
+    np.testing.assert_allclose(captured_waypoints, [[0.080, 0, 0], [0.080, 0, 0.085]], atol=1e-12)
+    np.testing.assert_allclose(target[1] - wrist, [0.080, 0, 0], atol=1e-12)
+
+
+
+def test_routing_material_span_follows_recessed_right_station_without_dragging_left(
+    horizontal_routing_handoff,
+):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, _, _, _ = horizontal_routing_handoff
+    peg = preset_routing_boards()['one_peg_one_bore'].pegs[0]
+    expert.stage = 'route_peg'
+    expert.ledger.set_initial_anchors(0.48, 0.925)
+    expert.rest_material_s = np.linspace(0.0, 1.0, 81)
+    expert.cmd_pos = np.array([[0.482, -0.030, 0.710], [0.505, 0.385, 0.710]])
+    requested = expert.cmd_pos.copy()
+    nodes = np.column_stack((np.full(81, 0.505), expert.rest_material_s - 0.484, np.full(81, 0.710)))
+    pads = {side: dict(base_pos=pos, base_rot=np.eye(3))
+            for side, pos in zip(('left', 'right'), requested, strict=True)}
+
+    contacts = dict(right_thumb_n=1.2, right_index_n=1.0, right_thumb_station_m=0.869,
+                    right_index_station_m=0.869, fixture_loads_n={})
+    expert._limit_material_span(pads, np.zeros((2, 3)), nodes, peg=peg, contacts=contacts)
+
+    np.testing.assert_array_equal(expert.cmd_pos[0], requested[0])
+    assert expert.cmd_pos[1, 1] < requested[1, 1]
+    assert np.linalg.norm(expert.cmd_pos[1] - expert.cmd_pos[0]) == pytest.approx(0.869 - 0.48 - 0.012)
+    stats = expert.material_span_by_stage['route_peg']
+    assert stats['max_right_station_recession_mm'] == pytest.approx(56.0)
+    assert stats['min_commanded_slack_mm'] == pytest.approx(12.0)
+    assert expert.ledger.right_station_m == 0.925
+
+    fitted = expert.cmd_pos.copy()
+    expert.cmd_pos = requested.copy()
+    contacts.update(right_thumb_station_m=0.820, right_index_station_m=0.820)
+    nodes[:, 1] += 0.049
+    expert._limit_material_span(pads, np.zeros((2, 3)), nodes, peg=peg, contacts=contacts)
+    np.testing.assert_array_equal(expert.cmd_pos, fitted)
+
+
+
+@pytest.mark.parametrize('right_station_m', [0.925, 0.8775])
+def test_slalom_first_peg_keeps_the_right_wrist_outside_the_remaining_pegs(right_station_m):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['slalom_three_guided']
+    plan = plan_board_route(board)
+    outside_x = max(peg.center_m[0] + peg.half_length_m for peg in board.pegs) + 0.040
+    poses = np.array([[outside_x, -0.225, 0.710, 1, 0, 0, 0],
+                      [outside_x, 0.185, 0.710, 1, 0, 0, 0]])
+    expert = SingleLaneRoutingExpert(
+        0, board, plan, start_mode='tabletop', wire_length_m=1.0,
+        wire_radius_m=0.005, anchor_poses_wxyz=poses,
+        initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+    )
+    expert.air_regrasp_pivots = np.zeros((2, 3))
+    expert.ledger.set_initial_anchors(0.4375, right_station_m)
+    pads = {side: dict(base_pos=row[:3], base_rot=np.eye(3))
+            for side, row in zip(('left', 'right'), poses, strict=True)}
+    contacts = dict(fixture_loads_n={}, table_n=0.0, left_total_n=1.0,
+                    right_thumb_n=1.0, right_index_n=1.0,
+                    right_thumb_station_m=0.9125, right_index_station_m=0.925)
+    outside_wire = np.column_stack((np.full(81, outside_x), np.linspace(-0.5, 0.5, 81), np.full(81, 0.71)))
+    expert._enter('route_peg', 0.0, pads)
+    cmd_pos, _, _ = expert.step(2.45, outside_wire, pads, contacts)
+
+    assert plan['subgoals'][0]['entry_region']['center_xyz_m'][0] - 1e-12 <= cmd_pos[0, 0] < outside_x
+    assert cmd_pos[1, 0] == pytest.approx(outside_x)
+    assert cmd_pos[0, 2] < board.pegs[0].center_m[2]
+    assert np.linalg.norm(cmd_pos[1] - cmd_pos[0]) <= right_station_m - 0.4375 - 0.012 + 1e-12
+
+
+
+def test_routing_peg_bypass_relaxes_exclusive_middle_finger_along_a_clear_measured_normal(
+    horizontal_routing_handoff, monkeypatch,
+):
+    import numpy as np
+
+    import dh116.rl.routing as routing
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.terminal_airborne_pinch = True
+    wire = np.asarray(bore.center_m) + np.linspace(-0.955, 0.045, 81)[:, None] * bore.frame[:, 1]
+    expert._enter('thread_bypass', 0.0, pads)
+    expert.bypass_fixtures = ({},)
+    expert.bypass_start_pocket = pads['right']['pocket'] + [0.003, 0.0, 0.0]
+    measured_q = np.array([0.62, 0.015, 0.17, 1.15, 1.15, 1.15])
+    pads['right']['active_q_rad'] = measured_q
+    expert.cmd_q[1] = measured_q
+    contacts.update(right_thumb_n=0.02, right_other_n=1.161, right_palm_n=0.0,
+                    right_digit_loads_n=[0.02, 0.0, 1.161, 0.0, 0.0])
+    contacts['right_residual_contact'] = {
+        'mesh': 'right.finger32_link', 'node': 72, 'mesh_load_n': 1.161,
+        'normal_on_wire_world': [0.0, 0.0, -1.0],
+    }
+    poses = np.zeros((0, 7))
+    fixture_checks = []
+
+    def fixture_clearance(meshes, poses, fixtures, delta, table_z):
+        fixture_checks.append(delta.copy())
+        return 0.002
+
+    monkeypatch.setattr(routing, '_bypass_release_clearance', fixture_clearance)
+    monkeypatch.setattr(routing, '_bypass_wire_clearance', lambda *args, **kwargs: np.array([-0.001]))
+    expert.step(0.60, wire, pads, contacts, right_mesh_poses=poses)
+    assert expert.bypass_normal_stroke is None
+    assert not fixture_checks
+
+    contacts.update(right_thumb_n=0.0, right_digit_loads_n=[0.0, 0.0, 1.161, 0.0, 0.0])
+    expert.step(0.70, wire, pads, contacts, right_mesh_poses=poses)
+    assert expert.bypass_normal_stroke is None
+    assert fixture_checks
+    monkeypatch.setattr(routing, '_bypass_wire_clearance', lambda *args, **kwargs: np.array([0.001]))
+    _, _, q = expert.step(0.81, wire, pads, contacts, right_mesh_poses=poses)
+    motion = expert.bypass_normal_stroke
+    assert motion['mesh'] == 'right.finger32_link'
+    np.testing.assert_allclose(motion['offset_m'], [0.0, 0.0, 0.004], atol=1e-12)
+    np.testing.assert_allclose(fixture_checks[-1], [0.003, 0.0, 0.004], atol=1e-12)
+    np.testing.assert_array_equal(q[1], measured_q)
+    assert expert.bypass_unclamped_s is None
+
+
+
+def test_one_peg_rim_retry_uses_loaded_contact_before_the_mouth_and_only_retracts_once(
+    horizontal_routing_handoff,
+):
+    import numpy as np
+
+    expert, _, _, _, _ = horizontal_routing_handoff
+    mouth = np.array([0.0017, -0.0070, 0.0119])
+    expert.feed_insertion_m = 0.0
+    for _ in range(5):
+        assert expert._rim_retry_target(mouth, threaded=False, load_n=0.49, jaws_loaded=True) is None
+        assert expert._rim_retry_target(mouth, threaded=False, load_n=1.55, jaws_loaded=False) is None
+    for _ in range(3):
+        assert expert._rim_retry_target(mouth, threaded=False, load_n=1.55, jaws_loaded=True) is None
+    backoff = expert._rim_retry_target(mouth, threaded=False, load_n=1.55, jaws_loaded=True)
+    assert backoff == pytest.approx(-0.010)
+    assert expert._rim_retry_target(mouth, threaded=False, load_n=0.0, jaws_loaded=True) == backoff
+    expert.feed_insertion_m = backoff
+    assert expert._rim_retry_target(mouth, threaded=False, load_n=0.0, jaws_loaded=True) is None
+    expert.feed_insertion_m = 0.0
+    for _ in range(5):
+        assert expert._rim_retry_target(mouth, threaded=False, load_n=1.55, jaws_loaded=True) is None
+
+
+
+def test_one_peg_rim_retry_keeps_commanded_radial_pose_and_blends_alignment_back(horizontal_routing_handoff):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+
+    expert, _, _, _, _ = horizontal_routing_handoff
+    hold_pos = np.array([[0.480, 0.040, 0.515], [0.505, 0.350, 0.620]])
+    hold_rot = Rotation.from_rotvec([[0., 0., 0.13], [0.08, 0., 0.]]).as_matrix()
+    expert.cmd_pos = hold_pos.copy()
+    expert.cmd_rot = hold_rot.copy()
+    expert.radial_integral[:] = [0.009, -0.044]
+    tip_at_rim = np.array([0.0017, -0.0070, 0.0119])
+    for _ in range(4):
+        expert._rim_retry_target(tip_at_rim, threaded=False, load_n=1.55, jaws_loaded=True)
+
+    expert.feed_insertion_m = -0.010
+    target = hold_pos + np.array([0.0, -0.010, 0.0])
+    updated = target + np.array([0.002, 0.0, 0.044])
+    updated_rot = hold_rot @ Rotation.from_rotvec([[0.2, 0., 0.], [0.2, 0., 0.]]).as_matrix()
+    expert.cmd_pos, expert.cmd_rot = updated.copy(), updated_rot.copy()
+    expert._blend_rim_retry_pose(np.array([0., 1., 0.]), blend=0.0)
+    np.testing.assert_array_equal(expert.cmd_pos, target)
+    np.testing.assert_array_equal(expert.cmd_rot, hold_rot)
+    np.testing.assert_array_equal(expert.radial_integral, [0.009, -0.044])
+
+    expert.cmd_pos, expert.cmd_rot = updated.copy(), updated_rot.copy()
+    expert._blend_rim_retry_pose(np.array([0., 1., 0.]), blend=0.5)
+    np.testing.assert_allclose(expert.cmd_pos, 0.5 * (target + updated))
+    relative = Rotation.from_matrix(hold_rot.transpose(0, 2, 1) @ expert.cmd_rot)
+    np.testing.assert_allclose(relative.magnitude(), [0.1, 0.1])
+
+
+def test_compact_peg_depth_follows_measured_front_and_free_end():
+    from dh116.env.routing import PegSpec
+    from dh116.rl.routing import _compact_peg_depth
+
+    peg = PegSpec('peg_0', (.435, .175, .578), half_length_m=.030)
+    assert _compact_peg_depth(.410, peg, .39, .005) == pytest.approx(.428)
+    assert _compact_peg_depth(.410, peg, .50, .005) == pytest.approx(.453)
+    assert _compact_peg_depth(.410, peg, .440, .005) == pytest.approx(.440)
