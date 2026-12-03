@@ -288,7 +288,8 @@ def test_counterfactual_probe_has_a_bounded_causal_burst_and_stops_on_stage_chan
 def test_soft_wire_keeps_a_separate_planning_clearance():
     from dh116.rl.routing_mpc import soft_wire_bore_margin_m
 
-    assert soft_wire_bore_margin_m(.005) == .0004
+    assert soft_wire_bore_margin_m(.005) == .00065
     assert soft_wire_bore_margin_m(.009) == 0.
+    assert 0. < soft_wire_bore_margin_m(.009, gravity_length_m=.215) <= .00065
     assert soft_wire_bore_margin_m(.015) == 0.
-    assert 0. < soft_wire_bore_margin_m(.006) < .0004
+    assert 0. < soft_wire_bore_margin_m(.006) < .00065

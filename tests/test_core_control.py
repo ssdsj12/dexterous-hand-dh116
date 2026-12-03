@@ -2167,3 +2167,14 @@ def test_compact_peg_depth_follows_measured_front_and_free_end():
     assert _compact_peg_depth(.410, peg, .39, .005) == pytest.approx(.428)
     assert _compact_peg_depth(.410, peg, .50, .005) == pytest.approx(.453)
     assert _compact_peg_depth(.410, peg, .440, .005) == pytest.approx(.440)
+
+
+
+def test_r21_compact_seating_target_stays_rootward_of_centre():
+    from dh116.env.routing import PegSpec
+    from dh116.rl.routing import _compact_seat_depth
+
+    nominal = PegSpec('peg_0', (.465, .175, .578), .016, .045, 'above')
+    assert _compact_seat_depth(.420, nominal, .005) == pytest.approx(.45825)
+    short = PegSpec('peg_0', (.435, .175, .578), .018, .030, 'above')
+    assert .423 <= _compact_seat_depth(.405, short, .006) <= .447

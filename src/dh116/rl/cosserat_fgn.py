@@ -447,7 +447,8 @@ class CosseratFGN(nn.Module):
             # Propagate a commanded boundary motion through the free cable tail
             # using material distance, including nodes outside the contact graph.
             contact = torch.softmax(-to_pad.square().sum(-1) / .018**2, dim=1)
-            strength = torch.where(pad_seen[..., 0], loads.clamp_min(0.), 0.)
+            boundary_strength = state.get('pad_contact_proximity', loads).clamp_min(0.)
+            strength = torch.where(pad_seen[..., 0], boundary_strength, 0.)
             contact = (contact.reshape(batch, count, 2, 6) * strength[:, None]).sum(-1)
             contact = contact / contact.sum(dim=1, keepdim=True).clamp_min(1e-9)
             station = state['rest_material_s']
@@ -462,7 +463,8 @@ class CosseratFGN(nn.Module):
                                  selected, influence, contact_velocity)
         return _EncodedScene(rod, wrist, fixture, scene, hand_to_rod, pad)
 
-    def _decode_v2(self, encoded: _EncodedScene, state: Mapping[str, Tensor], action: Tensor) -> dict[str, Tensor]:
+    def _decode_v2(self, encoded: _EncodedScene, state: Mapping[str, Tensor], action: Tensor, *,
+                   guidance_only=False) -> dict[str, Tensor]:
         commands = action[:, None].expand(-1, self.horizon, -1) if action.ndim == 2 else action
         batch, steps = commands.shape[:2]
         hand_actions = torch.cat((
@@ -524,6 +526,9 @@ class CosseratFGN(nn.Module):
             twist = twist + torch.where(state['material_twist_mask'], state['material_twist'], 0.)[:, None, None]
         pooled = torch.stack(scenes, dim=2)
         outcome = (pooled.flatten(1, 2) @ self.v2_outcome).reshape(self.ensemble, batch, steps, 7).transpose(0, 1)
+        anchor = .012 * outcome[..., 0]
+        if guidance_only:
+            return dict(positions=positions, anchor_drift=anchor, failure_logits=outcome[..., 2:])
         global_state = pooled.transpose(0, 1)
         contact = self.v2_contact(torch.cat((
             global_state[..., None, :].expand(-1, -1, -1, 2, -1),
@@ -534,7 +539,6 @@ class CosseratFGN(nn.Module):
             global_state[..., None, :].expand(-1, -1, -1, 5, -1), fixture,
         ), dim=-1))
         active = state['fixtures'][:, None, None, 1:, 6] >= 0.
-        anchor = .012 * outcome[..., 0]
         exposure = .04 * F.softplus(outcome[..., 1] - 2.)
         tangents, _ = _rod_tangents(positions)
         return dict(

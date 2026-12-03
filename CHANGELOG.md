@@ -1,5 +1,13 @@
 # Changelog
 
+## R21 physics-guided diffusion
+
+- Guide the last two DDIM reverse steps with gradients of a shared Cosserat-FGN encoding, then rank the H8 proposals under the original native safety checks.
+- Compare pure, reranked and guided DDIM with shared sensor-only skill weights and matched native seeds. Bind 14/30 verified matrix cells and retain the remaining cell statuses.
+- Bring compact-board seating toward the peg root and retain measured board clearance. Record residual peg-route loss and the original long-board 2/2 strict check.
+- Increase the soft-wire predictive clearance buffer and calibrate H8 recovery on an expanded, disjoint validation split.
+- Pass 441 CPU and CUDA tests.
+
 ## R20 guarded routing follow-up
 
 - Compute compact-board seating and transfer bounds from the mounted peg and board face. Record the nominal pull-through and the loss of prior peg support.

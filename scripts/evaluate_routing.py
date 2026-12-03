@@ -12,10 +12,10 @@ import subprocess
 import sys
 
 from dh116.env.contracts import PROJECT_ROOT, ProjectPaths
-from dh116.rl.routing import _wilson_95_ci
+from dh116.rl.routing import ROUTING_FGN_DIFFUSION_POLICIES, ROUTING_SKILL_POLICIES, _wilson_95_ci
 
 
-POLICIES = ('bc', 'dagger', 'chunk', 'diffusion', 'stereo')
+POLICIES = ROUTING_SKILL_POLICIES
 SPLITS = ('train', 'in_distribution', 'unseen_board', 'unseen_material', 'recovery')
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]+\Z')
 
@@ -122,6 +122,7 @@ def read_evaluation_attempt(directory):
         max_slip_mm=max((lane['max_left_anchor_slip_mm'] for lane in lanes
                          if lane['max_left_anchor_slip_mm'] is not None), default=None),
         max_penetration_mm=max(lane['peak_bore_conservative_upper_bound_mm'] for lane in lanes),
+        mean_pulled_through_mm=math.fsum(lane['pulled_through_mm'] for lane in lanes) / len(lanes),
         recovery_triggers=skills.get('recovery_triggers', 0),
         native_expert_recoveries=sum(len(lane['recovery_attempts']) for lane in lanes),
         perturbation_windows=skills.get('perturbation_windows', 0),
@@ -201,8 +202,14 @@ def _validate(plan):
                 raise ValueError('expert cannot load learned parameters')
         elif not isinstance(weights, str):
             raise ValueError(f'{name} needs its own checkpoint file')
-    if 'diffusion' in policies and 'fgn_checkpoint' not in plan:
-        raise ValueError('diffusion requires an explicit residual FGN checkpoint')
+    if set(policies).intersection(ROUTING_FGN_DIFFUSION_POLICIES) and 'fgn_checkpoint' not in plan:
+        raise ValueError('physics-ranked diffusion requires an explicit residual FGN checkpoint')
+
+
+def _case_manifest(plan, case):
+    if not case.get('use_segment_contact', True):
+        return None
+    return case.get('segment_contact_manifest', plan.get('segment_contact_manifest'))
 
 
 def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mib=None):
@@ -233,11 +240,12 @@ def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mi
         argv.extend(('--micro-seed', str(micro_seed), '--micro-fixtures', str(fixture_count)))
     if disturbance:
         argv.extend(('--skill-disturbance-mm', str(disturbance)))
-    if plan.get('segment_contact_manifest') and case.get('use_segment_contact', True):
-        argv.extend(('--segment-contact-manifest', str(Path(plan['segment_contact_manifest']).resolve(strict=True))))
+    manifest = _case_manifest(plan, case)
+    if manifest:
+        argv.extend(('--segment-contact-manifest', str(Path(manifest).resolve(strict=True))))
     if policy in POLICIES:
         argv.extend(('--routing-checkpoint', str(Path(plan['policies'][policy]).resolve(strict=True))))
-    if policy == 'diffusion':
+    if policy in ROUTING_FGN_DIFFUSION_POLICIES:
         argv.extend(('--skill-fgn-checkpoint', str(Path(plan['fgn_checkpoint']).resolve(strict=True))))
     if collect:
         argv.append('--collect-routing-data')
@@ -253,11 +261,10 @@ def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mi
 def _summarize(plan, output):
     rows = []
     source = None
-    manifest = plan.get('segment_contact_manifest')
-    manifest_sha = _sha(Path(manifest)) if manifest else None
     for case in plan['cases']:
         pairing = None
-        expected_segment_sha = manifest_sha if case.get('use_segment_contact', True) else None
+        manifest = _case_manifest(plan, case)
+        expected_segment_sha = _sha(Path(manifest)) if manifest else None
         for policy, weights in plan['policies'].items():
             row = read_evaluation_attempt(output / case['id'] / policy)
             if row['status'] == 'verified':
@@ -266,7 +273,8 @@ def _summarize(plan, output):
                                 jitter_mm=jitter, micro_seed=micro_seed, micro_fixtures=count,
                                 skill_disturbance_mm=disturbance, routing_policy=policy,
                                 routing_checkpoint_sha256=_sha(Path(weights)) if weights else None,
-                                skill_fgn_checkpoint_sha256=_sha(Path(plan['fgn_checkpoint'])) if policy == 'diffusion' else None,
+                                skill_fgn_checkpoint_sha256=(_sha(Path(plan['fgn_checkpoint']))
+                                    if policy in ROUTING_FGN_DIFFUSION_POLICIES else None),
                                 nodes=81, num_envs=2, trials=1, ppo_updates=0, **_case_conditions(case))
                 if case.get('max_windows') is not None:
                     expected['max_windows'] = case['max_windows']

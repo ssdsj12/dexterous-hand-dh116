@@ -66,7 +66,9 @@ DT_PHYSX = 1.0 / 480.0
 DT_CTRL = 1.0 / 60.0
 SUBSTEPS_PER_CTRL = 8
 ROD_SUBSTEPS = 12
-ROUTING_SKILL_POLICIES = ('bc', 'dagger', 'chunk', 'diffusion', 'stereo')
+ROUTING_FGN_DIFFUSION_POLICIES = ('diffusion', 'physics_guided_diffusion')
+ROUTING_DIFFUSION_POLICIES = ('unguided_diffusion', *ROUTING_FGN_DIFFUSION_POLICIES)
+ROUTING_SKILL_POLICIES = ('bc', 'dagger', 'chunk', *ROUTING_DIFFUSION_POLICIES, 'stereo')
 
 
 @lru_cache(maxsize=1)
@@ -263,6 +265,22 @@ def _compact_peg_depth(board_front_m, peg, desired_x, wire_radius_m):
     end = peg.center_m[0] + peg.half_length_m
     low, high = base + .018, end - max(.012, 2. * wire_radius_m)
     return float(np.clip(desired_x, min(low, high), high))
+
+
+def _compact_seat_depth(board_front_m, peg, wire_radius_m):
+    rootward = np.clip(.33 * peg.half_length_m, .012, .020)
+    desired_x = peg.center_m[0] + .18 * peg.half_length_m - rootward
+    return _compact_peg_depth(board_front_m, peg, desired_x, wire_radius_m)
+
+
+def _compact_plate_floor(board_front_m, left_pads):
+    # Translate the measured link envelope with the proposed wrist target.
+    minimum_link_x = left_pads.get('collision_min_x_env_m')
+    minimum_wrist_x = board_front_m + .025
+    if minimum_link_x is not None:
+        minimum_wrist_x = max(minimum_wrist_x, left_pads['base_pos'][0] +
+                              board_front_m + .006 - minimum_link_x)
+    return minimum_wrist_x
 
 
 def _smoothstep(u: float) -> float:
@@ -2292,8 +2310,7 @@ class SingleLaneRoutingExpert:
             if compact:
                 board = self.board_spec
                 front_x = board.board_center_m[0] + .5 * board.board_size_m[0]
-                left_seat_x = _compact_peg_depth(front_x, peg, c[0] + .18 * peg.half_length_m,
-                                                self.wire_radius_m)
+                left_seat_x = _compact_seat_depth(front_x, peg, self.wire_radius_m)
                 l_seat_y = c[1] - 0.130
                 l_seat_z = c[2] - 0.063
             l_seat = np.array([left_seat_x, l_seat_y, l_seat_z]) - l_pocket_vec
@@ -2388,6 +2405,8 @@ class SingleLaneRoutingExpert:
                     self.cmd_pos[1] = r_over + _smoothstep((age - 0.75) / 0.75) * (r_seat - r_over)
                 seated = age >= 1.35
 
+            if compact:
+                self.cmd_pos[0, 0] = max(self.cmd_pos[0, 0], _compact_plate_floor(front_x, pads_env['left']))
             if coplanar_peg:
                 self._limit_material_span(pads_env, self.air_regrasp_pivots, nodes_local_env, peg=peg, contacts=contacts)
 
@@ -2564,6 +2583,8 @@ class SingleLaneRoutingExpert:
                 peg_motion_s = age - self.send_peg_lower_s
                 pre_stage_s = self.send_peg_lower_s + 3.25
                 if not self.send_staged:
+                    if compact_transfer:
+                        l_stage_target[0] = min(l_stage_target[0], self.send_l_pocket_cmd[0])
                     if coplanar_transfer:
                         grip = polyline_material_xyz(nodes_local_env, grasp_station, self.wire_length_m)
                         # Keep the seated left grasp and align the hanging tip from the right.
@@ -2842,7 +2863,8 @@ class SingleLaneRoutingExpert:
             if coplanar_transfer:
                 if compact_transfer:
                     # Keep both wrist bases outboard while transferring the seated cable.
-                    self.cmd_pos[:, 0] = np.maximum(self.cmd_pos[:, 0], front_x + .025)
+                    self.cmd_pos[0, 0] = max(self.cmd_pos[0, 0], _compact_plate_floor(front_x, pads_env['left']))
+                    self.cmd_pos[1, 0] = max(self.cmd_pos[1, 0], front_x + .025)
                 self._limit_material_span(
                     pads_env, self.air_regrasp_pivots, nodes_local_env,
                     peg=control_pegs[self.completed_pegs[-1]], contacts=contacts,
@@ -3480,6 +3502,16 @@ class SingleLaneRoutingExpert:
                 peg_y = control_pegs[self.completed_pegs[-1]].center_m[1]
                 pocket_y = float((self.cmd_rot[0] @ self.peg_left_pivot)[1])
                 self.cmd_pos[0, 1] = min(self.cmd_pos[0, 1], peg_y - 0.065 - pocket_y)
+                if self.board_spec.name == 'one_peg_one_bore_compact':
+                    peg = control_pegs[self.completed_pegs[-1]]
+                    front_x = self.board_spec.board_center_m[0] + .5 * self.board_spec.board_size_m[0]
+                    state = self.peg_compliance_latest[peg.slot]
+                    crossing = state['crossing_xyz_m']
+                    if crossing is not None:
+                        wanted_x = _compact_seat_depth(front_x, peg, self.wire_radius_m)
+                        inward_m = np.clip(crossing[0] - wanted_x, 0., min(.008, .18 * peg.half_length_m))
+                        self.cmd_pos[0, 0] = max(self.cmd_pos[0, 0] - u_pull * inward_m,
+                                                 _compact_plate_floor(front_x, pads_env['left']))
 
             _, pocket_wire_dist, _ = polyline_nearest_station(
                 physics_nodes, pads_env['right']['pocket'], wire_length_m=self.wire_length_m
@@ -4451,6 +4483,12 @@ def _exercise_routing_native(
         )['points_body'], dtype=np.float64))
         for name in prepared['hands']['right']['source_colliders']
     ) if args.start_mode == 'tabletop' else ()
+    compact_left_shapes = tuple(
+        (body_names.index(name), np.asarray(read_surface(
+            sim.stage, batch.prefixes[0] + '/leftHand/' + name,
+        )['points_body'], dtype=np.float64))
+        for name in prepared['hands']['left']['source_colliders']
+    ) if board_spec.name == 'one_peg_one_bore_compact' and board_spec.pegs else ()
     num_envs = len(lanes)
 
     pickup_drive_damping = None
@@ -4523,6 +4561,7 @@ def _exercise_routing_native(
         observation_rng = torch.Generator(device=device).manual_seed(int(args.seed) + 5127)
     mpc_stage_counts = {}
     use_skill = policy_mode in ROUTING_SKILL_POLICIES
+    use_diffusion = policy_mode in ROUTING_DIFFUSION_POLICIES
     use_skill_safety = use_skill or args.skill_disturbance_mm > 0.
     skill = skill_fgn = None
     spatial_skill = False
@@ -4536,13 +4575,16 @@ def _exercise_routing_native(
             RoutingRecoveryGate, world_to_fixture_action, world_to_fixture_frame,
         )
         if use_skill:
-            skill = load_routing_skill(args.routing_checkpoint, device, variant=policy_mode)
+            skill = load_routing_skill(args.routing_checkpoint, device,
+                                       variant='diffusion' if use_diffusion else policy_mode)
             spatial_skill = skill.action_layout == LOCAL_RESIDUAL_LAYOUT
-        if policy_mode == 'diffusion':
+        if policy_mode in ROUTING_FGN_DIFFUSION_POLICIES:
             skill_fgn = load_routing_mpc(args.skill_fgn_checkpoint, device, variant='full')
             if (skill_fgn.model.position_model != 'cv_residual'
                     or not skill_fgn.model.action_chunk or skill_fgn.model.horizon < 8):
                 raise ValueError('diffusion requires an H8 action-conditioned residual Cosserat-FGN checkpoint')
+            if policy_mode == 'physics_guided_diffusion' and skill_fgn.model.architecture != 'v2':
+                raise ValueError('physics-guided diffusion requires Cosserat-FGN v2')
     policy_mpc = None
     if use_mpc:
         policy_mpc = load_routing_mpc(
@@ -4585,7 +4627,6 @@ def _exercise_routing_native(
     skill_recovery_triggers = 0
     skill_recovery_signals = 0
     skill_perturbation_windows = 0
-    skill_fgn_contact_normal_windows = 0
     saved_traj_sha = None
     reachability_report = None
     stereo = None
@@ -4596,7 +4637,7 @@ def _exercise_routing_native(
 
     rng = np.random.default_rng(int(args.seed))
     demonstrations = []
-    if args.collect_routing_data or use_mpc or policy_mode == 'diffusion':
+    if args.collect_routing_data or use_mpc or use_diffusion:
         pad_bodies = tuple(
             [batch.sides[side].body_names.index(name) for name in
              ('finger14_link', 'finger23_link', 'finger33_link', 'finger43_link', 'finger53_link', 'base_link')]
@@ -4735,8 +4776,9 @@ def _exercise_routing_native(
         recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
         skill_generator = None
-        if policy_mode == 'diffusion':
+        if use_diffusion:
             skill_generator = torch.Generator(device=device).manual_seed(int(args.seed) + trial_idx)
+        sensor_rest_s = np.linspace(0., args.wire_length_m, node_count)
         anchor_refs = [None] * num_envs
         previous_rot = [None] * num_envs
         previous_contact_load = [None] * num_envs
@@ -4794,6 +4836,10 @@ def _exercise_routing_native(
                     pads_i['right']['collision_points_w'] = np.concatenate([
                         rotated_points(link_wxyz_np[i, 1, body], points) for body, points in right_collision_shapes
                     ])
+                if compact_left_shapes and was_active and data_stage in ('route_peg', 'thread_send', 'thread_pull'):
+                    left_min_x = min(float(rotated_points(link_wxyz_np[i, 0, body], points)[:, 0].min())
+                                     for body, points in compact_left_shapes)
+                    pads_i['left']['collision_min_x_env_m'] = left_min_x - env_origins_np[i, 0]
                 nodes_env_i = nodes_w_np[i] - env_origins_np[i][None, :]
                 right_mesh_poses = None
                 if experts[i].stage == 'thread_bypass' or (
@@ -4846,7 +4892,7 @@ def _exercise_routing_native(
                 previous_contact_load[i] = contact_load
                 last_residual = previous_residual[i].copy()
                 previous_residual[i] = 0.0
-                if (use_mpc or policy_mode == 'diffusion') and anchor_refs[i] is None and (
+                if use_mpc and anchor_refs[i] is None and (
                     data_stage in ('dual_handoff_lift', 'terminal_regrasp', 'whole_wire_lift',
                                    'route_peg', 'thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')
                     and current['left_total_n'] >= 0.15
@@ -4902,7 +4948,8 @@ def _exercise_routing_native(
                             poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
                             poses[:, :3] -= env_origins_np[i]
                             angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
-                            bore_margin_m = soft_wire_bore_margin_m(args.wire_ei) if use_mpc and not is_peg else 0.
+                            bore_margin_m = (soft_wire_bore_margin_m(args.wire_ei, gravity_length_m=policy_lg)
+                                             if use_mpc and not is_peg else 0.)
                             guard = partial(
                                 native_guard.verify, nominal=nominal, nodes=nodes_env_i, right_mesh_poses=poses,
                                 bore_margin_m=bore_margin_m,
@@ -5104,8 +5151,10 @@ def _exercise_routing_native(
                                     'nodes_xyz': nodes_env_i, 'nodes_vel': nodes_vel[i],
                                     'wrist_pos': wrist_pos, 'wrist_rot': wrist_rot, 'active_q': active_q,
                                     'wrist_angular_vel': angular_velocity,
-                                    'per_finger_n': finger_n, 'palm_n': palm_n, 'material': material_features,
+                                    'material': material_features,
                                 }
+                                if not use_diffusion:
+                                    values.update(per_finger_n=finger_n, palm_n=palm_n)
                                 observation = values
                                 observed_center, observed_axis = control_bore.center_m, control_bore.axis_xyz
                                 thickness = control_bore.axial_thickness_m if compact else 0.
@@ -5121,31 +5170,19 @@ def _exercise_routing_native(
                                     frame = world_to_fixture_frame(observed_center, observed_axis)
                                 condition = skill_condition(
                                     observation, center_m=observed_center, axis_xyz=observed_axis, stage=data_stage,
-                                    axial_thickness_m=thickness,
+                                    axial_thickness_m=thickness, include_contacts=not use_diffusion,
                                 )
-                                if policy_mode == 'diffusion':
+                                if use_diffusion:
                                     pads = np.stack([link_wxyz_np[i, side, ids].copy()
                                                      for side, ids in enumerate(pad_bodies)])
                                     pads[..., :3] -= env_origins_np[i]
-                                    station, anchor_xyz, drift = (-1., wrist_pos[0], 0.)
-                                    if anchor_refs[i] is not None:
-                                        ref_s, ref_local = anchor_refs[i]
-                                        anchor_xyz = wrist_pos[0] + wrist_rotations[0] @ ref_local
-                                        station, _ = project_material_station(nodes_env_i, rest_material_s[i],
-                                                                             anchor_xyz, around_s=ref_s)
-                                        drift = station - ref_s
-                                    contact_normal = pack_contact_normals({
-                                        pad: detail['normal'] for pad, detail in current.get('contact_details', {}).items()
-                                    })
-                                    skill_fgn_contact_normal_windows += int(np.any(contact_normal))
                                     pad_centers = pads[..., :3].copy()
                                     for hand, side in enumerate(('left', 'right')):
                                         for pad, name in ((0, 'thumb'), (1, 'index'), (5, 'palm')):
                                             pad_centers[hand, pad] = pads_i[side][name] - env_origins_np[i]
                                     values.update(
-                                        rest_material_s=rest_material_s[i], pad_poses=pads, pad_contact_xyz=pad_centers,
-                                        contact_normal=contact_normal,
-                                        fixtures=control_fixtures, anchor_s=station, anchor_xyz=anchor_xyz,
+                                        rest_material_s=sensor_rest_s, pad_poses=pads, pad_contact_xyz=pad_centers,
+                                        fixtures=control_fixtures,
                                     )
                                     fgn_state, staged = _stage_diffusion_inputs(
                                         values, observation,
@@ -5163,9 +5200,12 @@ def _exercise_routing_native(
                                         project_chunk=(None if spatial_skill else
                                                        lambda chunks: _project_skill_action(chunks, nominal_dev, axis_dev)),
                                         active_pegs=tuple(int(peg.rsplit('_', 1)[-1]) for peg in expert.completed_pegs),
-                                        expect_crossing=(data_stage == 'thread_send'
-                                            and not expert.physical_bore_metrics[slot]['threaded']),
-                                        existing_anchor_drift=drift, started_at=started, generator=skill_generator,
+                                         expect_crossing=(data_stage == 'thread_send' and np.dot(
+                                             observation['nodes_xyz'][-1] - observed_center, observed_axis)
+                                             < .5 * control_bore.axial_thickness_m),
+                                        started_at=started, generator=skill_generator, mode=policy_mode,
+                                        decode_tensors=(nominal_dev, frame_dev, wrist_dev, anchor_dev)
+                                        if spatial_skill else None,
                                     )
                                     candidate, reason, infer_ms = decision.action, decision.reason, decision.inference_ms
                                     recovery = keep_recovery = reason in ('failure_risk', 'uncertainty')
@@ -5374,9 +5414,7 @@ def _exercise_routing_native(
                 rest_material_s=rest_material_s,
                 include_contact_details=args.collect_routing_data or (
                     use_mpc and any(expert.stage == 'thread_send' and not expert.done for expert in experts)
-                ) or (policy_mode == 'diffusion' and any(
-                    expert.stage in skill_stages and not expert.done for expert in experts
-                )),
+                ),
             )
             if pickup_captures:
                 combined = {field: torch.cat([row[field] for row in pickup_captures])
@@ -5600,9 +5638,11 @@ def _exercise_routing_native(
             'recovery_triggers': skill_recovery_triggers,
             'recovery_signal_windows': skill_recovery_signals,
             'perturbation_windows': skill_perturbation_windows,
-            'fgn_measured_contact_normal_windows': skill_fgn_contact_normal_windows,
+            'fgn_measured_contact_normal_windows': 0,
+            'diffusion_input_source': (
+                'simulated_geometric_readback_without_contact_forces' if use_diffusion else None),
             'stereo_samples': skill_stereo_artifacts,
-            'actor_uses_privileged_observations': use_skill and policy_mode != 'stereo',
+            'actor_uses_privileged_observations': use_skill and policy_mode != 'stereo' and not use_diffusion,
             'expert_stage_scheduler': True,
             'expert_action_used_in_safety_projection': use_skill_safety,
         },
@@ -5806,7 +5846,7 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--micro-seed', type=int)
     parser.add_argument('--micro-fixtures', choices=(1, 2), type=int)
     parser.add_argument('--micro-angle-profile', choices=('legacy', 'tabletop_v2', 'compact_v3'), default='legacy')
-    parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Residual model for diffusion ranking')
+    parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Residual model for DDIM physics ranking or guidance')
     parser.add_argument('--fgn-observation-noise', choices=('clean', 'noisy'), default='clean')
     parser.add_argument('--skill-disturbance-mm', type=float, default=0., help='Guarded radial test disturbance')
     parser.add_argument('--skill-takeover', choices=('all', 'thread_send', 'thread_bypass'), default='all')
@@ -5820,8 +5860,9 @@ def run_routing_main(argv=None) -> int:
     learned_policies = ('data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES)
     if (args.routing_policy in learned_policies) != (args.routing_checkpoint is not None) and not args.plan_only:
         parser.error('--routing-checkpoint is required for a learned policy')
-    if (args.routing_policy == 'diffusion') != (args.skill_fgn_checkpoint is not None) and not args.plan_only:
-        parser.error('--skill-fgn-checkpoint is required exactly for diffusion')
+    if ((args.routing_policy in ROUTING_FGN_DIFFUSION_POLICIES) != (args.skill_fgn_checkpoint is not None)
+            and not args.plan_only):
+        parser.error('--skill-fgn-checkpoint is required for diffusion or physics_guided_diffusion')
     if (args.routing_policy != 'expert' and args.perception_mode != 'ground_truth'
             and not (args.board == 'one_peg_one_bore_compact' and args.perception_mode == 'stereo_closed_loop'
                      and args.routing_policy != 'stereo')):

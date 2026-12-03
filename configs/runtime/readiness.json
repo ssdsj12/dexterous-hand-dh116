@@ -9561,5 +9561,105 @@
       "protected_files_diff": 0
     },
     "qualification": "experimental_routing; the historical three-grasp and R18 strict evidence retain their original scope"
+  },
+  "routing_p4_p5_r21": {
+    "schema": "dh116-routing-r21-v1",
+    "summary": {
+      "path": "runs/routing-p5-learning/agy-r21/result.json",
+      "sha256": "66b3dd42ed3472c797d1097bf276bd5a0101def2214d9f0ff06f40e69dfad0af"
+    },
+    "matrix_plan": {
+      "path": "runs/routing-p5-learning/agy-r21/paired-plan.json",
+      "sha256": "6753bd30f1e2c30a5b50bccf8834bbabc5b7d45f78d70ce9fb685e558f592a39"
+    },
+    "matrix_status_counts": {
+      "missing": 16,
+      "verified": 14
+    },
+    "matrix_source_sha256": "a2a4215fca41fb85014c781fdd256318d15794900637607ad31c751219ec64d0",
+    "separate_probes": {
+      "compact_reference": {
+        "status": "verified",
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r21/compact-probe/routing_receipt.json",
+          "sha256": "2179d393361cd3190b3568aeb165277d9c3a98b7e56c8f0c2f07a4f92f54d941"
+        },
+        "verified_episodes": 2,
+        "strict_successes": 0,
+        "failure_counts": {
+          "prior_peg_route_lost_during_pull": 2
+        }
+      },
+      "long_reference": {
+        "status": "verified",
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r21/long-reference/routing_receipt.json",
+          "sha256": "03d9597c18d14b8b48f94ef66da07d0481f498106aa463855c56cf3d41488f7d"
+        },
+        "verified_episodes": 2,
+        "strict_successes": 2,
+        "failure_counts": {}
+      },
+      "soft_mpc_noisy": {
+        "status": "verified",
+        "evidence": {
+          "path": "runs/routing-p5-learning/agy-r21/soft-mpc-noisy/routing_receipt.json",
+          "sha256": "07bb7965c024eadb53561e5acee27825d85bd387879c530fbde198be89c3aa84"
+        },
+        "verified_episodes": 2,
+        "strict_successes": 0,
+        "failure_counts": {
+          "peg_routing_failed:peg_0": 1,
+          "wire_table_supported_during_pull:0.0377N": 1
+        }
+      }
+    },
+    "history_r18_strict": {
+      "episodes": 30,
+      "path": "runs/routing-p3-eval/agy-r18-strict-30trial/result.json",
+      "sha256": "975326fc696e37ee9ffd77e1c10b3c1d713592ff91714abca780c424cc00260b",
+      "strict_passed": 26
+    },
+    "offline_reports": {
+      "compact_crossing_replay": {
+        "path": "runs/routing-p5-learning/agy-r21/compact-peg-trajectory-comparison.json",
+        "sha256": "027816fdb50112cb764c4a11908e6598339c72bb67edf40877903ee09c0eb89d"
+      },
+      "diffusion_sensor_fit": {
+        "path": "runs/routing-p5-learning/agy-r21/ddim-sensor-fit/result.json",
+        "sha256": "48abbc8492a2643eb6ab7abb83fdd2120ae3e90daca0fb608d6e85d1dcc7f261"
+      },
+      "gpu_synthetic": {
+        "path": "runs/routing-p5-learning/agy-r21/benchmark-full-graph-4.json",
+        "sha256": "f12ace735c2417f2d8605faee9c84363299095e8030886d06ea3b4f175d2bc21"
+      },
+      "h8_grouped_fit": {
+        "path": "runs/routing-p5-learning/agy-r21/h8-heldout-fit/result.json",
+        "sha256": "b7c8c217c9c083202be9bd9814bf3e414851b98d8c086a57b827ff158aedd1a7"
+      },
+      "h8_phase_coverage_diagnostic": {
+        "path": "runs/routing-p5-learning/agy-r21/h8-groups-with-events.json",
+        "sha256": "f5537d83384e425d18d37becc79d230647c9b0d70773711d2034a419d923dd24"
+      },
+      "h8_positive_support_before": {
+        "path": "runs/routing-p5-learning/agy-r21/h8-retrained/result.json",
+        "sha256": "034d2dac53313a0252a24d59d25a2ac98885ad333ec68c3e226efbeb3c113c22"
+      },
+      "heldout_gradient": {
+        "path": "runs/routing-p5-learning/agy-r21/heldout-gradient-effect.json",
+        "sha256": "82cd6b23fb0b8aecfc4be31101877ed23278d0a78e3e8752223ac20a6a415a52"
+      }
+    },
+    "regression": {
+      "combined_cpu_cuda": {
+        "path": "runs/routing-p5-learning/agy-r21/pytest-final.log",
+        "sha256": "a8b7271bc0b6dee47e111e1be278cc99babbc3d8517dbfbee105fe49aa35984f"
+      },
+      "passed": 441,
+      "failed": 0,
+      "skipped": 0,
+      "scripts": 11,
+      "core_tests": 20
+    }
   }
 }

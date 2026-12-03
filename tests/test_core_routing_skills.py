@@ -403,3 +403,132 @@ def test_h8_calibration_caps_persistent_false_positive_rate():
     threshold = _best_confirmed_recovery_threshold(scores, labels, known, start)
     selected = _confirmed_recovery_windows(scores, start, threshold)
     assert not selected[~labels].any()
+
+
+def test_r21_guidance_descends_real_fgn_cost_without_privileged_features():
+    from functools import partial
+
+    from test_core_cosserat_fgn import _state
+    from dh116.rl.cosserat_fgn import CosseratFGN
+    from dh116.rl.routing_skills import (
+        PhysicsGuidance, apply_routing_residual, diffusion_sensor_state, world_to_fixture_frame,
+    )
+
+    torch.manual_seed(21)
+    raw = _state()
+    state = {key: value for key, value in raw.items()
+             if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
+    with pytest.raises(ValueError, match='privileged'):
+        diffusion_sensor_state(dict(state, per_finger_n=raw['per_finger_n']))
+    sensors = diffusion_sensor_state(state)
+    for key in ('per_finger_n', 'palm_n', 'contact_normal'):
+        assert not sensors[key].count_nonzero()
+    assert sensors['pad_contact_proximity'].max() > 0
+    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval()
+    frame = torch.as_tensor(world_to_fixture_frame([0., 0., 0.], [0., 1., 0.]), dtype=torch.float32)
+    decode = partial(apply_routing_residual, nominal=torch.zeros(24), frame=frame,
+                     right_wrist_rot=torch.eye(3), right_anchor_rot=torch.eye(3))
+    with torch.no_grad():
+        guidance = PhysicsGuidance(model, sensors, decode, bore_index=0, stage='thread_send')
+    blocks = torch.zeros(3, 8, 7, requires_grad=True)
+    cost = guidance.cost(blocks)
+    gradient, = torch.autograd.grad(cost.sum(), blocks)
+    assert torch.isfinite(gradient).all() and gradient.abs().max() > 1e-6
+    assert gradient[:, 1:].abs().max() > 1e-6
+    refined = guidance.step(blocks, 0.075)
+    assert torch.isfinite(refined).all() and not refined.requires_grad
+    assert (guidance.cost(refined) < cost).all()
+
+
+def test_r21_guided_batch_encodes_once_and_keeps_native_guard():
+    from functools import partial
+    from time import perf_counter
+
+    from test_core_cosserat_fgn import _state
+    from dh116.rl.cosserat_fgn import CosseratFGN
+    from dh116.rl.routing_mpc import RoutingMPC
+    from dh116.rl.routing_skills import (
+        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, apply_routing_residual, choose_diffusion,
+    )
+
+    torch.manual_seed(22)
+    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+    raw = _state(81)
+    sensors = {key: value.to(device) for key, value in raw.items()
+               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
+    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval().to(device)
+    actor = RoutingDDIM(action_layout=LOCAL_RESIDUAL_LAYOUT).eval().to(device)
+    mpc = RoutingMPC(model, latency_limit_ms=5000.)
+    frame = torch.eye(3, device=device)
+    base = torch.zeros(24, device=device)
+    condition = torch.zeros(1, SKILL_CONDITION_SIZE, device=device)
+    decode = partial(apply_routing_residual, nominal=base, frame=frame, right_wrist_rot=frame, right_anchor_rot=frame)
+    encodes = []
+    handle = model.rod_encoder.register_forward_pre_hook(lambda *_: encodes.append(True))
+    calls = []
+    def guard(action, prediction):
+        assert np.isfinite(prediction).all()
+        calls.append(action)
+        return 'native_fixture_sdf'
+    try:
+        result = choose_diffusion(
+            actor, condition, frame, mpc, sensors, np.zeros(24), stage='thread_send',
+            bore_index=0, guard=guard, decode_chunk=decode, nominal_tensor=base,
+            generator=torch.Generator(device=device).manual_seed(4),
+            mode='physics_guided_diffusion', started_at=perf_counter(),
+        )
+    finally:
+        handle.remove()
+    assert len(encodes) == 1 and result.candidates == 6
+    np.testing.assert_array_equal(result.action, np.zeros(24))
+    assert all(parameter.grad is None for parameter in model.parameters())
+    pure = choose_diffusion(
+        actor, condition, frame, None, sensors, np.zeros(24), stage='thread_send', bore_index=0,
+        guard=guard, decode_chunk=decode, nominal_tensor=base,
+        generator=torch.Generator(device=device).manual_seed(4), mode='unguided_diffusion', deadline_ms=5000.,
+    )
+    assert pure.reason == 'native_fixture_sdf' and calls
+    np.testing.assert_array_equal(pure.action, np.zeros(24))
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='guided replay requires CUDA')
+def test_r21_guided_cuda_replay_uses_live_scene_in_the_decision_budget():
+    from time import perf_counter
+
+    from test_core_cosserat_fgn import _state
+    from dh116.rl.cosserat_fgn import CosseratFGN
+    from dh116.rl.routing_mpc import RoutingMPC
+    from dh116.rl.routing_skills import (
+        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, _guided_cuda_payload, diffusion_sensor_state,
+    )
+
+    device = torch.device('cuda:0')
+    torch.manual_seed(21)
+    raw = _state(81)
+    observation = {key: value.to(device) for key, value in raw.items()
+                   if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
+    world = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval().to(device)
+    diffusion = RoutingDDIM(action_layout=LOCAL_RESIDUAL_LAYOUT).eval().to(device)
+    mpc = RoutingMPC(world)
+    frame = torch.eye(3, device=device)
+    controls = (torch.zeros(24, device=device), frame, frame, frame)
+    condition = torch.zeros(1, SKILL_CONDITION_SIZE, device=device)
+    durations = []
+    payloads = []
+    for i in range(10):
+        start = perf_counter()
+        scene = diffusion_sensor_state(observation)
+        payload, _ = _guided_cuda_payload(
+            diffusion, mpc, scene, condition, controls, stage='thread_send', bore_index=0,
+            active_pegs=(), expect_crossing=False, generator=torch.Generator(device=device).manual_seed(43),
+        )
+        payloads.append(payload.cpu())
+        if i >= 2:
+            durations.append((perf_counter() - start) * 1000.)
+        if i == 0:
+            observation['nodes_xyz'] = observation['nodes_xyz'] + .004
+    assert len(mpc.guidance_graphs) == 1 and all(mpc.guidance_graphs.values())
+    assert torch.isfinite(payloads[-1]).all()
+    assert not torch.equal(payloads[0], payloads[1])
+    assert np.percentile(durations, 95) < 16.7, durations

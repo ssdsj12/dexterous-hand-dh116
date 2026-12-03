@@ -278,10 +278,16 @@ def _concatenate(windows, device):
 
 
 def load_skill_data(manifest, native, dagger, holdout_seeds, *, stride, device, dagger_actor_shas=(),
-                    action_layout=LEGACY_ACTION_LAYOUT):
+                    action_layout=LEGACY_ACTION_LAYOUT, extra_validation_seeds=()):
     manifest = manifest.resolve()
     rows = verify_routing_manifest(manifest)['episodes']
-    holdout_groups = {_base_group(row) for row in rows if row['split'] in ('val', 'test')}
+    # Move whole source groups before loading labels. Preserve the original test split.
+    valid_seeds = {row['seed'] for row in rows if row['split'] == 'train' and not _heldout_ei(row['EI'])}
+    if (not set(extra_validation_seeds) <= valid_seeds
+            or set(extra_validation_seeds).intersection(holdout_seeds)):
+        raise ValueError('recovery calibration seeds must come from eligible training groups')
+    holdout_groups = {_base_group(row) for row in rows
+                      if row['split'] in ('val', 'test') or row['seed'] in extra_validation_seeds}
     episodes = {'train': [], 'val': [], 'test': []}
     sources = []
     used = set()
@@ -290,6 +296,8 @@ def load_skill_data(manifest, native, dagger, holdout_seeds, *, stride, device, 
         split = row['split']
         if split == 'train' and (_heldout_ei(row['EI']) or row['seed'] in holdout_seeds):
             continue
+        if split == 'train' and row['seed'] in extra_validation_seeds:
+            split = 'val'
         path = manifest.parent / row['file']
         episodes[split].append((path, row['sha256'], False))
         used.add(row['sha256'])
@@ -781,6 +789,10 @@ def main(argv=None):
                         help='Validate with intact synchronized camera bytes from a separate Kit -11 run.')
     parser.add_argument('--holdout-board-seed', action='append', type=int, default=[])
     parser.add_argument('--warm-start', type=Path)
+    parser.add_argument('--without-contact-input', action='store_true',
+                        help='Zero the legacy force channels before fitting and scoring the skill.')
+    parser.add_argument('--extra-validation-seed', action='append', type=int, default=[],
+                        help='Move the full seed group into validation before a cold fit.')
     parser.add_argument('--epochs', type=int, default=10)
     parser.add_argument('--batch-size', type=int, default=96)
     parser.add_argument('--train-stride', type=int, default=3)
@@ -802,6 +814,10 @@ def main(argv=None):
         parser.error('positive fit settings required')
     if args.warm_start and len(variants) != 1:
         parser.error('warm start requires training one variant')
+    if args.warm_start and args.extra_validation_seed:
+        parser.error('additional calibration holdouts require a cold fit')
+    if args.without_contact_input and 'stereo' in variants:
+        parser.error('stereo already uses a separate sensor-only observation')
     if variants != ('stereo',) and args.manifest is None:
         parser.error('local routing skills require --manifest')
     torch.set_num_threads(4)
@@ -817,6 +833,8 @@ def main(argv=None):
     result = dict(schema=SCHEMA, seed=args.seed, device=args.device, variants={}, action_layout=args.action_layout,
                   training_ei_excluded=list(EI_HOLDOUT), heldout_board_seeds=args.holdout_board_seed,
                   warm_start=warm_start, dagger_parent_reports=parent_reports,
+                   without_contact_input=args.without_contact_input,
+                   extra_validation_seeds=args.extra_validation_seed,
                   manifest_sha256=file_sha256(args.manifest) if args.manifest else None,
                   source_sha256={key: file_sha256(value) for key, value in checks.items()})
     loaded = {}
@@ -834,8 +852,15 @@ def main(argv=None):
                 loaded[use_online] = load_skill_data(
                     args.manifest, args.native_demo, args.dagger_demo if use_online else [], args.holdout_board_seed,
                     stride=args.train_stride, device=args.device, dagger_actor_shas=dagger_actor_shas,
-                    action_layout=args.action_layout)
+                    action_layout=args.action_layout, extra_validation_seeds=args.extra_validation_seed)
             data, audit, sources = loaded[use_online]
+            if args.without_contact_input:
+                for split in data.values():
+                    if split is not None:
+                        for key in ('condition', 'noisy_condition'):
+                            if key in split:
+                                # Twelve legacy load channels precede L_g and the four stage bits.
+                                split[key][:, -17:-5] = 0.
         print(variant, 'origins', {key: row['origins'] for key, row in audit.items()}, flush=True)
         model, metrics = _train(variant, data, args)
         checkpoint_path = output / f'{variant}.pt'

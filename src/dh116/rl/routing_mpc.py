@@ -101,9 +101,11 @@ def routing_contact_stable(previous_load, load) -> bool:
     )
 
 
-def soft_wire_bore_margin_m(ei_nm2):
-    """Planning buffer for soft wire; the native qualification radius stays fixed."""
-    return 0.0004 * min(1.0, max(0.0, (0.007 - float(ei_nm2)) / 0.002))
+def soft_wire_bore_margin_m(ei_nm2, *, gravity_length_m=None):
+    """Extra predicted radial clearance for flexible or sag-prone wire."""
+    stiffness = (0.007 - float(ei_nm2)) / 0.002
+    sag = 0. if gravity_length_m is None else (0.24 - float(gravity_length_m)) / 0.035
+    return 0.00065 * min(1.0, max(0.0, stiffness, sag))
 
 
 def predict_bore_motion_clear(
@@ -323,6 +325,7 @@ class RoutingMPC:
         self.latency_limit_ms = float(latency_limit_ms)
         self._device_cache = {}
         self._candidate_graphs = {}
+        self.guidance_graphs = {}
 
     @torch.inference_mode()
     def forecast(self, state, actions):
@@ -383,7 +386,7 @@ class RoutingMPC:
 
     def _scores(self, output, state, axis, center, bore_index, delta, previous, active_pegs,
                 expect_crossing, existing_anchor_drift, failure_context, shape_reference=None, *, peg_index=None,
-                horizon_mean=None, horizon_sdf=None, bore_margin_m=0.):
+                horizon_mean=None, horizon_sdf=None, bore_margin_m=0., score_constants=None):
         positions = output['positions']
         if horizon_mean is None:
             horizon_mean = positions.mean(dim=1)
@@ -417,7 +420,8 @@ class RoutingMPC:
         score = score + 0.28 * anchor_drift.abs().mean(dim=1).amax(dim=-1) / 0.008
 
         topo_t = max(0.1, float(self.calibration.get('topology_temperature', 1.0)))
-        topo_bias = score.new_tensor(self.calibration.get('topology_bias', [0.0] * 5))
+        topo_bias = (score.new_tensor(self.calibration.get('topology_bias', [0.0] * 5))
+                     if score_constants is None else score_constants[0])
         topo = torch.sigmoid(output['topology_logits'][:, :, -1].mean(dim=1) / topo_t + topo_bias)
         route_pegs = active_pegs if peg_index is None or peg_index in active_pegs else (*active_pegs, peg_index)
         if route_pegs:
@@ -459,7 +463,8 @@ class RoutingMPC:
         if self.risk_aware:
             _, bias, support, _, _ = self._static(state['nodes_xyz'])
             if failure_context is not None:
-                support = support * score.new_tensor(failure_context)
+                context = (score.new_tensor(failure_context) if score_constants is None else score_constants[1])
+                support = support * context
             fail_t = max(0.1, float(self.calibration.get('failure_temperature', 1.0)))
             failure = torch.sigmoid(output['failure_logits'].mean(dim=1) / fail_t + bias)
             risk = (failure * support).amax(dim=(1, 2))
