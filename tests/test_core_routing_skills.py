@@ -587,3 +587,67 @@ def test_r22_guided_send_objective_feeds_past_nominal_exposure():
 
     assert normal.item() == 0. and guided.item() > 0.
     assert gradient[0, -1, -1, 1] < 0.
+
+
+
+def test_guided_ddim_guides_all_four_reverse_steps():
+    from dh116.rl.routing_skills import CHUNK_HORIZON, RoutingDDIM, SKILL_CONDITION_SIZE
+
+    calls = []
+
+    class Guide:
+        def denoise_step(self, local, *, last):
+            calls.append(last)
+            return local
+
+    model = RoutingDDIM().eval()
+    model.propose(torch.zeros(1, SKILL_CONDITION_SIZE), candidates=1, guidance=Guide(),
+                  initial_noise=torch.zeros(1, CHUNK_HORIZON, model.action_dim))
+    assert calls == [False, False, False, True]
+
+
+def test_guided_action_chunk_keeps_live_grip_and_rechecks_live_sweep():
+    from dh116.rl.routing_skills import GuidedRoutingHorizon
+
+    plan = GuidedRoutingHorizon()
+    axes = np.array([0., 1., 0.])
+    nominal = np.zeros(24)
+    nominal[:12] = .25
+    nominal[12:15] = [.18, -.3, -.12]
+    nominal[18:21] = [.05, 0., -.05]
+    proposed = np.full((2, 24), .4)
+    forecasts = np.full((2, 4, 81, 3), .0001)
+    plan.start(24, ('thread_send', 'bore_0'), (proposed, forecasts))
+    nodes = np.full((81, 3), .035)
+    verified = []
+
+    def guard(action, future):
+        verified.append((action, future))
+        return 'native_bore_sweep' if len(verified) == 2 else None
+
+    action, reason = plan.take(25, ('thread_send', 'bore_0'), nominal, axes, nodes, guard)
+    assert reason == 'applied'
+    np.testing.assert_array_equal(action[:12], nominal[:12])
+    np.testing.assert_array_equal(action[18:21], nominal[18:21])
+    np.testing.assert_allclose(action[12:15], [.18, .4, -.12])
+    np.testing.assert_allclose(verified[0][1], np.broadcast_to(nodes + .0001, (4, 81, 3)))
+    assert plan.take(26, ('thread_send', 'bore_0'), nominal, axes, nodes, guard)[1] == 'native_bore_sweep'
+    assert not plan.ready(27, ('thread_send', 'bore_0'))
+    plan.start(30, ('thread_send', 'bore_0'), (proposed, forecasts))
+    assert not plan.ready(31, ('thread_send', 'bore_1'))
+    assert not plan.ready(32, ('thread_send', 'bore_0'))
+
+
+
+def test_guided_shield_brake_preserves_live_grip_and_stops_feed():
+    from dh116.rl.routing_skills import guided_hold_action
+
+    nominal = np.linspace(-.4, .4, 24)
+    axis = np.array([.6, .8, 0.])
+    brake = guided_hold_action(nominal, axis)
+    np.testing.assert_array_equal(brake[:12], nominal[:12])
+    np.testing.assert_array_equal(brake[18:21], nominal[18:21])
+    np.testing.assert_allclose(brake[12:15] @ axis, 0., atol=1e-15)
+    np.testing.assert_allclose(np.cross(brake[12:15], axis), np.cross(nominal[12:15], axis))
+    np.testing.assert_array_equal(brake[15:18], 0.)
+    np.testing.assert_array_equal(brake[21:24], 0.)

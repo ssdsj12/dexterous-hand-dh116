@@ -458,3 +458,56 @@ def test_v2_candidate_replay_consumes_fresh_state_and_actions():
     assert next(iter(controller._candidate_graphs.values())) is not None
     torch.testing.assert_close(reused, eager)
     assert not torch.allclose(baseline, reused)
+
+
+
+def test_refined_fixture_guard_certifies_an_elongated_link_and_rejects_contact():
+    import numpy as np
+
+    from dh116.rl.routing_mpc import NativeRightWristGuard
+
+    spacing = 0.002
+    origin = np.array([-.05, -.05, -.05])
+    grid = origin + spacing * np.indices((51, 51, 51)).transpose(1, 2, 3, 0)
+
+    def box(center, half):
+        d = np.abs(grid - center) - half
+        return np.linalg.norm(np.maximum(d, 0.), axis=-1) + np.minimum(d.max(axis=-1), 0.)
+
+    link = dict(origin=origin, spacing=spacing, values=box(np.zeros(3), [.042, .003, .003]))
+    fixture = dict(origin=origin, spacing=spacing, values=box(np.array([0., .018, 0.]), [.044, .003, .042]),
+                   static_pose=([.5, 0., .6], [0., 0., 0., 1.]))
+    broad = NativeRightWristGuard([link], [fixture], (), .005)
+    refined = NativeRightWristGuard([link], [fixture], (), .005, refine_fixtures=True)
+    nominal = np.zeros(24)
+    nodes = np.zeros((3, 3))
+    limits = dict(nominal=nominal, nodes=nodes, q=np.ones((2, 6)), pos=np.array([[.5, 0., .6]] * 2),
+                  angles=np.zeros((2, 3)), q_low=np.zeros(6), q_high=np.full(6, 2.),
+                  anchor_pos=np.array([.5, 0., .6]), anchor_rot=np.eye(3),
+                  mount_limit=.42, wrist_rate=.25, angular_limit=1.42, bore_axis=np.array([0., 1., 0.]))
+    clear = [[.5, 0., .6, 1., 0., 0., 0.]]
+    colliding = [[.5, .017, .6, 1., 0., 0., 0.]]
+    assert broad.verify(nominal, nodes, right_mesh_poses=clear, **limits) == 'native_fixture_sdf'
+    assert refined.verify(nominal, nodes, right_mesh_poses=clear, **limits) is None
+    assert refined.verify(nominal, nodes, right_mesh_poses=colliding, **limits) == 'native_fixture_sdf'
+
+
+
+def test_compact_guard_uses_exact_distance_to_the_same_baked_plate():
+    import numpy as np
+
+    from dh116.env.routing import _bake_board_sdf, routing_board_sdf
+    from dh116.rl.routing_mpc import NativeRightWristGuard, _fixture_clearance_bound
+
+    dimensions = (.025, .3, .3)
+    plate = _bake_board_sdf(dimensions)
+    fixture = dict(plate, name='pegboard', spacing=plate['spacing_m'],
+                   static_pose=([.4, .0, .6], [0., 0., 0., 1.]))
+    link = dict(origin=np.zeros(3), spacing=.001, values=-np.ones((3, 3, 3)))
+    broad = NativeRightWristGuard([link], [fixture], (), .005)
+    exact = NativeRightWristGuard([link], [fixture], (), .005, analytic_board_sdf=routing_board_sdf(dimensions))
+    face = .4 + dimensions[0] / 2
+    centers = np.array([[face + .007, 0., .6], [face - .005, 0., .6]])
+    assert _fixture_clearance_bound(centers, broad.fixtures[0])[0] < 0.
+    clearance = _fixture_clearance_bound(centers, exact.fixtures[0])
+    np.testing.assert_allclose(clearance, [.007 - 1e-7, -.005 - 1e-7], atol=1e-12)

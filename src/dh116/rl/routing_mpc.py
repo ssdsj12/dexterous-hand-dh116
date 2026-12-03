@@ -143,21 +143,48 @@ def predict_bore_motion_clear(
     )
 
 
+def _fixture_clearance_bound(centers, fixture):
+    location, to_local, values, lower, upper, spacing, analytic = fixture
+    local = (centers - location) @ to_local
+    if analytic is not None:
+        # The exact convex box distance is a lower bound on its interpolated bake.
+        return analytic(local) - 1e-7
+    clamped = np.clip(local, lower, upper)
+    outside = np.linalg.norm(local - clamped, axis=1)
+    sdf = trilinear_sdf_sample(values, lower, spacing, clamped)
+    bound = np.where(outside > 0.0, np.maximum(outside, sdf - outside), sdf)
+    return bound - math.sqrt(3.0) * spacing
+
+
 class NativeRightWristGuard:
     """Conservative broad phase over measured collision links and native fixture SDFs."""
 
-    def __init__(self, hand_meshes, fixture_meshes, bores, wire_radius_m, table_top_m=0.300):
-        centers, radii = [], []
+    def __init__(self, hand_meshes, fixture_meshes, bores, wire_radius_m, table_top_m=0.300, *,
+                 refine_fixtures=False, analytic_board_sdf=None):
+        centers, radii, link_covers = [], [], []
         for mesh in hand_meshes:
             spacing = float(mesh['spacing'])
-            occupied = np.argwhere(mesh['values'] <= 0.0)
-            if not len(occupied):
+            voxels = np.argwhere(mesh['values'] <= 0.0)
+            if not len(voxels):
                 raise ValueError('native hand mesh has no interior samples')
-            occupied = np.asarray(mesh['origin']) + spacing * occupied
+            occupied = np.asarray(mesh['origin'], dtype=np.float64) + spacing * voxels
+            if refine_fixtures:
+                # Cover the same occupied voxels with smaller local spheres.
+                # Each retains the coarse envelope's 1.75-voxel padding.
+                blocks, group = np.unique((voxels - voxels.min(0)) // 5, axis=0, return_inverse=True)
+                low = np.full((len(blocks), 3), np.inf)
+                high = np.full_like(low, -np.inf)
+                np.minimum.at(low, group, occupied)
+                np.maximum.at(high, group, occupied)
+                subcenters = 0.5 * (low + high)
+                radius_sq = np.zeros(len(blocks))
+                np.maximum.at(radius_sq, group, np.square(occupied - subcenters[group]).sum(axis=1))
+                link_covers.append((subcenters, np.sqrt(radius_sq) + 1.75 * spacing))
             center = (occupied.min(axis=0) + occupied.max(axis=0)) * 0.5
             centers.append(center)
             radii.append(np.linalg.norm(occupied - center, axis=1).max() + 1.75 * spacing)
         self.centers, self.radii = np.asarray(centers), np.asarray(radii)
+        self.link_covers = tuple(link_covers)
         if not len(self.centers) or not fixture_meshes:
             raise ValueError('native MPC requires measured hand meshes and fixture SDFs')
         cache = []
@@ -167,7 +194,8 @@ class NativeRightWristGuard:
             pos, quat = fixture['static_pose']
             values = fixture['values']
             high = origin + (np.asarray(values.shape) - 1.000002) * spacing
-            cache.append((np.asarray(pos), Rotation.from_quat(quat).as_matrix(), values, origin, high, spacing))
+            exact = analytic_board_sdf if fixture.get('name') == 'pegboard' else None
+            cache.append((np.asarray(pos), Rotation.from_quat(quat).as_matrix(), values, origin, high, spacing, exact))
         self.fixtures = tuple(cache)
         self.bores = tuple(bores)
         self.wire_radius_m = float(wire_radius_m)
@@ -213,22 +241,26 @@ class NativeRightWristGuard:
         margin = self.radii + motion_budget + 1e-6
         if np.any(centers[:, 2] - self.table_top_m - margin < 0.0021):
             return 'native_table_sdf'
-        for location, to_local, values, lower, upper, spacing in self.fixtures:
-            local = (centers - location) @ to_local
-            clamped = np.clip(local, lower, upper)
-            outside = np.linalg.norm(local - clamped, axis=1)
-            sdf = trilinear_sdf_sample(values, lower, spacing, clamped)
-            bound = np.where(outside > 0.0, np.maximum(outside, sdf - outside), sdf)
-            if np.any(bound - margin - math.sqrt(3.0) * spacing <= 0.0):
-                return 'native_fixture_sdf'
-        if not _skip_shared_wire and (
-            predicted is None or not predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m)
-        ):
-            return 'native_bore_sweep'
-        if bore_margin_m > 0.0 and not _skip_shared_wire and not predict_bore_motion_clear(
-            nodes, predicted, self.bores, self.wire_radius_m + bore_margin_m,
-        ):
-            return 'soft_wire_bore_margin'
+        for fixture in self.fixtures:
+            broad = _fixture_clearance_bound(centers, fixture) - margin
+            for link in np.flatnonzero(broad <= 0.0):
+                if not self.link_covers:
+                    return 'native_fixture_sdf'
+                subcenters, subradii = self.link_covers[link]
+                world = subcenters @ rot[link].T + poses[link, :3]
+                clearance = _fixture_clearance_bound(world, fixture) - subradii
+                if np.any(clearance <= motion_budget + 1e-6):
+                    return 'native_fixture_sdf'
+        if not _skip_shared_wire:
+            if predicted is None:
+                return 'native_bore_sweep'
+            # A valid larger-radius certificate also certifies the physical radius.
+            padded = bore_margin_m > 0.0
+            if not predict_bore_motion_clear(nodes, predicted, self.bores,
+                                             self.wire_radius_m + (bore_margin_m if padded else 0.0)):
+                if padded and predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m):
+                    return 'soft_wire_bore_margin'
+                return 'native_bore_sweep'
         return None
 
 
@@ -241,6 +273,7 @@ class RoutingChoice:
     candidates: int = 0
     risk: float | None = None
     uncertainty_m: float | None = None
+    continuation: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def applied(self) -> bool:

@@ -689,10 +689,15 @@ def _bake_peg_sdf(peg: PegSpec, *, spacing_m: float = 0.0015, margin_m: float = 
     }
 
 
+def routing_board_sdf(size_m):
+    """Use the physical pegboard's rounded-box distance in its local frame."""
+    return load_verified_sdf().sdf_box(0.5 * np.asarray(size_m, dtype=np.float64), round=0.003)
+
+
 def _bake_board_sdf(size_m: tuple[float, float, float], *, spacing_m: float = 0.005, margin_m: float = 0.020) -> dict:
     sdf_mod = load_verified_sdf()
     half = 0.5 * np.asarray(size_m, dtype=np.float64)
-    grid = sdf_mod.from_function(sdf_mod.sdf_box(half, round=0.003), -half - margin_m, half + margin_m, spacing_m)
+    grid = sdf_mod.from_function(routing_board_sdf(size_m), -half - margin_m, half + margin_m, spacing_m)
     vals = np.asarray(grid.values, dtype=np.float32)
     orig = np.asarray(grid.origin, dtype=np.float32)
     return {

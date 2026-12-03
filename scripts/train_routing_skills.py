@@ -309,7 +309,7 @@ def load_skill_data(manifest, native, dagger, holdout_seeds, *, stride, device, 
             if online:
                 policy = acquisition['routing_control']
                 parent_sha = attempt.get('routing_checkpoint_sha256')
-                if (policy['policy'] not in ('bc', 'dagger', 'chunk')
+                if (policy['policy'] not in ('bc', 'dagger', 'chunk', 'physics_guided_diffusion')
                         or policy['applied_windows'] <= 0
                         or parent_sha != value.get('routing_checkpoint_sha256')
                         or parent_sha not in dagger_actor_shas):
@@ -711,6 +711,13 @@ def _train(variant, data, args):
         if variant == 'diffusion' and weights.get('parameterization') != DIFFUSION_PARAMETERIZATION:
             raise ValueError('warm-start DDIM checkpoint requires the current velocity parameterization')
         model.load_state_dict(weights['state_dict'])
+    warm_validation = None
+    if args.warm_start and getattr(args, 'diffusion_focus_stage', None):
+        model.eval()
+        warm_validation = {
+            'validation': _evaluate(model, variant, data['val'], args.batch_size, args.seed),
+            'validation_noisy': _evaluate(model, variant, data['val'], args.batch_size, args.seed, noisy=True),
+        }
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     train = data['train']
     count = len(next(iter(train.values())))
@@ -754,6 +761,8 @@ def _train(variant, data, args):
     validation = _evaluate(model, variant, data.get('val'), args.batch_size, args.seed)
     test = _evaluate(model, variant, data.get('test'), args.batch_size, args.seed)
     metrics = dict(training_loss=train_loss, validation=validation, test=test, seconds=perf_counter() - started)
+    if warm_validation is not None:
+        metrics['warm_start_validation'] = warm_validation
     if args.action_layout == LOCAL_RESIDUAL_LAYOUT:
         metrics['validation_noisy'] = _evaluate(model, variant, data.get('val'), args.batch_size, args.seed, noisy=True)
         metrics['test_noisy'] = _evaluate(model, variant, data.get('test'), args.batch_size, args.seed, noisy=True)
@@ -791,6 +800,8 @@ def main(argv=None):
                         help='Validate with intact synchronized camera bytes from a separate Kit -11 run.')
     parser.add_argument('--holdout-board-seed', action='append', type=int, default=[])
     parser.add_argument('--warm-start', type=Path)
+    parser.add_argument('--diffusion-focus-stage', choices=SKILL_STAGES,
+                        help='Fit and score only the H8 windows of the selected diffusion skill.')
     parser.add_argument('--without-contact-input', action='store_true',
                         help='Zero the legacy force channels before fitting and scoring the skill.')
     parser.add_argument('--extra-validation-seed', action='append', type=int, default=[],
@@ -816,6 +827,8 @@ def main(argv=None):
         args.warm_start, args.holdout_board_seed)
     if min(args.epochs, args.batch_size, args.train_stride) < 1 or not np.isfinite(args.lr) or args.lr <= 0.:
         parser.error('positive fit settings required')
+    if args.diffusion_focus_stage and variants != ('diffusion',):
+        parser.error('--diffusion-focus-stage requires --variant diffusion')
     if args.warm_start and len(variants) != 1:
         parser.error('warm start requires training one variant')
     if args.warm_start and args.extra_validation_seed:
@@ -837,6 +850,7 @@ def main(argv=None):
     result = dict(schema=SCHEMA, seed=args.seed, device=args.device, variants={}, action_layout=args.action_layout,
                   training_ei_excluded=list(EI_HOLDOUT), heldout_board_seeds=args.holdout_board_seed,
                   warm_start=warm_start, dagger_parent_reports=parent_reports,
+                  diffusion_focus_stage=args.diffusion_focus_stage,
                   include_online_diffusion=args.include_online_diffusion,
                    without_contact_input=args.without_contact_input,
                    extra_validation_seeds=args.extra_validation_seed,
@@ -859,6 +873,17 @@ def main(argv=None):
                     stride=args.train_stride, device=args.device, dagger_actor_shas=dagger_actor_shas,
                     action_layout=args.action_layout, extra_validation_seeds=args.extra_validation_seed)
             data, audit, sources = loaded[use_online]
+            if args.diffusion_focus_stage:
+                stage_index = SKILL_STAGES.index(args.diffusion_focus_stage)
+                filtered = {}
+                for split, fields in data.items():
+                    select = fields['stage'] == stage_index
+                    if not select.any():
+                        raise ValueError(f'no {args.diffusion_focus_stage} windows in {split}')
+                    filtered[split] = {key: value[select] for key, value in fields.items()}
+                    audit[split]['focused_origins'] = int(select.sum())
+                    audit[split]['focused_online_origins'] = int(fields['online'][select].sum())
+                data = filtered
             if args.without_contact_input:
                 for split in data.values():
                     if split is not None:

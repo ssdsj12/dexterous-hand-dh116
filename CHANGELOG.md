@@ -1,5 +1,15 @@
 # Changelog
 
+## R23 guided routing and realistic replay
+
+- Run physics guidance in all four DDIM reverse steps and execute up to three freshly guarded controls per action block.
+- Refine collision-link envelopes for the guided controller and report applied actions, certified holds and expert recovery separately.
+- Delay compact-board index preshape during the exit approach and retain the calibrated final pinch.
+- Certify guided compact-board clearance with the exact rounded pegboard distance.
+- Seal first and worst 480 Hz bore-sweep violations and bind concurrent native GPU leases to individual receipts.
+- Fit the DDIM proposer on the verified `thread_send` corrections and record matched warm-start validation errors.
+- Export normal-speed realistic MP4 replays of qualified long and compact board trajectories.
+
 ## R22 routing geometry and physics-guidance evaluation
 
 - Couple the compact peg and bore supports so the cable approaches inside the peg end margin.

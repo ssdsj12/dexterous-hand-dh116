@@ -1179,8 +1179,14 @@ def test_routing_hold_cannot_clear_prior_wall_penetration(horizontal_routing_han
     expert._enter('thread_pull', 0.0, pads)
     expert.exposed_before_pull_m = 0.001
     bore = next(iter(expert.bores_by_id.values()))
-    expert.note_sdk_bore_sample(wire + 0.003 * bore.frame[:, 0])
+    expert.note_sdk_bore_sample(wire + 0.003 * bore.frame[:, 0], sdk_step=576, sim_time_s=1.2)
     assert expert.peak_bore_sdk_penetration_m > 0.00015
+    expert.note_sdk_bore_sample(wire, sdk_step=577, sim_time_s=577 / 480)
+    first_exceedance = expert.summary()['bore_sdk_first_exceedance']
+    assert first_exceedance['stage'] == 'thread_pull'
+    assert first_exceedance['sdk_step'] == 576
+    assert first_exceedance['sim_time_s'] == 1.2
+    assert first_exceedance['conservative_upper_bound_mm'] > 0.15
     expert.dwell = 29
     expert.step(1.20, wire, pads, contacts)
     assert expert.pulled_extension_m >= 0.026
@@ -1500,6 +1506,7 @@ def test_compact_receiver_begins_outside_board_then_returns_to_same_pocket(horiz
     import numpy as np
 
     from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import OPEN_PINCH_RAD, RECV_SYM_PINCH_RAD
 
     expert, _, pads, contacts, _ = horizontal_routing_handoff
     boards = preset_routing_boards()
@@ -1513,13 +1520,20 @@ def test_compact_receiver_begins_outside_board_then_returns_to_same_pocket(horiz
         expert.board_spec = boards[name]
         expert._enter('thread_receive', 0., pads)
         expert.locked_recv_pkt = center + .02 * bore.frame[:, 1]
-        pos, _, _ = expert.step(t, wire, pads, contacts)
-        return pos[1].copy()
+        pos, _, q = expert.step(t, wire, pads, contacts)
+        return pos[1].copy(), q[1].copy()
 
     compact, long = 'one_peg_one_bore_compact', 'one_peg_one_bore'
-    np.testing.assert_allclose(target(compact, .04) - target(long, .04), [.018, 0., 0.], atol=1e-9)
-    np.testing.assert_allclose(target(compact, .50), target(long, .50), atol=1e-9)
+    np.testing.assert_allclose(target(compact, .04)[0] - target(long, .04)[0], [.018, 0., 0.], atol=1e-9)
+    np.testing.assert_allclose(target(compact, .50)[0], target(long, .50)[0], atol=1e-9)
 
+    # The other digits retain their original preshape while the index closes after descent.
+    lower_q = RECV_SYM_PINCH_RAD.copy()
+    lower_q[2] = OPEN_PINCH_RAD[2]
+    np.testing.assert_allclose(target(compact, .32)[1], lower_q)
+    np.testing.assert_allclose(target(compact, .42)[1], (lower_q + RECV_SYM_PINCH_RAD) / 2)
+    np.testing.assert_allclose(target(compact, .52)[1], RECV_SYM_PINCH_RAD)
+    np.testing.assert_allclose(target(long, .32)[1], RECV_SYM_PINCH_RAD)
 
 
 def test_compact_bypass_releases_isolated_thumb_without_a_palm_stroke(horizontal_routing_handoff):

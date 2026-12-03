@@ -35,6 +35,7 @@ from dh116.env.routing import (
     PegSpec,
     RoutingBoardSpec,
     build_routing_task_bundle,
+    routing_board_sdf,
     measure_routing_reachability,
     ROUTING_NODE_COUNT,
     preset_routing_boards,
@@ -1168,6 +1169,8 @@ class SingleLaneRoutingExpert:
         self.previous_sdk_nodes: np.ndarray | None = None
         self.peak_bore_conservative_upper_m = 0.0
         self.peak_bore_spatiotemporal_m = 0.0
+        self.bore_sdk_first_exceedance: dict | None = None
+        self.bore_sdk_worst_exceedance: dict | None = None
         self.airborne_table_support_seen = False
         self.peg_seat_start_s: float | None = None
         self.peg_span_right_station_m: float | None = None
@@ -1480,10 +1483,12 @@ class SingleLaneRoutingExpert:
         self._enter('regrasp_and_recover', sim_time_s, pads)
         return True
 
-    def note_sdk_bore_sample(self, nodes_local_env: np.ndarray) -> None:
+    def note_sdk_bore_sample(
+        self, nodes_local_env: np.ndarray, *, sdk_step: int | None = None, sim_time_s: float | None = None,
+    ) -> None:
         """Include the SDK-step sweep even when the next policy frame is clean."""
         penetration_limit = 0.00015
-        for bore in self.bores_by_id.values():
+        for bore_id, bore in self.bores_by_id.items():
             sampled = certify_bore_sweep(
                 nodes_local_env, bore, wire_radius_m=self.wire_radius_m, penetration_limit_m=penetration_limit,
             )
@@ -1494,13 +1499,29 @@ class SingleLaneRoutingExpert:
             peak = sampled['sampled_max_penetration_m']
             self.peak_bore_sdk_penetration_m = max(self.peak_bore_sdk_penetration_m, peak)
             self.peak_bore_penetration_m = max(self.peak_bore_penetration_m, peak)
-            self.peak_bore_conservative_upper_m = max(
-                self.peak_bore_conservative_upper_m, swept['max_penetration_upper_bound_m'],
-                sampled['max_penetration_upper_bound_m'],
-            )
+            upper = max(swept['max_penetration_upper_bound_m'], sampled['max_penetration_upper_bound_m'])
+            self.peak_bore_conservative_upper_m = max(self.peak_bore_conservative_upper_m, upper)
             self.peak_bore_spatiotemporal_m = max(
                 self.peak_bore_spatiotemporal_m, swept['sampled_max_penetration_m'],
             )
+            if upper > penetration_limit and (
+                self.bore_sdk_worst_exceedance is None
+                or 1000.0 * upper > self.bore_sdk_worst_exceedance['conservative_upper_bound_mm']
+            ):
+                event = {
+                    'fixture': bore_id,
+                    'stage': self.stage,
+                    'sdk_step': sdk_step,
+                    'sim_time_s': sim_time_s,
+                    'sampled_penetration_mm': 1000.0 * peak,
+                    'spatiotemporal_sampled_penetration_mm': 1000.0 * swept['sampled_max_penetration_m'],
+                    'conservative_upper_bound_mm': 1000.0 * upper,
+                    'nodes_m': nodes_local_env.tolist(),
+                    'previous_nodes_m': None if self.previous_sdk_nodes is None else self.previous_sdk_nodes.tolist(),
+                }
+                if self.bore_sdk_first_exceedance is None:
+                    self.bore_sdk_first_exceedance = event
+                self.bore_sdk_worst_exceedance = event
         self.previous_sdk_nodes = nodes_local_env.copy()
         self.sdk_bore_samples += 1
 
@@ -2921,6 +2942,11 @@ class SingleLaneRoutingExpert:
             self.dwell = self.dwell + 1 if ready else 0
             if self.dwell >= 6:
                 self.exposed_at_release_m = float(exposed)
+                if self.handoff_reserve_m > 0.0:
+                    # Start release from the last measured wrist poses.
+                    for side, name in enumerate(('left', 'right')):
+                        self.cmd_pos[side] = pads_env[name]['base_pos']
+                        self.cmd_rot[side] = pads_env[name]['base_rot']
                 self.bypass_start_pocket = (self.cmd_pos[1] + (self.cmd_rot[1] @ RIGHT_PINCH_POCKET_LOCAL_M)).copy()
                 self.bypass_start_rot = self.cmd_rot[1].copy()
                 self.ledger.begin_planned_release(
@@ -3410,6 +3436,12 @@ class SingleLaneRoutingExpert:
                 self.locked_recv_pkt = center + rx * e0 + y_tgt * forward + rz * e2
 
                 self.cmd_q[1] = RECV_SYM_PINCH_RAD.copy() if age >= 0.26 else OPEN_PINCH_RAD.copy()
+                if self.board_spec.name == 'one_peg_one_bore_compact':
+                    # Seat the cable with the index after the steepest part of the wrist descent.
+                    index_progress = _smoothstep((age - 0.32) / 0.20)
+                    self.cmd_q[1, 2] = OPEN_PINCH_RAD[2] + index_progress * (
+                        RECV_SYM_PINCH_RAD[2] - OPEN_PINCH_RAD[2]
+                    )
                 u_z = _smoothstep((age - 0.08) / (0.44 if steep_receive else 0.38))
                 standoff_x = 0.003 if age >= 0.26 else 0.008
                 standoff_z = 0.056 * (1.0 - u_z)
@@ -3797,6 +3829,8 @@ class SingleLaneRoutingExpert:
             'terminal_airborne_clearance_peak_m': self.terminal_airborne_clearance_peak_m,
             'terminal_airborne_angle_error_rad': self.terminal_airborne_angle_error_rad,
             'bore_sdk_sweep_samples': self.sdk_bore_samples,
+            'bore_sdk_first_exceedance': self.bore_sdk_first_exceedance,
+            'bore_sdk_worst_exceedance': self.bore_sdk_worst_exceedance,
             'peak_bore_conservative_upper_bound_mm': 1000.0 * self.peak_bore_conservative_upper_m,
             'peak_bore_spatiotemporal_penetration_mm': 1000.0 * self.peak_bore_spatiotemporal_m,
             'peak_bore_sdk_segment_penetration_mm': None if not self.sdk_bore_samples
@@ -4630,6 +4664,7 @@ def _exercise_routing_native(
     mpc_stage_counts = {}
     use_skill = policy_mode in ROUTING_SKILL_POLICIES
     use_diffusion = policy_mode in ROUTING_DIFFUSION_POLICIES
+    guided_diffusion = policy_mode == 'physics_guided_diffusion'
     use_skill_safety = use_skill or args.skill_disturbance_mm > 0.
     skill = skill_fgn = None
     spatial_skill = False
@@ -4639,9 +4674,9 @@ def _exercise_routing_native(
     guided_handoff_reserve_m = guided_bore_margin_m = 0.0
     if use_skill or args.collect_stereo_skills:
         from dh116.rl.routing_skills import (
-            GUIDED_BORE_MARGIN_M, GUIDED_HANDOFF_RESERVE_M, LOCAL_RESIDUAL_LAYOUT,
-            RoutingRecoveryGate, apply_routing_residual, augment_routing_stereo, choose_diffusion,
-            encode_routing_residual, fixture_to_world_action, load_routing_skill, skill_condition,
+            GUIDED_BORE_MARGIN_M, GUIDED_EXECUTION_WINDOWS, GUIDED_HANDOFF_RESERVE_M, LOCAL_RESIDUAL_LAYOUT,
+            GuidedRoutingHorizon, RoutingRecoveryGate, apply_routing_residual, augment_routing_stereo, choose_diffusion,
+            encode_routing_residual, fixture_to_world_action, guided_hold_action, load_routing_skill, skill_condition,
             world_to_fixture_action, world_to_fixture_frame,
         )
         if use_skill:
@@ -4672,14 +4707,18 @@ def _exercise_routing_native(
     if policy_mode != 'expert' or use_skill_safety or counterfactual:
         fixture_meshes = tuple(row for row in archive.mesh_plan['entries'] if row['name'].startswith(('peg', 'bore')))
         bores_for_guard = tuple(slot.bore for slot in board_spec.bores)
+        exact_plate = (routing_board_sdf(board_spec.board_size_m)
+                       if guided_diffusion and compact and board_spec.board_size_m is not None else None)
         native_guard = NativeRightWristGuard(
-            right_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m,
+            right_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m, refine_fixtures=guided_diffusion,
+            analytic_board_sdf=exact_plate,
         )
         if spatial_skill:
             left_meshes = tuple(row for row in archive.mesh_plan['entries'] if row['name'].startswith('left.'))
             left_mesh_body_ids = [bindings[row['name']]['body_index'] for row in left_meshes]
             left_native_guard = NativeRightWristGuard(
-                left_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m,
+                left_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m, refine_fixtures=guided_diffusion,
+                analytic_board_sdf=exact_plate,
             )
     density = float(bundle_meta['linear_density_kg_m'])
     gravity_m_s2 = float(np.linalg.norm(parameter_fields['gravity_world_m_s2']['value']))
@@ -4696,6 +4735,7 @@ def _exercise_routing_native(
     skill_stereo_artifacts = []
     skill_sensor_times = []
     skill_stage_counts = {}
+    prepared_guided_keys = set()
     skill_noise_cpu_rng = None
     if use_skill and args.skill_perturbation == 'noisy' and policy_mode != 'stereo':
         skill_noise_cpu_rng = torch.Generator().manual_seed(int(args.seed) + 6323)
@@ -4851,6 +4891,10 @@ def _exercise_routing_native(
         decisions = [RoutingPolicyMetrics() for _ in range(num_envs)]
         stereo_rows = [[] for _ in range(num_envs)]
         recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
+        guided_horizons = [GuidedRoutingHorizon() for _ in range(num_envs)] if guided_diffusion else []
+        guided_lane_counts = [dict(authority_windows=0, learner_applied_windows=0, retained_windows=0,
+                                   shield_hold_windows=0, expert_fallback_windows=0)
+                              for _ in range(num_envs)] if guided_diffusion else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
         skill_generator = None
         if use_diffusion:
@@ -5177,6 +5221,14 @@ def _exercise_routing_native(
                                 wrist_rate=wrist_rate, angular_limit=angle_limit, bore_axis=axis, spatial=True,
                             )
                             guard = partial(_verify_spatial_routing_action, right=guard, left=left_guard, nominal=nominal)
+                        horizon = guided_horizons[i] if guided_diffusion else None
+                        stage_key = (data_stage, slot)
+                        guide_key = (*stage_key, tuple(expert.completed_pegs))
+                        authority = guided_diffusion and (data_stage != 'thread_send' or expert.send_staged)
+                        preflight = (guided_diffusion and not authority and guide_key not in prepared_guided_keys
+                                     and disturbance_left_m[i] <= 1e-9)
+                        retained = False
+                        continuation = None
                         candidate = nominal.copy()
                         infer_ms = 0.
                         recovery = keep_recovery = False
@@ -5184,7 +5236,7 @@ def _exercise_routing_native(
                         reason = 'contact_or_stage'
                         if not optical_fixtures_ready and policy_mode != 'stereo':
                             reason = 'invalid_visual_fixture'
-                        elif not _skill_contact_gate(data_stage, expert, current):
+                        elif not preflight and not _skill_contact_gate(data_stage, expert, current):
                             pass
                         elif disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send':
                             step_m = min(disturbance_left_m[i], .12 * DT_CTRL * wrist_rate)
@@ -5199,6 +5251,9 @@ def _exercise_routing_native(
                                 reason = 'controlled_perturbation'
                             else:
                                 reason = rejected or 'perturbation_clipped'
+                        elif horizon is not None and horizon.ready(win_idx, stage_key):
+                            retained = True
+                            candidate, reason = horizon.take(win_idx, stage_key, nominal, axis, nodes_env_i, guard)
                         elif use_skill:
                             if policy_mode == 'stereo' and obs is None:
                                 reason = 'invalid_visual_observation'
@@ -5282,11 +5337,14 @@ def _exercise_routing_native(
                                              observation['nodes_xyz'][-1] - observed_center, observed_axis)
                                              < .5 * control_bore.axial_thickness_m),
                                         started_at=started, generator=skill_generator, mode=policy_mode,
-                                        noisy_observation=skill_noise_cpu_rng is not None,
+                                        noisy_observation=skill_noise_cpu_rng is not None, prepare=preflight,
                                         decode_tensors=(nominal_dev, frame_dev, wrist_dev, anchor_dev)
                                         if spatial_skill else None,
                                     )
                                     candidate, reason, infer_ms = decision.action, decision.reason, decision.inference_ms
+                                    continuation = decision.continuation
+                                    if preflight:
+                                        prepared_guided_keys.add(guide_key)
                                     recovery = keep_recovery = reason in ('failure_risk', 'uncertainty')
                                 else:
                                     condition = torch.as_tensor(condition, device=device)[None]
@@ -5318,12 +5376,34 @@ def _exercise_routing_native(
                             if chunk_candidate and confirmed and reason == 'applied':
                                 reason = 'chunk_recovery_replan'
                         elapsed = (perf_counter() - started) * 1000.
-                        if infer_ms and elapsed >= 16.7:
+                        if (infer_ms or retained) and elapsed >= 16.7:
                             reason = 'deadline'
                         if reason in ('applied', 'controlled_perturbation'):
                             actions_24d[i] = candidate
                         if reason == 'applied' and np.linalg.norm(candidate - nominal) < 1e-7:
                             reason = 'nominal_unchanged'
+                        if authority and reason not in (
+                            'applied', 'controlled_perturbation', 'contact_or_stage', 'invalid_visual_fixture',
+                        ):
+                            # A guarded brake can hold the grasp while the next plan is prepared.
+                            hold = guided_hold_action(nominal, axis)
+                            coast = nodes_env_i + DT_CTRL * nodes_vel[i]
+                            if guard(hold, np.stack((nodes_env_i, coast))) is None:
+                                actions_24d[i] = hold
+                                reason = 'guided_shield_hold'
+                            elapsed = (perf_counter() - started) * 1000.
+                        if horizon is not None:
+                            if reason != 'applied':
+                                horizon.clear()
+                            elif continuation is not None:
+                                horizon.start(win_idx, stage_key, continuation)
+                            if authority:
+                                counts = guided_lane_counts[i]
+                                counts['authority_windows'] += 1
+                                counts['learner_applied_windows'] += int(reason == 'applied')
+                                counts['retained_windows'] += int(retained and reason == 'applied')
+                                counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
+                                counts['expert_fallback_windows'] += int(reason not in ('applied', 'guided_shield_hold'))
                         skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
                         stage_counts[reason] = stage_counts.get(reason, 0) + 1
 
@@ -5387,7 +5467,7 @@ def _exercise_routing_native(
                 and sim_t >= 2.75 and any(not exp.done and exp.stage in pickup_stages for exp in experts)
             )
             pickup_captures = []
-            for _ in range(SUBSTEPS_PER_CTRL):
+            for sdk_offset in range(SUBSTEPS_PER_CTRL):
                 cur_q_active = np.clip(cur_q_active + act_q * 2.0 * DT_PHYSX, q_lo[None, None, :], q_hi[None, None, :])
                 cur_pos_env = cur_pos_env + act_p * wrist_rate * DT_PHYSX
                 cur_pos_env[:, :, 2] = np.maximum(cur_pos_env[:, :, 2], 0.335)
@@ -5455,7 +5535,10 @@ def _exercise_routing_native(
                     sdk_nodes = torch.as_tensor(runtime.solver.positions(), device=device).double().cpu().numpy()
                     for i, expert in enumerate(experts):
                         if not expert.done:
-                            expert.note_sdk_bore_sample(sdk_nodes[i] - env_origins_np[i])
+                            expert.note_sdk_bore_sample(
+                                sdk_nodes[i] - env_origins_np[i], sdk_step=sim.current_time_step_index,
+                                sim_time_s=sim_t + (sdk_offset + 1) * DT_PHYSX,
+                            )
                     if record_traj:
                         for lane, expert in enumerate(experts):
                             if expert.stage != 'pickup_raise_for_power' or sim_t - expert.stage_enter_s >= 0.60:
@@ -5567,6 +5650,14 @@ def _exercise_routing_native(
             s_row = exp.summary()
             policy = decisions[exp.env_id]
             s_row['routing_policy_metrics'] = policy.summary()
+            if guided_diffusion:
+                guided = guided_lane_counts[exp.env_id]
+                expert_recoveries = sum(event['from_stage'] in skill_stages for event in s_row['recovery_attempts'])
+                s_row['guided_control'] = dict(
+                    guided, expert_recoveries_from_skill=expert_recoveries,
+                    strict_autonomous=bool(s_row['success'] and guided['learner_applied_windows'] > 0
+                                           and guided['expert_fallback_windows'] == 0 and expert_recoveries == 0),
+                )
             all_policy_metrics.eligible += policy.eligible
             all_policy_metrics.sent += policy.sent
             all_policy_metrics.latency_ms.extend(policy.latency_ms)
@@ -5723,6 +5814,18 @@ def _exercise_routing_native(
             'stereo_samples': skill_stereo_artifacts,
             'actor_uses_privileged_observations': use_skill and policy_mode != 'stereo' and not use_diffusion,
             'expert_stage_scheduler': True,
+            **({
+                'guided_execution_windows': GUIDED_EXECUTION_WINDOWS,
+                'compares_expert_score': False,
+                'learner_applied_windows': sum(lane['guided_control']['learner_applied_windows']
+                                               for lane in all_trial_summaries),
+                'retained_windows': sum(lane['guided_control']['retained_windows'] for lane in all_trial_summaries),
+                'shield_hold_windows': sum(lane['guided_control']['shield_hold_windows'] for lane in all_trial_summaries),
+                'expert_fallback_windows': sum(lane['guided_control']['expert_fallback_windows']
+                                               for lane in all_trial_summaries),
+                'strict_autonomous_episodes': sum(lane['guided_control']['strict_autonomous']
+                                                  for lane in all_trial_summaries),
+            } if guided_diffusion else {}),
             'expert_action_used_in_safety_projection': use_skill_safety,
         },
         'code_config_sha256': bundle_meta['seed_sha256'],
@@ -5822,7 +5925,7 @@ def _skill_checkpoint_sha(args):
 
 
 def _worker_entry(args, max_sdk_step: int):
-    from dh116.env.lifecycle import native_gpu_lock, run_native_session
+    from dh116.env.lifecycle import native_gpu_lock, native_gpu_slot, run_native_session
     from dh116.hand.articulation import OWNED_NAMES
     from dh116.physics.solver import TensorBackendProfile
 
@@ -5844,6 +5947,8 @@ def _worker_entry(args, max_sdk_step: int):
         )
         profile = TensorBackendProfile.load()
         attempt = json.loads((args.output.parent / 'attempt.json').read_text(encoding='utf-8'))
+        if attempt.get('native_gpu_slot') != native_gpu_slot(args.gpu, min_free_mib=args.gpu_min_free_mib):
+            raise ValueError('native GPU slot must match the frozen attempt')
         if attempt.get('render_profile', 'default') != args.render_profile:
             raise ValueError('routing render profile must match the frozen attempt')
         if args.routing_checkpoint is not None and (
@@ -5901,7 +6006,7 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--max-windows', type=int, default=None)
     parser.add_argument('--scene-build-mode', choices=('reference', 'clone', 'replicated'), default='clone')
     parser.add_argument('--gpu', type=int, default=0)
-    parser.add_argument('--gpu-min-free-mib', type=int, help='Opt-in capacity check under the exclusive DH116 GPU lock')
+    parser.add_argument('--gpu-min-free-mib', type=int, help='Opt-in capacity check under the DH116 GPU lease')
     parser.add_argument('--outer-timeout-s', type=int, default=900)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--plan-only', action='store_true')
@@ -6006,6 +6111,9 @@ def run_routing_main(argv=None) -> int:
     if not 2 <= args.num_envs <= 4096:
         parser.error('--num-envs must be in 2..4096')
 
+    from dh116.env.lifecycle import native_gpu_slot
+
+    gpu_slot = native_gpu_slot(args.gpu, min_free_mib=args.gpu_min_free_mib)
     out_dir = ProjectPaths(PROJECT_ROOT).output(args.output)
     out_dir.mkdir(parents=True, exist_ok=False)
     native_dir = out_dir / 'native'
@@ -6041,6 +6149,7 @@ def run_routing_main(argv=None) -> int:
         'collect_routing_data': args.collect_routing_data,
         **({'counterfactual_probability': args.counterfactual_probability} if args.counterfactual_probability else {}),
         **({'gpu_min_free_mib': args.gpu_min_free_mib} if args.gpu_min_free_mib is not None else {}),
+        **({'native_gpu_slot': gpu_slot} if gpu_slot is not None else {}),
         'left_anchor_squeeze': args.left_anchor_squeeze,
         'routing_policy': args.routing_policy,
         'routing_checkpoint_sha256': None if args.routing_checkpoint is None else file_sha256(args.routing_checkpoint),
@@ -6095,29 +6204,48 @@ def run_routing_main(argv=None) -> int:
 
     gpu_uuid = resolve_physical_gpu_uuid(args.gpu)
     cache = PROJECT_ROOT / 'build' / 'native-cache' / gpu_uuid
-    (cache / 'tmp').mkdir(parents=True, exist_ok=True)
-    child_env = dict(
-        os.environ,
-        CUDA_VISIBLE_DEVICES=gpu_uuid,
-        CUDA_DEVICE_ORDER='PCI_BUS_ID',
-        TMPDIR=str(cache / 'tmp'),
-        CUDA_CACHE_PATH=str(cache / 'cuda'),
-        XDG_CACHE_HOME=str(cache / 'xdg'),
-    )
+    if gpu_slot is not None:
+        cache /= f'slot-{gpu_slot}'
+    from shutil import rmtree
+    from tempfile import mkdtemp
 
     t0 = perf_counter()
-    with (out_dir / 'native.log').open('wb') as log_stream:
-        child = subprocess.Popen(command, env=child_env, stdout=log_stream, stderr=subprocess.STDOUT)
-        write_new(out_dir / 'pid.json', {'pid': child.pid, 'command': command, 'gpu': args.gpu, 'gpu_uuid': gpu_uuid})
-        try:
-            returncode = child.wait(timeout=args.outer_timeout_s)
-        except subprocess.TimeoutExpired:
-            write_new(out_dir / 'timeout.json', {
-                'pid': child.pid,
-                'timeout_s': args.outer_timeout_s,
-                'natural_exit_verified': False,
+    child = None
+    short_tmp = None
+    try:
+        if gpu_slot is None:
+            tmp = cache / 'tmp'
+            tmp.mkdir(parents=True, exist_ok=True)
+        else:
+            # NVRTC rejects long paths in deeply nested experiment workspaces.
+            short_tmp = mkdtemp(prefix='dh116-native-', dir='/tmp')
+            tmp = Path(short_tmp)
+        child_env = dict(
+            os.environ,
+            CUDA_VISIBLE_DEVICES=gpu_uuid,
+            CUDA_DEVICE_ORDER='PCI_BUS_ID',
+            TMPDIR=str(tmp),
+            CUDA_CACHE_PATH=str(cache / 'cuda'),
+            XDG_CACHE_HOME=str(cache / 'xdg'),
+        )
+        with (out_dir / 'native.log').open('wb') as log_stream:
+            child = subprocess.Popen(command, env=child_env, stdout=log_stream, stderr=subprocess.STDOUT)
+            write_new(out_dir / 'pid.json', {
+                'pid': child.pid, 'command': command, 'gpu': args.gpu, 'gpu_uuid': gpu_uuid,
+                **({'native_gpu_slot': gpu_slot} if gpu_slot is not None else {}),
             })
-            raise RuntimeError('routing native worker exceeded timeout') from None
+            try:
+                returncode = child.wait(timeout=args.outer_timeout_s)
+            except subprocess.TimeoutExpired:
+                write_new(out_dir / 'timeout.json', {
+                    'pid': child.pid,
+                    'timeout_s': args.outer_timeout_s,
+                    'natural_exit_verified': False,
+                })
+                raise RuntimeError('routing native worker exceeded timeout') from None
+    finally:
+        if short_tmp is not None and (child is None or child.poll() is not None):
+            rmtree(short_tmp)
     wall_s = perf_counter() - t0
     write_new(out_dir / 'process_exit.json', {'returncode': returncode, 'wall_seconds': round(wall_s, 3)})
     if returncode != 0:

@@ -4,7 +4,7 @@ import sys as nativ_sessi__sys
 import re
 import struct
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path as nativ_resou_lock__Path
 from pathlib import Path as runti_lifec__Path
 import hashlib as runti_sourc_audit__hashlib
@@ -56,16 +56,33 @@ def resolve_physical_gpu_uuid(gpu):
     return 'GPU-' + gpu_uuid[4:].lower()
 
 
+def native_gpu_slot(gpu, *, min_free_mib=None):
+    """Read the explicit per-process parallel lease, if requested."""
+    slot = os.environ.get('DH116_NATIVE_GPU_SLOT')
+    if slot is None:
+        return None
+    if (slot not in ('0', '1', '2', '3') or type(gpu) is not int or gpu not in (0, 2)
+            or type(min_free_mib) is not int or min_free_mib < 8192):
+        raise ValueError('parallel GPU slot requires GPU 0 or 2, slot 0..3 and at least 8192 free MiB')
+    return int(slot)
+
+
 @contextmanager
 def native_gpu_lock(gpu, *, min_free_mib=None):
-    """Hold the per-device DH116 lock and verify occupancy or an explicit capacity floor."""
+    """Hold an exclusive per-device lock or a bounded parallel lease until native close."""
+    slot = native_gpu_slot(gpu, min_free_mib=min_free_mib)
     if min_free_mib is not None and (type(min_free_mib) is not int or min_free_mib < 8192):
         raise ValueError('capacity admission requires at least 8192 free MiB')
     gpu_uuid = resolve_physical_gpu_uuid(gpu)
     if os.environ.get('CUDA_VISIBLE_DEVICES') != gpu_uuid:
         raise ValueError('CUDA_VISIBLE_DEVICES must match the verified physical GPU UUID')
     gpu_path = NATIVE_LOCK.with_name(f'dh116-isaac-{gpu_uuid}.lock')
-    with native_file_lock(NATIVE_LOCK, shared=True), native_file_lock(gpu_path):
+    with ExitStack() as locks:
+        locks.enter_context(native_file_lock(NATIVE_LOCK, shared=True))
+        locks.enter_context(native_file_lock(gpu_path, shared=slot is not None))
+        if slot is not None:
+            slot_path = gpu_path.with_name(f'{gpu_path.stem}.slot-{slot}.lock')
+            locks.enter_context(native_file_lock(slot_path))
         field = 'memory.used' if min_free_mib is None else 'memory.free'
         reported_uuid, memory = _physical_gpu_query(gpu_uuid, f'uuid,{field}')
         if reported_uuid != gpu_uuid or not memory.isascii() or not memory.isdecimal():

@@ -497,3 +497,55 @@ def test_native_gpu_capacity_opt_in_still_requires_exclusive_dh116_owner(physica
     physical_gpus.free[gpu_uuid] = 9499
     with pytest.raises(RuntimeError, match='free MiB'), native_gpu_lock(0, min_free_mib=9500):
         pytest.fail('insufficient capacity must fail closed')
+
+
+def test_native_gpu_slots_bound_parallel_owners_and_exclude_exclusive_launches(physical_gpus, monkeypatch):
+    from contextlib import ExitStack
+    from dh116.env.lifecycle import NATIVE_LOCK, native_file_lock, native_gpu_lock
+
+    gpu_uuid = physical_gpus.uuids[0]
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', gpu_uuid)
+    physical_gpus.free[gpu_uuid] = 10000
+    with ExitStack() as owners:
+        for slot in range(4):
+            monkeypatch.setenv('DH116_NATIVE_GPU_SLOT', str(slot))
+            assert owners.enter_context(native_gpu_lock(0, min_free_mib=8192)) == gpu_uuid
+        with pytest.raises(BlockingIOError), native_gpu_lock(0, min_free_mib=8192):
+            pytest.fail('a slot may have only one owner')
+        monkeypatch.delenv('DH116_NATIVE_GPU_SLOT')
+        with pytest.raises(BlockingIOError), native_gpu_lock(0, min_free_mib=8192):
+            pytest.fail('exclusive per-GPU admission must wait for parallel slots')
+        with pytest.raises(BlockingIOError), native_file_lock(NATIVE_LOCK):
+            pytest.fail('the old global exclusive lock must exclude every slot')
+    with native_gpu_lock(0, min_free_mib=8192):
+        monkeypatch.setenv('DH116_NATIVE_GPU_SLOT', '0')
+        with pytest.raises(BlockingIOError), native_gpu_lock(0, min_free_mib=8192):
+            pytest.fail('a slot cannot overlap an exclusive per-GPU owner')
+
+
+@pytest.mark.parametrize(('gpu', 'slot', 'floor'), [(0, '4', 8192), (1, '0', 8192), (0, '1', None)])
+def test_native_gpu_slot_requires_supported_device_slot_and_explicit_capacity(
+    physical_gpus, monkeypatch, gpu, slot, floor,
+):
+    from dh116.env.lifecycle import native_gpu_lock
+
+    monkeypatch.setenv('DH116_NATIVE_GPU_SLOT', slot)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', physical_gpus.uuids[gpu])
+    physical_gpus.free[physical_gpus.uuids[gpu]] = 25000
+    with pytest.raises(ValueError, match='parallel GPU slot'), native_gpu_lock(gpu, min_free_mib=floor):
+        pytest.fail('invalid slot admission must stop before starting Isaac')
+    assert physical_gpus.occupancy_queries == []
+
+
+def test_native_gpu_slot_is_reusable_after_failed_capacity_admission(physical_gpus, monkeypatch):
+    from dh116.env.lifecycle import native_gpu_lock
+
+    gpu_uuid = physical_gpus.uuids[0]
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', gpu_uuid)
+    monkeypatch.setenv('DH116_NATIVE_GPU_SLOT', '3')
+    physical_gpus.free[gpu_uuid] = 8191
+    with pytest.raises(RuntimeError, match='free MiB'), native_gpu_lock(0, min_free_mib=8192):
+        pytest.fail('a parallel owner needs real memory capacity')
+    physical_gpus.free[gpu_uuid] = 8192
+    with native_gpu_lock(0, min_free_mib=8192) as verified:
+        assert verified == gpu_uuid
