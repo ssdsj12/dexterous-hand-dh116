@@ -1,5 +1,13 @@
 # Changelog
 
+## R22 routing geometry and physics-guidance evaluation
+
+- Couple the compact peg and bore supports so the cable approaches inside the peg end margin.
+- Raise the soft-wire transfer envelope using the material gravity length and preserve bore alignment and qualification thresholds.
+- Add the guided bore clearance reserve, a deeper exit handoff and noise-aware DDIM gradient attenuation.
+- Fit the shared proposer with SHA-bound online DAgger labels and evaluate 25 paired native cells.
+- Pass 449 CPU and CUDA tests and retain the R18 strict reference artifacts.
+
 ## R21 physics-guided diffusion
 
 - Guide the last two DDIM reverse steps with gradients of a shared Cosserat-FGN encoding, then rank the H8 proposals under the original native safety checks.

@@ -139,8 +139,8 @@ COMPACT_ROUTING_BOARD = 'one_peg_one_bore_compact'
 def _compact_board(base: RoutingBoardSpec, fixture_count: int, rng=None) -> RoutingBoardSpec:
     # The support starts at the board face and ends at the rotated ring shoulder.
     front = 0.420 if rng is None else float(rng.uniform(0.405, 0.425))
-    peg_length, radius = (0.090, 0.016) if rng is None else rng.uniform((.060, .012), (.140, .018))
-    strut_length, thickness = (.080, .006) if rng is None else rng.uniform((.045, .004), (.130, .012))
+    peg_length, radius = (0.100, 0.016) if rng is None else rng.uniform((.085, .012), (.100, .018))
+    strut_length, thickness = (.070, .006) if rng is None else rng.uniform((.070, .004), (.090, .012))
     bore = base.bores[0].bore
     peg = base.pegs[0]
     if rng is not None:
@@ -155,6 +155,13 @@ def _compact_board(base: RoutingBoardSpec, fixture_count: int, rng=None) -> Rout
     probe = replace(bore, center_m=(front, float(bore_y), float(bore_z)), axis_xyz=axis,
                     axial_thickness_m=float(thickness), board_front_x_m=front)
     shoulder_x = build_convex_bore_sectors(probe)['strut_world']['end_m'][0]
+    if fixture_count == 2:
+        # Keep the bore channel and the first 10 mm of its receive region inboard
+        # of the free peg end. Couple the support lengths while preserving their bounds.
+        overhang = front - shoulder_x + (.010 + .5 * float(thickness)) * max(0., axis[0])
+        required_length = .015 + overhang
+        strut_length = min(strut_length, max(.070, .100 - required_length))
+        peg_length = min(.100, max(peg_length, strut_length + required_length))
     bore = replace(probe, center_m=(float(2.*front + strut_length - shoulder_x), float(bore_y), float(bore_z)))
     peg = replace(peg, center_m=(float(front + .5*peg_length), float(peg_y), float(peg_z)),
                   radius_m=float(radius), half_length_m=float(.5*peg_length))

@@ -293,3 +293,18 @@ def test_soft_wire_keeps_a_separate_planning_clearance():
     assert 0. < soft_wire_bore_margin_m(.009, gravity_length_m=.215) <= .00065
     assert soft_wire_bore_margin_m(.015) == 0.
     assert 0. < soft_wire_bore_margin_m(.006) < .00065
+
+
+def test_soft_wire_working_lift_is_lg_adaptive_and_bounded():
+    from dh116.rl.routing_mpc import soft_wire_working_lift_m
+
+    nominal_lg = (.009 / (.05497787 * 9.81)) ** (1 / 3)
+    measured = [(ei / (.05497787 * 9.81)) ** (1 / 3) for ei in (.005, .006, .009, .015)]
+    soft, intermediate, nominal, stiff = (
+        soft_wire_working_lift_m(lg, reference_lg_m=nominal_lg) for lg in measured
+    )
+    assert 0.018 <= soft <= 0.025
+    assert 0.0 < intermediate < soft
+    assert nominal == stiff == 0.0
+    assert soft_wire_working_lift_m(nominal_lg * 0.99, reference_lg_m=nominal_lg) == 0.0
+    assert soft_wire_working_lift_m(0.10, reference_lg_m=nominal_lg) <= 0.025

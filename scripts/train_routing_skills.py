@@ -779,6 +779,8 @@ def main(argv=None):
                         default=LEGACY_ACTION_LAYOUT)
     parser.add_argument('--native-demo', action='append', type=Path, default=[])
     parser.add_argument('--dagger-demo', action='append', type=Path, default=[])
+    parser.add_argument('--include-online-diffusion', action='store_true',
+                        help='Use verified DAgger expert labels when fitting the shared DDIM proposer.')
     parser.add_argument('--dagger-source-checkpoint', action='append', type=Path, default=[],
                         help='SHA-bind each online data source to its actual roll-in actor.')
     parser.add_argument('--stereo-demo', action='append', type=Path, default=[])
@@ -803,6 +805,8 @@ def main(argv=None):
         ('bc', 'chunk', 'diffusion') if args.variant == 'offline' else (args.variant,))
     if 'dagger' in variants and not args.dagger_demo:
         parser.error('DAgger requires --dagger-demo from a native learner rollout')
+    if args.include_online_diffusion and ('diffusion' not in variants or not args.dagger_demo):
+        parser.error('--include-online-diffusion requires a diffusion fit and native --dagger-demo')
     parent_paths = args.dagger_source_checkpoint or ([args.warm_start] if args.warm_start else [])
     if args.dagger_demo and not parent_paths:
         parser.error('--dagger-demo requires --dagger-source-checkpoint or --warm-start')
@@ -833,6 +837,7 @@ def main(argv=None):
     result = dict(schema=SCHEMA, seed=args.seed, device=args.device, variants={}, action_layout=args.action_layout,
                   training_ei_excluded=list(EI_HOLDOUT), heldout_board_seeds=args.holdout_board_seed,
                   warm_start=warm_start, dagger_parent_reports=parent_reports,
+                  include_online_diffusion=args.include_online_diffusion,
                    without_contact_input=args.without_contact_input,
                    extra_validation_seeds=args.extra_validation_seed,
                   manifest_sha256=file_sha256(args.manifest) if args.manifest else None,
@@ -847,7 +852,7 @@ def main(argv=None):
                                                     unqualified_val=args.stereo_unqualified_val,
                                                     action_layout=args.action_layout)
         else:
-            use_online = variant in ('dagger', 'chunk')
+            use_online = variant in ('dagger', 'chunk') or (variant == 'diffusion' and args.include_online_diffusion)
             if use_online not in loaded:
                 loaded[use_online] = load_skill_data(
                     args.manifest, args.native_demo, args.dagger_demo if use_online else [], args.holdout_board_seed,

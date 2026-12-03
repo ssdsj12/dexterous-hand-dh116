@@ -20,6 +20,8 @@ LOCAL_RESIDUAL_LAYOUT = 'fixture_wrist_rotvec_feed_v2'
 ACTION_DIMS = {LEGACY_ACTION_LAYOUT: 24, LOCAL_RESIDUAL_LAYOUT: 7}
 CHUNK_HORIZON = 8
 DIFFUSION_CANDIDATES = 8
+GUIDED_BORE_MARGIN_M = 0.00035
+GUIDED_HANDOFF_RESERVE_M = 0.006
 STEREO_SIZE = (64, 96)
 DIFFUSION_PARAMETERIZATION = 'velocity_ddim_v1'
 STEREO_FIELDS = frozenset((
@@ -397,7 +399,7 @@ class RoutingDDIM(nn.Module):
             clean = (signal * sample - sigma * velocity).clamp(-1., 1.)
             noise = sigma * sample + signal * velocity
             if guidance is not None and current <= 32:
-                clean = .5 * guidance.step(2. * clean, .12 if previous else .075)
+                clean = .5 * guidance.denoise_step(2. * clean, last=previous == 0)
             sample = prior.sqrt() * clean + (1. - prior).sqrt() * noise
         return 2. * sample
 
@@ -489,13 +491,13 @@ def diffusion_sensor_state(observation):
     return state
 
 
-def _diffusion_feed_loss(positions, state, fixture, axis, stage):
+def _diffusion_feed_loss(positions, state, fixture, axis, stage, *, exposure_margin_m=0.):
     tip = positions[..., -1, :]
     axial = (tip - fixture[:3]) @ axis
     initial = (state['nodes_xyz'][0, -1] - fixture[:3]) @ axis
     if stage == 'thread_send':
         # Recede toward the exposure gate without requiring the whole target in one horizon.
-        target = torch.minimum(initial + .012, fixture[10] + .030)
+        target = torch.minimum(initial + .012, fixture[10] + .030 + exposure_margin_m)
     elif stage == 'thread_pull':
         target = initial + .008
     else:
@@ -503,14 +505,22 @@ def _diffusion_feed_loss(positions, state, fixture, axis, stage):
     return torch.relu((target - axial[..., -1]) / .008).square()
 
 
+def _guided_bore_penalty(clearance, radius, *, bore_index):
+    # Point predictions retain a buffer before the wire surface reaches the bore SDF.
+    bore_clearance = clearance[..., 4 + bore_index]
+    deficit = torch.relu((radius + GUIDED_BORE_MARGIN_M - bore_clearance) / .0015)
+    return deficit.square().amax(dim=(1, 2))
+
+
 class PhysicsGuidance:
     """One encoded sensor frame, reused across differentiable DDIM updates and ranking."""
 
-    def __init__(self, model, state, decode, *, bore_index, stage, calibration=None):
+    def __init__(self, model, state, decode, *, bore_index, stage, calibration=None, noisy_observation=False):
         if model.architecture != 'v2' or not model.interactions or not model.action_chunk:
             raise ValueError('physics guidance requires the action-conditioned full Cosserat-FGN v2')
         self.state, self.model, self.decode = state, model, decode
         self.bore_index, self.stage = bore_index, stage
+        self.noisy_observation = noisy_observation
         self.fixture = state['fixtures'][0, 4 + bore_index]
         self.axis = torch.nn.functional.normalize(self.fixture[3:6], dim=-1)
         calibration = calibration or {}
@@ -534,23 +544,34 @@ class PhysicsGuidance:
         radial = offset - (offset @ self.axis)[..., None] * self.axis
         tangent = torch.nn.functional.normalize(tip[:, -1] - average[:, -1, -2], dim=-1)
         align = radial.square().sum(-1).mean(-1) / .008**2 + .28 * (1. - tangent @ self.axis)
-        advance = _diffusion_feed_loss(average, self.state, self.fixture, self.axis, self.stage)
+        advance = _diffusion_feed_loss(
+            average, self.state, self.fixture, self.axis, self.stage, exposure_margin_m=GUIDED_HANDOFF_RESERVE_M,
+        )
         sdf = fixture_signed_distance(average[:, 1::2], self.state['fixtures'].expand(len(canonical), -1, -1))
-        penetration = torch.relu((self.state['material'][0, 0] - sdf) / .004)
+        radius = self.state['material'][0, 0]
+        penetration = torch.relu((radius - sdf) / .004)
+        bore_penalty = _guided_bore_penalty(sdf, radius, bore_index=self.bore_index)
         slip = (forecast['anchor_drift'] / .008).square().mean(dim=(1, 2))
         snag = torch.sigmoid(forecast['failure_logits'][..., 4] / self.risk_t + self.risk_bias).mean(dim=(1, 2))
         variance = ensemble[:, :, -1, -1].var(dim=1, unbiased=False).sum(-1) * self.spread_scale**2
         return (align + .85 * advance + 1.4 * penetration.square().amax(dim=(1, 2, 3))
-                + .25 * slip + .7 * self.risk_weight * snag + .35 * variance / .008**2)
+                + 2. * bore_penalty + .25 * slip + .7 * self.risk_weight * snag + .35 * variance / .008**2)
 
-    def step(self, local, scale):
+    def step(self, local, scale, *, gradient_cap=1.):
         with torch.enable_grad():
             action = local.detach().requires_grad_()
             gradient, = torch.autograd.grad(self.cost(action).sum(), action)
         with torch.no_grad():
             gradient = torch.nan_to_num(gradient, nan=0., posinf=0., neginf=0.)
             length = torch.linalg.vector_norm(gradient, dim=(1, 2), keepdim=True)
-            return (action - scale * gradient / length.clamp_min(1.)).clamp(-2., 2.)
+            step = gradient * (gradient_cap / length.clamp_min(gradient_cap))
+            return (action - scale * step).clamp(-2., 2.)
+
+    def denoise_step(self, local, *, last):
+        # Noisy pose and tip estimates can amplify the gradient near the bore rim.
+        if self.noisy_observation:
+            return self.step(local, .060 if last else .095, gradient_cap=.65)
+        return self.step(local, .075 if last else .120)
 
     def forecast(self, actions):
         return self.model._decode(self.encoded, self.state, actions)
@@ -601,7 +622,10 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
         horizon_mean=positions, horizon_sdf=clearance, score_constants=score_constants,
     )
     if mode is not None:
-        score = score + .85 * _diffusion_feed_loss(positions, fgn_state, fixture, axis, stage)
+        score = score + .85 * _diffusion_feed_loss(
+            positions, fgn_state, fixture, axis, stage,
+            exposure_margin_m=GUIDED_HANDOFF_RESERVE_M if guidance is not None else 0.,
+        )
     if stage != 'thread_send':
         exposure = prediction['exposure'].mean(dim=1)
         score += 1.2 * torch.relu(exposure[:, :1] - exposure).amax(-1) / 0.004
@@ -609,6 +633,8 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
     # pass the separate native continuous sweep on every ensemble prediction.
     intrusion = torch.relu(fgn_state['material'][0, 0] - clearance)
     score += 150.0 * intrusion.amax(dim=(1, 2, 3))
+    if guidance is not None:
+        score += 2. * _guided_bore_penalty(clearance, fgn_state['material'][0, 0], bore_index=bore_index)
     horizon_clear = intrusion[..., 4 + bore_index].amax(dim=(1, 2)) <= 0.00015
     changes = torch.diff(chunks, dim=1, prepend=nominal_tensor[None, None].expand(len(chunks), 1, -1))
     score += 0.08 * changes.square().mean(dim=(1, 2))
@@ -634,12 +660,12 @@ def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guida
 
 
 def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_index, active_pegs,
-                         expect_crossing, generator):
+                         expect_crossing, generator, noisy_observation=False):
     nominal, frame, wrist, anchor = controls
     noise = torch.randn(6, CHUNK_HORIZON, model.action_dim, dtype=condition.dtype,
                         device=condition.device, generator=generator)
     inputs = (*state.values(), condition, nominal, frame, wrist, anchor, noise)
-    key = (condition.device, stage, bore_index, active_pegs, expect_crossing,
+    key = (condition.device, stage, bore_index, active_pegs, expect_crossing, noisy_observation,
            tuple((name, value.shape, value.dtype) for name, value in state.items()))
 
     def run(values, constants=None):
@@ -650,7 +676,7 @@ def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_
             return apply_routing_residual(proposals, base, basis, hand, mount).clamp(-1., 1.)
 
         guidance = PhysicsGuidance(mpc.model, obs, decode, bore_index=bore_index, stage=stage,
-                                   calibration=mpc.calibration)
+                                   calibration=mpc.calibration, noisy_observation=noisy_observation)
         proposals = model.propose(cond, candidates=6, initial_noise=sample, guidance=guidance)
         return _rank_diffusion_candidates(
             decode(proposals), mpc, obs, base, guidance, stage=stage, bore_index=bore_index,
@@ -701,7 +727,7 @@ def _guided_cuda_payload(model, mpc, state, condition, controls, *, stage, bore_
 def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, stage, bore_index,
                      guard, project_chunk=None, decode_chunk=None, active_pegs=(), expect_crossing=False,
                      existing_anchor_drift=0., started_at=None, generator=None, deadline_ms=None,
-                     nominal_tensor=None, mode=None, decode_tensors=None):
+                     nominal_tensor=None, mode=None, decode_tensors=None, noisy_observation=False):
     """Sample receding-horizon proposals and execute a guarded first control."""
     started_at = perf_counter() if started_at is None else started_at
     if deadline_ms is None:
@@ -734,13 +760,14 @@ def choose_diffusion(model, condition, frame, fgn_mpc, fgn_state, nominal, *, st
         payload, uncertainty_limit = _guided_cuda_payload(
             model, fgn_mpc, fgn_state, condition, decode_tensors, stage=stage, bore_index=bore_index,
             active_pegs=tuple(active_pegs), expect_crossing=expect_crossing, generator=generator,
+            noisy_observation=noisy_observation,
         )
     else:
         guidance = None
         sampling = {'candidates': count} if count != DIFFUSION_CANDIDATES else {}
         if mode == 'physics_guided_diffusion':
             guidance = PhysicsGuidance(fgn_mpc.model, fgn_state, decode, bore_index=bore_index,
-                                       stage=stage, calibration=fgn_mpc.calibration)
+                                       stage=stage, calibration=fgn_mpc.calibration, noisy_observation=noisy_observation)
             sampling['guidance'] = guidance
         proposals = model.propose(condition, generator=generator, **sampling)
         chunks = decode(proposals)

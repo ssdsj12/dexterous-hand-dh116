@@ -108,6 +108,16 @@ def soft_wire_bore_margin_m(ei_nm2, *, gravity_length_m=None):
     return 0.00065 * min(1.0, max(0.0, stiffness, sag))
 
 
+def soft_wire_working_lift_m(gravity_length_m: float, *, reference_lg_m: float) -> float:
+    """Bound the upstream lift reserve from the measured loss of gravity length."""
+    if not (0.0 < gravity_length_m < math.inf and 0.0 < reference_lg_m < math.inf):
+        raise ValueError('soft wire lift needs positive finite gravity lengths')
+    relative_loss = 1.0 - gravity_length_m / reference_lg_m
+    # Preserve the nominal trajectory within the identification tolerance.
+    lift_fraction = min(1.0, max(0.0, (relative_loss - 0.03) / 0.15))
+    return 0.022 * lift_fraction
+
+
 def predict_bore_motion_clear(
     nodes: np.ndarray,
     predicted: np.ndarray,

@@ -1495,6 +1495,60 @@ def test_routing_up30_delays_the_palm_relief_until_both_jaws_unload(horizontal_r
     assert expert.bypass_backoff_start_s is None
 
 
+
+def test_compact_receiver_begins_outside_board_then_returns_to_same_pocket(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    boards = preset_routing_boards()
+    bore = boards['one_peg_one_bore_compact'].bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    center = np.asarray(bore.center_m)
+    wire = center + np.linspace(-.955, .045, 81)[:, None] * bore.frame[:, 1]
+    contacts.update(left_total_n=2., right_thumb_n=0., right_index_n=0.)
+
+    def target(name, t):
+        expert.board_spec = boards[name]
+        expert._enter('thread_receive', 0., pads)
+        expert.locked_recv_pkt = center + .02 * bore.frame[:, 1]
+        pos, _, _ = expert.step(t, wire, pads, contacts)
+        return pos[1].copy()
+
+    compact, long = 'one_peg_one_bore_compact', 'one_peg_one_bore'
+    np.testing.assert_allclose(target(compact, .04) - target(long, .04), [.018, 0., 0.], atol=1e-9)
+    np.testing.assert_allclose(target(compact, .50), target(long, .50), atol=1e-9)
+
+
+
+def test_compact_bypass_releases_isolated_thumb_without_a_palm_stroke(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, pads, contacts, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore_compact']
+    bore = expert.board_spec.bores[0].bore
+    expert.bores_by_id['bore_0'] = bore
+    expert.terminal_airborne_pinch = True
+    wire = np.asarray(bore.center_m) + np.linspace(-.955, .045, 81)[:, None] * bore.frame[:, 1]
+    expert._enter('thread_bypass', 0.0, pads)
+    contacts.update(right_thumb_n=.48, right_index_n=0.0, right_other_n=0.0,
+                    right_palm_n=0.0, right_digit_loads_n=[.48, 0., 0., 0., 0.])
+    measured = np.array([.62, .015, .17, 1.15, 1.15, 1.15])
+    pads['right']['active_q_rad'] = measured.copy()
+    expert.cmd_q[1] = measured.copy()
+
+    _, _, q = expert.step(.55, wire, pads, contacts)
+
+    assert expert.bypass_normal_stroke is None
+    assert expert.bypass_thumb_relief_start_s is not None
+    assert q[1, 0] == pytest.approx(measured[0] + .025)
+    assert expert.bypass_unclamped_s is None
+
+
+
 def test_routing_peg_bypass_opens_thumb_before_total_unload(horizontal_routing_handoff, monkeypatch):
     import numpy as np
 
@@ -2015,6 +2069,32 @@ def test_routing_material_span_follows_recessed_right_station_without_dragging_l
 
 
 
+def test_compact_peg_transfer_takes_up_excess_span_as_wire_bows_outboard(horizontal_routing_handoff):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+
+    expert, _, _, _, _ = horizontal_routing_handoff
+    expert.board_spec = preset_routing_boards()['one_peg_one_bore_compact']
+    peg = expert.board_spec.pegs[0]
+    expert.stage = 'thread_send'
+    expert.ledger.set_initial_anchors(.440, .880)
+    requested = np.array([[.478, .040, .530], [.497, .360, .625]])
+    expert.cmd_pos = requested.copy()
+    ys = np.linspace(-.4, .6, 81)
+    xs = .486 + .055 * np.exp(-((ys - peg.center_m[1]) / .09)**2)
+    nodes = np.column_stack((xs, ys, np.full(81, .602)))
+    pads = {side: dict(base_pos=pos, base_rot=np.eye(3))
+            for side, pos in zip(('left', 'right'), requested, strict=True)}
+
+    expert._limit_material_span(pads, np.zeros((2, 3)), nodes, peg=peg)
+
+    assert .005 <= requested[0, 1] - expert.cmd_pos[0, 1] <= .038 + 1e-9
+    np.testing.assert_array_equal(expert.cmd_pos[1], requested[1])
+    np.testing.assert_array_equal(expert.cmd_pos[0, [0, 2]], requested[0, [0, 2]])
+    assert expert.material_span_by_stage['thread_send']['min_commanded_slack_mm'] >= 12. - 1e-9
+
+
 @pytest.mark.parametrize('right_station_m', [0.925, 0.8775])
 def test_slalom_first_peg_keeps_the_right_wrist_outside_the_remaining_pegs(right_station_m):
     import numpy as np
@@ -2165,7 +2245,7 @@ def test_compact_peg_depth_follows_measured_front_and_free_end():
 
     peg = PegSpec('peg_0', (.435, .175, .578), half_length_m=.030)
     assert _compact_peg_depth(.410, peg, .39, .005) == pytest.approx(.428)
-    assert _compact_peg_depth(.410, peg, .50, .005) == pytest.approx(.453)
+    assert _compact_peg_depth(.410, peg, .50, .005) == pytest.approx(.450)
     assert _compact_peg_depth(.410, peg, .440, .005) == pytest.approx(.440)
 
 

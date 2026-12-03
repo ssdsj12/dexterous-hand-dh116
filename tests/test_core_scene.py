@@ -537,18 +537,31 @@ def test_compact_fixture_lengths_are_physical_and_old_board_dimensions_stay_fixe
         assert strut['start_m'][0] == pytest.approx(front)
         return np.linalg.norm(np.subtract(strut['end_m'], strut['start_m']))
 
-    assert .080 <= 2. * compact.pegs[0].half_length_m <= .100
-    assert .070 <= strut_length(compact) <= .090
+    assert .085 <= 2. * compact.pegs[0].half_length_m <= .100
+    assert .070 - 1e-12 <= strut_length(compact) <= .090 + 1e-12
     boards = [random_routing_micro_board(seed, fixture_count=2, angle_profile='compact_v3') for seed in range(12)]
     assert len(set(boards)) == len(boards)
     for board in boards:
         peg, bore = board.pegs[0], board.bores[0].bore
         assert board.name == compact.name
-        assert .060 <= 2. * peg.half_length_m <= .140
+        assert .085 <= 2. * peg.half_length_m <= .100
         assert .012 <= peg.radius_m <= .018
-        assert .045 <= strut_length(board) <= .130
+        assert .070 - 1e-12 <= strut_length(board) <= .090 + 1e-12
         assert .004 <= bore.axial_thickness_m <= .012
         assert peg.center_m[0] - peg.half_length_m == pytest.approx(bore.board_front_x_m)
+
+
+def test_compact_peg_covers_bore_axis_and_receiver_with_fifteen_mm_margin():
+    from dh116.env.routing import preset_routing_boards, random_routing_micro_board
+
+    nominal = preset_routing_boards()['one_peg_one_bore_compact']
+    boards = [nominal, *(random_routing_micro_board(seed, fixture_count=2, angle_profile='compact_v3')
+                         for seed in (19102, *range(32)))]
+    for board in boards:
+        peg = board.pegs[0]
+        bore = board.bores[0].bore
+        path_x = bore.center_m[0] + (0.010 + 0.5 * bore.axial_thickness_m) * max(0., bore.axis_xyz[0])
+        assert peg.center_m[0] + peg.half_length_m - path_x >= 0.015 - 1e-9
 
 
 @pytest.mark.parametrize('board_name', ('one_peg_one_bore', 'one_peg_one_bore_compact'))

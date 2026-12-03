@@ -532,3 +532,58 @@ def test_r21_guided_cuda_replay_uses_live_scene_in_the_decision_budget():
     assert torch.isfinite(payloads[-1]).all()
     assert not torch.equal(payloads[0], payloads[1])
     assert np.percentile(durations, 95) < 16.7, durations
+
+
+def test_r22_guided_bore_buffer_has_outward_gradient_before_contact():
+    from dh116.rl.routing_skills import _guided_bore_penalty
+
+    sdf = torch.full((2, 2, 3, 6), .010)
+    sdf[0, 0, 1, 4] = .00520
+    sdf[1, 0, 1, 4] = .00540
+    sdf[:, 0, 1, 5] = .00510
+    sdf.requires_grad_()
+    penalty = _guided_bore_penalty(sdf, .005, bore_index=0)
+    gradient, = torch.autograd.grad(penalty.sum(), sdf)
+
+    assert penalty[0] > 0. and penalty[1] == 0.
+    assert gradient[0, 0, 1, 4] < 0.
+    assert gradient.count_nonzero() == 1
+
+
+def test_r22_noisy_guidance_bounds_each_reverse_step_more_tightly():
+    from dh116.rl.routing_skills import PhysicsGuidance
+
+    actions = torch.ones(2, 8, 7)
+    clean = object.__new__(PhysicsGuidance)
+    noisy = object.__new__(PhysicsGuidance)
+    clean.noisy_observation = False
+    noisy.noisy_observation = True
+    clean.cost = noisy.cost = lambda proposed: proposed.square().flatten(1).sum(-1)
+
+    for last in (False, True):
+        clean_refined = clean.denoise_step(actions, last=last)
+        noisy_refined = noisy.denoise_step(actions, last=last)
+        assert (clean_refined < noisy_refined).all()
+        assert (noisy_refined < actions).all()
+        clean_displacement = (actions - clean_refined).flatten(1).norm(dim=-1)
+        noisy_displacement = (actions - noisy_refined).flatten(1).norm(dim=-1)
+        assert (noisy_displacement < 0.7 * clean_displacement).all()
+
+
+def test_r22_guided_send_objective_feeds_past_nominal_exposure():
+    from dh116.rl.routing_skills import GUIDED_HANDOFF_RESERVE_M, _diffusion_feed_loss
+
+    # The learned trajectory has reached the nominal 30 mm exposure.
+    state = {'nodes_xyz': torch.tensor([[[0., .034, 0.]]])}
+    positions = torch.tensor([[[[0., .034, 0.]]]], requires_grad=True)
+    fixture = torch.zeros(13)
+    fixture[10] = .002
+    axis = torch.tensor([0., 1., 0.])
+    normal = _diffusion_feed_loss(positions, state, fixture, axis, 'thread_send')
+    guided = _diffusion_feed_loss(
+        positions, state, fixture, axis, 'thread_send', exposure_margin_m=GUIDED_HANDOFF_RESERVE_M,
+    )
+    gradient, = torch.autograd.grad(guided.sum(), positions)
+
+    assert normal.item() == 0. and guided.item() > 0.
+    assert gradient[0, -1, -1, 1] < 0.
