@@ -1,6 +1,7 @@
 """True 16 mm / 4 mm chamfered bore SDF, convex PhysX sectors, segment sweep and resolution audit."""
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -432,41 +433,32 @@ def bake_verified_bore_sdf(
     }
 
 
+@lru_cache(maxsize=64)
+def _bore_meridian_edges(stations, half_thickness, outer_radius):
+    polygon = np.array(stations + ((half_thickness, outer_radius), (-half_thickness, outer_radius)),
+                       dtype=np.float64)
+    y, radius = polygon.T
+    end_y, end_radius = np.roll(y, -1), np.roll(radius, -1)
+    dy, dr = end_y - y, end_radius - radius
+    return y, radius, end_radius, dy, dr, dy * dy + dr * dr
+
+
 def axisymmetric_bushing_signed_distance(points_local: np.ndarray, spec: BoreSpec) -> np.ndarray:
     """Exact analytical signed distance in the (r, y) meridian plane to the chamfered bushing."""
-    pts = np.asarray(points_local, dtype=np.float64)
-    r = np.hypot(pts[..., 0], pts[..., 2])
-    y = pts[..., 1]
-    poly = np.array(
-        list(spec.profile_stations())
-        + [(0.5 * spec.axial_thickness_m, spec.outer_radius_m()),
-           (-0.5 * spec.axial_thickness_m, spec.outer_radius_m())],
-        dtype=np.float64,
+    points = np.asarray(points_local, dtype=np.float64)
+    radius = np.hypot(points[..., 0], points[..., 2])[..., None]
+    axial = points[..., 1, None]
+    y, r, end_r, dy, dr, length_sq = _bore_meridian_edges(
+        spec.profile_stations(), 0.5 * spec.axial_thickness_m, spec.outer_radius_m(),
     )
-    py = poly[:, 0]
-    pr = poly[:, 1]
-    n_edges = len(poly)
-
-    min_dist_sq = np.full(r.shape, np.inf, dtype=np.float64)
-    inside = np.zeros(r.shape, dtype=bool)
-
-    for i in range(n_edges):
-        j = (i + 1) % n_edges
-        y1, r1 = py[i], pr[i]
-        y2, r2 = py[j], pr[j]
-        dy, dr = y2 - y1, r2 - r1
-        seg_len_sq = dy * dy + dr * dr
-        t = np.clip(((y - y1) * dy + (r - r1) * dr) / seg_len_sq, 0.0, 1.0)
-        cy = y1 + t * dy
-        cr = r1 + t * dr
-        dist_sq = (y - cy) ** 2 + (r - cr) ** 2
-        min_dist_sq = np.minimum(min_dist_sq, dist_sq)
-        cond = (pr[i] > r) != (pr[j] > r)
-        y_intersect = (y2 - y1) * (r - r1) / np.where(cond, (r2 - r1), 1.0) + y1
-        inside ^= cond & (y < y_intersect)
-
-    dist = np.sqrt(min_dist_sq)
-    return np.where(inside, -dist, dist)
+    from_y, from_r = axial - y, radius - r
+    fraction = np.clip((from_y * dy + from_r * dr) / length_sq, 0.0, 1.0)
+    distance_sq = (axial - (y + fraction * dy)) ** 2 + (radius - (r + fraction * dr)) ** 2
+    crosses = (r > radius) != (end_r > radius)
+    intersection_y = dy * from_r / np.where(crosses, dr, 1.0) + y
+    inside = np.logical_xor.reduce(crosses & (axial < intersection_y), axis=-1)
+    distance = np.sqrt(distance_sq.min(axis=-1))
+    return np.where(inside, -distance, distance)
 
 
 def _sweep_nodes(nodes_world: np.ndarray) -> np.ndarray:

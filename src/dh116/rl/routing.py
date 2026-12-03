@@ -4074,7 +4074,7 @@ class _RoutingStereo:
                 offset[0] -= .08
             eye, target = np.array([1.27, -.46, 1.20]) + offset, (.51, .04, .48)
             horizontal_fov = 86.
-            width, height = 320, 240
+            width, height = map(int, getattr(args, 'stereo_dlo_size', '320x240').split('x'))
         else:
             eye, target = (1.27, -0.46, 1.20), (0.51, 0.04, 0.48)
             horizontal_fov = 86.0
@@ -4105,6 +4105,8 @@ class _RoutingStereo:
                 'profile': self.dataset_profile,
                 'run_uuid': run_uuid,
                 'board': board.name,
+                'board_spec_sha256': digest(board.to_support_scene_dict()),
+                'micro_seed': args.micro_seed,
                 'seed': args.seed,
                 'split': args.stereo_dlo_split,
                 'cadence_windows': args.stereo_dlo_stride,
@@ -4790,7 +4792,8 @@ def _exercise_routing_native(
             for row in archive.mesh_plan['entries'] if row['name'] in pad_names
         }
     from dh116.rl.routing_mpc import (
-        NativeRightWristGuard, RoutingActionProbe, RoutingChoice, RoutingPolicyMetrics, fixture_tensor,
+        NativeRightWristGuard, RoutingActionProbe, RoutingChoice, RoutingPolicyMetrics, bore_sweep_sample_clear,
+        fixture_tensor,
         load_routing_mpc, pack_contact_normals, pocket_anchor, project_material_station,
         routing_contact_stable, sag_routing_choice, soft_wire_bore_margin_m, soft_wire_working_lift_m,
     )
@@ -5038,7 +5041,7 @@ def _exercise_routing_native(
         recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
         guided_horizons = [GuidedRoutingHorizon() for _ in range(num_envs)] if guided_diffusion else []
         guided_lane_counts = [dict(authority_windows=0, learner_applied_windows=0, retained_windows=0,
-                                   shield_recenter_windows=0, shield_retreat_windows=0,
+                                   shield_progress_windows=0, shield_recenter_windows=0, shield_retreat_windows=0,
                                    shield_hold_windows=0, shield_stop_windows=0, handoff_brake_windows=0,
                                    shield_physical_rejections={},
                                    expert_fallback_windows=0)
@@ -5563,11 +5566,16 @@ def _exercise_routing_native(
                                 left_grasp_s=expert.ledger.left_station_m,
                                 right_grasp_s=(None if rejected in ('contact_or_stage', 'invalid_visual_fixture')
                                                else expert.ledger.right_station_m),
-                                bore_center=bore.center_m, bore_axis=axis,
+                                bore_center=bore.center_m, bore_axis=axis, bore_lateral=bore.frame[:, 0],
+                                bore_half_thickness_m=(.5 * bore.axial_thickness_m
+                                                       if data_stage == 'thread_send' else 0.),
                                 wrist_step_m=DT_CTRL * wrist_rate,
                             )
                             actions_24d[i], reason, physical_rejections = resolve_guided_action(
                                 primitives, partial(guard, bore_margin_m=0.),
+                                prefilter=lambda predictions: bore_sweep_sample_clear(
+                                    nodes_env_i, predictions, native_guard.bores, native_guard.wire_radius_m,
+                                ),
                             )
                             counts = guided_lane_counts[i]['shield_physical_rejections']
                             for primitive, cause in physical_rejections.items():
@@ -5590,8 +5598,9 @@ def _exercise_routing_native(
                                 counts['authority_windows'] += 1
                                 counts['learner_applied_windows'] += int(reason == 'applied')
                                 counts['retained_windows'] += int(retained and reason == 'applied')
+                                counts['shield_progress_windows'] += int(reason == 'guided_shield_progress')
                                 counts['shield_recenter_windows'] += int(reason == 'guided_shield_recenter')
-                                counts['shield_retreat_windows'] += int(reason == 'guided_shield_retreat')
+                                counts['shield_retreat_windows'] += int(reason.startswith('guided_shield_retreat'))
                                 counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
                                 counts['shield_stop_windows'] += int(reason == 'guided_shield_stop')
                         skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
@@ -6015,6 +6024,8 @@ def _exercise_routing_native(
                 'learner_applied_windows': sum(lane['guided_control']['learner_applied_windows']
                                                for lane in all_trial_summaries),
                 'retained_windows': sum(lane['guided_control']['retained_windows'] for lane in all_trial_summaries),
+                'shield_progress_windows': sum(lane['guided_control']['shield_progress_windows']
+                                               for lane in all_trial_summaries),
                 'shield_recenter_windows': sum(lane['guided_control']['shield_recenter_windows']
                                                for lane in all_trial_summaries),
                 'shield_retreat_windows': sum(lane['guided_control']['shield_retreat_windows']
@@ -6234,6 +6245,8 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--stereo-dlo-collect',
                         choices=('orange', 'black_on_dark', 'unseen_background', 'compact_markerless'),
                         help='Collect calibrated markerless RGB and measured 3D labels from native routing.')
+    parser.add_argument('--stereo-dlo-size', choices=('320x240', '384x288', '480x360'), default='320x240',
+                        help='Native RGB and optional depth sensor size for markerless capture.')
     parser.add_argument('--stereo-dlo-depth', action='store_true',
                         help='Save depth to the image plane in the same native RGB render.')
     parser.add_argument('--stereo-dlo-split', choices=('train', 'val', 'test'), default='train')
@@ -6258,14 +6271,21 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--routing-checkpoint', type=Path, help='Offline Cosserat-FGN variant checkpoint')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.stereo_dlo_size != '320x240' and not args.stereo_dlo_collect:
+        parser.error('--stereo-dlo-size requires --stereo-dlo-collect')
     if args.stereo_dlo_depth and not args.stereo_dlo_collect:
         parser.error('--stereo-dlo-depth requires --stereo-dlo-collect')
+    stereo_compact_micro = (
+        args.board == 'one_peg_one_bore_compact' and args.micro_fixtures == 2
+        and args.micro_angle_profile == 'compact_v3' and args.start_mode == 'tabletop'
+    )
     if args.stereo_dlo_collect and (
         args.stereo_dlo_stride < 1 or args.routing_policy != 'expert' or args.render_profile != 'default'
         or args.perception_mode != 'ground_truth' or args.stereo_dlo_checkpoint or args.collect_stereo_skills
-        or args.board not in ('one_peg_one_bore', 'one_peg_one_bore_compact') or args.micro_seed is not None
+        or args.board not in ('one_peg_one_bore', 'one_peg_one_bore_compact')
+        or (args.micro_seed is not None and not stereo_compact_micro)
     ):
-        parser.error('native stereo dataset collection requires a supported nominal board and the default expert acquisition mode')
+        parser.error('native stereo collection requires a supported fixture pair and default expert acquisition')
     if args.gpu_min_free_mib is not None and (args.gpu not in (0, 2) or args.gpu_min_free_mib < 8192):
         parser.error('capacity admission requires physical GPU 0 or 2 and at least 8192 free MiB')
     learned_policies = ('data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES)
@@ -6402,7 +6422,8 @@ def run_routing_main(argv=None) -> int:
         'skill_disturbance_mm': args.skill_disturbance_mm,
         'collect_stereo_skills': args.collect_stereo_skills,
         **({'stereo_dlo_collect': args.stereo_dlo_collect, 'stereo_dlo_split': args.stereo_dlo_split,
-            'stereo_dlo_stride': args.stereo_dlo_stride, 'stereo_dlo_depth': args.stereo_dlo_depth}
+            'stereo_dlo_stride': args.stereo_dlo_stride, 'stereo_dlo_depth': args.stereo_dlo_depth,
+            'stereo_dlo_size': args.stereo_dlo_size}
            if args.stereo_dlo_collect else {}),
         'skill_takeover': args.skill_takeover,
         'skill_perturbation': args.skill_perturbation,

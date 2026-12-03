@@ -8,8 +8,10 @@ from torch.nn import functional as F
 LANDMARKS = ('wire_tip', 'peg_base', 'peg_tip', 'bore_entry', 'bore_exit')
 DLO_INPUT_HEIGHT = 96
 DLO_INPUT_WIDTH = 128
+DLO_V3_INPUT_SHAPE = (360, 480)
 DLO_CHECKPOINT_SCHEMA = 'dh116-stereo-dlo-fixture-v1'
 DLO_CHECKPOINT_SCHEMA_V2 = 'dh116-stereo-dlo-fixture-v2'
+DLO_CHECKPOINT_SCHEMA_V3 = 'dh116-stereo-dlo-fixture-v3'
 
 
 def _block(input_channels, output_channels, stride=1):
@@ -54,11 +56,16 @@ def _local_soft_argmax(heatmap, *, scale):
 class _EpipolarFusion(nn.Module):
     """Compare leftward features in one eye and rightward features in the other."""
 
-    def __init__(self, channels, max_shift):
+    def __init__(self, channels, max_shift, *, lightweight=False):
         super().__init__()
         self.max_shift = max_shift
         self.embed = nn.Conv2d(channels, 8, 1, bias=False)
-        self.update = _block(channels + max_shift + 1, channels)
+        self.lightweight = lightweight
+        if lightweight:
+            self.update = nn.Sequential(_separable(channels + max_shift + 1, channels),
+                                        _separable(channels, channels))
+        else:
+            self.update = _block(channels + max_shift + 1, channels)
         self.disparity_logits = nn.Conv2d(channels, max_shift + 1, 1)
 
     def forward(self, paired):
@@ -74,6 +81,8 @@ class _EpipolarFusion(nn.Module):
         lags = torch.arange(shifts, device=corr.device).view(1, -1, 1, 1)
         columns = torch.arange(corr.shape[-1], device=corr.device).view(1, 1, 1, -1)
         logits = (4. * corr + self.disparity_logits(features)).masked_fill(lags > columns, -100.)
+        if self.lightweight:
+            logits = logits.float()
         disparity = (logits.softmax(1) * lags).sum(1, keepdim=True)
         left, right = features.chunk(2)
         depth_left, depth_right = disparity.chunk(2)
@@ -87,7 +96,10 @@ class StereoDLOFixtureNet(nn.Module):
         super().__init__()
         self.fuse_epipolar = bool(fuse_epipolar)
         self.version = version
-        if version == 2:
+        if version == 3:
+            self.input_shape = DLO_V3_INPUT_SHAPE
+            self.inference_amp = 'bfloat16'
+        if version in (2, 3):
             self._setup_native()
             return
         if version != 1:
@@ -114,16 +126,18 @@ class StereoDLOFixtureNet(nn.Module):
         self.quarter_res = nn.Sequential(_separable(32, 48, 2), _block(48, 48))
         self.eighth_res = nn.Sequential(_separable(48, 96, 2), _block(96, 96), _block(96, 96))
         if self.fuse_epipolar:
-            self.quarter_stereo = _EpipolarFusion(48, 16)
-            self.eighth_stereo = _EpipolarFusion(96, 8)
+            self.quarter_stereo = _EpipolarFusion(48, 16, lightweight=self.version == 3)
+            self.eighth_stereo = _EpipolarFusion(96, 8, lightweight=self.version == 3)
         self.decode_quarter = nn.Sequential(_separable(144, 48), _separable(48, 48))
         self.decode_half = nn.Sequential(_separable(80, 32), _separable(32, 32))
         self.head = nn.Conv2d(32, 10, 1)
 
-    def _native_output(self, paired, size, coarse):
+    def _native_output(self, paired, size, coarse, *, deploy_half=False):
         half_logits = self.head(paired)
         half_landmarks = half_logits.unflatten(0, (-1, 2))[:, :, 4:9]
         xy, confidence = _local_soft_argmax(half_landmarks, scale=2.)
+        if self.version == 3:
+            return self._v3_output(half_logits, size, coarse, xy, confidence, deploy_half=deploy_half)
         predictions = F.interpolate(half_logits, size=size, mode='bilinear', align_corners=False)
         predictions = predictions.unflatten(0, (-1, 2))
         if coarse:
@@ -140,12 +154,45 @@ class StereoDLOFixtureNet(nn.Module):
                     tangent=predictions[:, :, 2:4], landmarks=predictions[:, :, 4:9], disparity=disparity,
                     landmark_xy=xy, landmark_confidence=confidence)
 
+    def _v3_output(self, half_logits, size, coarse, xy, confidence, *, deploy_half):
+        # Work in the landmark grid for inference, with disparity in the raster's
+        # pixel units. Landmark locations remain in input-image pixel units.
+        raster = half_logits.unflatten(0, (-1, 2))
+        half_size = half_logits.shape[-2:]
+        residual = raster[:, :, 9].float()
+        if coarse:
+            disparity = sum(
+                weight * stride * F.interpolate(value.flatten(0, 1), size=half_size,
+                                                mode='bilinear', align_corners=False)
+                for weight, stride, value in zip((.75, .25), (2, 4), coarse, strict=True)
+            )
+            disparity = (disparity.unflatten(0, (-1, 2))[:, :, 0] + 6. * residual.tanh()).clamp(.025, 38.)
+        else:
+            disparity = 38. * residual.sigmoid()
+        if not deploy_half:
+            raster = F.interpolate(half_logits, size=size, mode='bilinear', align_corners=False)
+            raster = raster.unflatten(0, (-1, 2))
+            disparity = 2. * F.interpolate(disparity.flatten(0, 1)[:, None], size=size, mode='bilinear',
+                                             align_corners=False)[:, 0].unflatten(0, (-1, 2))
+        return dict(wire=raster[:, :, 0], reliability=raster[:, :, 1], tangent=raster[:, :, 2:4],
+                    landmarks=raster[:, :, 4:9], disparity=disparity,
+                    landmark_xy=xy, landmark_confidence=confidence)
+
     @staticmethod
     def _join(low, skip):
         high = F.interpolate(low, size=skip.shape[-2:], mode='bilinear', align_corners=False)
         return torch.cat((high, skip), dim=1)
 
     def forward(self, rgb):
+        return self._forward(rgb, deploy_half=False)
+
+    def forward_half(self, rgb):
+        """V3 deployment maps on the half grid, with input-scale landmark locations."""
+        if self.version != 3:
+            raise ValueError('half-grid inference requires V3 stereo')
+        return self._forward(rgb, deploy_half=True)
+
+    def _forward(self, rgb, *, deploy_half):
         if rgb.ndim != 5 or rgb.shape[1:3] != (2, 3) or not rgb.is_floating_point():
             raise ValueError('stereo DLO input must be float [B, 2, 3, H, W] RGB')
         b, _, _, h, w = rgb.shape
@@ -167,9 +214,9 @@ class StereoDLOFixtureNet(nn.Module):
             eighth = eighth.flatten(0, 1)
         decoded = self.decode_quarter(self._join(eighth, quarter))
         decoded = self.decode_half(self._join(decoded, half))
-        if self.version == 2:
+        if self.version in (2, 3):
             coarse = (disparity4, disparity8) if self.fuse_epipolar else ()
-            return self._native_output(decoded, (h, w), coarse)
+            return self._native_output(decoded, (h, w), coarse, deploy_half=deploy_half)
         decoded = self.decode_fine(self._join(decoded, fine))
         prediction = self.head(decoded).unflatten(0, (b, 2))
         disparity = 32. * prediction[:, :, 9].sigmoid()

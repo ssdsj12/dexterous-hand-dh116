@@ -1015,19 +1015,22 @@ def test_markerless_temporal_ridge_refines_only_consecutive_observations():
 
 
 
-def test_markerless_v2_has_subpixel_landmark_head_and_native_checkpoint(tmp_path):
+@pytest.mark.parametrize("version", (2, 3))
+def test_markerless_native_has_subpixel_landmark_head_and_checkpoint(tmp_path, version):
     import torch
 
     from dh116.physics.routing_perception import load_stereo_dlo
     from dh116.physics.stereo_dlo_net import (
         DLO_CHECKPOINT_SCHEMA_V2,
+        DLO_CHECKPOINT_SCHEMA_V3,
         StereoDLOFixtureNet,
         stereo_dlo_loss,
     )
 
-    model = StereoDLOFixtureNet(fuse_epipolar=True, version=2)
+    model = StereoDLOFixtureNet(fuse_epipolar=True, version=version)
     weights_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
-    assert 2_000_000 <= weights_bytes <= 6_000_000
+    lower_limit = 1_500_000 if version == 3 else 2_000_000
+    assert lower_limit <= weights_bytes <= 6_000_000
     rgb = torch.rand((1, 2, 3, 48, 64))
     result = model(rgb)
     assert result["wire"].shape == (1, 2, 48, 64)
@@ -1043,10 +1046,11 @@ def test_markerless_v2_has_subpixel_landmark_head_and_native_checkpoint(tmp_path
     assert torch.isfinite(loss)
     assert model.head.weight.grad is not None and model.head.weight.grad.abs().sum() > 0.
     path = tmp_path / "native-stereo.pt"
-    torch.save(dict(schema=DLO_CHECKPOINT_SCHEMA_V2, fuse_epipolar=True,
+    schema = DLO_CHECKPOINT_SCHEMA_V3 if version == 3 else DLO_CHECKPOINT_SCHEMA_V2
+    torch.save(dict(schema=schema, fuse_epipolar=True,
                     input_shape=(48, 64), model=model.state_dict()), path)
     loaded = load_stereo_dlo(path)
-    assert loaded.version == 2 and loaded.input_shape == (48, 64)
+    assert loaded.version == version and loaded.input_shape == (48, 64)
     with torch.inference_mode():
         torch.testing.assert_close(loaded(rgb)["landmark_xy"], result["landmark_xy"])
     from dh116.physics.routing_perception import RoutedStereoEstimator
@@ -1055,7 +1059,21 @@ def test_markerless_v2_has_subpixel_landmark_head_and_native_checkpoint(tmp_path
     resized = stere_resol__resize_calibration(_routing_stereo_calibration(), 64, 48)
     estimator = RoutedStereoEstimator(resized, markerless_model=loaded)
     observations = estimator.estimate(rgb[:, 0], rgb[:, 1])
-    assert observations[0].inference_calibration_sha256 == resized.sha256
+    if version == 3:
+        raster = stere_resol__resize_calibration(resized, 32, 24)
+        assert observations[0].inference_calibration_sha256 == raster.sha256
+        with torch.inference_mode(), torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            half = loaded.forward_half(rgb)
+            full = loaded(rgb)
+        assert half["disparity"].shape == (1, 2, 24, 32)
+        assert half["disparity"].dtype == half["landmark_xy"].dtype == torch.float32
+        torch.testing.assert_close(half["landmark_xy"], full["landmark_xy"])
+        disparity = torch.nn.functional.interpolate(
+            half["disparity"], size=(48, 64), mode="bilinear", align_corners=False,
+        )
+        torch.testing.assert_close(2. * disparity, full["disparity"])
+    else:
+        assert observations[0].inference_calibration_sha256 == resized.sha256
     rgb[..., 0, 0] = torch.nan
     with pytest.raises(ValueError, match="finite in"):
         estimator.estimate(rgb[:, 0], rgb[:, 1])
@@ -1082,3 +1100,44 @@ def test_markerless_native_landmarks_keep_calibrated_subpixel_depth_and_support(
     support[1, 30:32, 9:12] = False
     rejected = estimate_markerless_rectified(calibration, prediction, supported=support)
     assert not rejected.peg.valid
+
+
+
+def test_native_metric_landmark_loss_triangulates_visible_calibrated_pairs():
+    import numpy as np
+    import torch
+    from scripts.train_stereo_dlo import _peg_visible_surface_depth, metric_landmark_loss, metric_wire_depth_loss
+
+    k = torch.tensor([[250., 0., 240.], [0., 250., 180.], [0., 0., 1.]]).repeat(1, 2, 1, 1)
+    # An 80 mm baseline at one meter projects to 20 calibrated pixels.
+    truth = torch.tensor([[[[245., 185.]], [[225., 185.]]]])
+    target = dict(k=k, baseline_m=torch.tensor([.08]), landmark_xy=truth,
+                  landmark_valid=torch.ones((1, 2, 1), dtype=torch.bool),
+                  landmark_depth_m=torch.ones((1, 1)))
+    assert metric_landmark_loss(truth, target) == 0.
+    shifted = (truth + torch.tensor([[[[0., 0.]], [[.25, .25]]]])).requires_grad_()
+    loss = metric_landmark_loss(shifted, target)
+    assert loss > .02
+    loss.backward()
+    assert torch.isfinite(shifted.grad).all() and shifted.grad.abs().max() > 0.
+    target['landmark_valid'][:, 1] = False
+    assert metric_landmark_loss(shifted, target) == 0.
+
+    wire = torch.ones((1, 2, 1, 2))
+    wire[..., 1] = 0.
+    disparity = torch.full_like(wire, 20.)
+    dense_target = dict(k=k, baseline_m=torch.tensor([.08]), wire=wire, disparity=disparity)
+    assert metric_wire_depth_loss(disparity, dense_target) == 0.
+    perturbed = disparity.clone()
+    perturbed[..., 0] -= .25
+    perturbed.requires_grad_()
+    dense_loss = metric_wire_depth_loss(perturbed, dense_target)
+    assert dense_loss > .1
+    dense_loss.backward()
+    assert torch.count_nonzero(perturbed.grad[..., 0]) == 2
+    assert torch.count_nonzero(perturbed.grad[..., 1]) == 0
+
+    # Axis points away from the camera in X. The rear cap's axis is behind
+    # the opaque near cylindrical side, while the front cap is directly visible.
+    endpoints = np.array([[.5, 0., 1.], [.7, 0., 1.]])
+    np.testing.assert_allclose(_peg_visible_surface_depth(endpoints, .016), [1., .984])

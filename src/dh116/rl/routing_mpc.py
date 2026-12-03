@@ -10,7 +10,10 @@ from scipy.spatial.transform import Rotation
 import torch
 
 from dh116.env.routing import RoutingBoardSpec
-from dh116.physics.bore import BoreSpec, certify_bore_ensemble_clear, certify_bore_sweep, trilinear_sdf_sample
+from dh116.physics.bore import (
+    BoreSpec, axisymmetric_bushing_signed_distance, certify_bore_ensemble_clear,
+    certify_bore_sweep, trilinear_sdf_sample,
+)
 
 
 ROUTING_MPC_CANDIDATES = 32
@@ -116,6 +119,34 @@ def soft_wire_working_lift_m(gravity_length_m: float, *, reference_lg_m: float) 
     # Preserve the nominal trajectory within the identification tolerance.
     lift_fraction = min(1.0, max(0.0, (relative_loss - 0.03) / 0.15))
     return 0.022 * lift_fraction
+
+
+def bore_sweep_sample_clear(nodes, predicted, bores, radius_m):
+    """Batch rejection-only FP64 sample check. True still requires a continuous certificate."""
+    nodes = np.asarray(nodes, dtype=np.float64)
+    predicted = np.asarray(predicted, dtype=np.float64)
+    possible = np.isfinite(predicted).all(axis=(1, 2))
+    if not np.isfinite(nodes).all():
+        return np.zeros_like(possible)
+    for bore in bores:
+        frame = bore.frame
+        center = np.asarray(bore.center_m, dtype=np.float64)
+        old_y = (nodes - center) @ frame[:, 1]
+        new_y = (predicted - center) @ frame[:, 1]
+        reach = 0.5 * bore.axial_thickness_m + radius_m
+        low_y = np.minimum(np.minimum(old_y[:-1], old_y[1:]), np.minimum(new_y[:, :-1], new_y[:, 1:]))
+        high_y = np.maximum(np.maximum(old_y[:-1], old_y[1:]), np.maximum(new_y[:, :-1], new_y[:, 1:]))
+        member, segment = np.nonzero((low_y <= reach) & (high_y >= -reach) & possible[:, None])
+        if not member.size:
+            continue
+        prior = np.stack((nodes[segment], nodes[segment + 1]), axis=1)
+        future = np.stack((predicted[member, segment], predicted[member, segment + 1]), axis=1)
+        times = np.stack((prior, (prior + future) * .5, future), axis=1)
+        points = np.concatenate((times, times.mean(axis=2, keepdims=True)), axis=2)
+        signed = axisymmetric_bushing_signed_distance((points - center) @ frame, bore)
+        witnessed = (radius_m - signed).max(axis=(1, 2)) > 0.00015 + 1.e-10
+        possible[member[witnessed]] = False
+    return possible
 
 
 def predict_bore_motion_clear(

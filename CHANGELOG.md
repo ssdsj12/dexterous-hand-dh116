@@ -1,5 +1,13 @@
 # Changelog
 
+## R26 bore progress and high-resolution native stereo
+
+- Add the guarded forward correction and a multi-direction geometric escape fan.
+- Batch-reject penetration witnesses and vectorize the exact meridian distance.
+- Capture calibrated native 480×360 pairs with independent compact fixture layouts.
+- Train V3 with differentiable triangulation and decode directly at half resolution.
+- Seal isolated native receipts and pass 479 CPU and CUDA regression tests.
+
 ## R25 geometric bore shielding and native stereo
 
 - Certify zero-expert recenter, retreat and hold at the physical wire radius with per-primitive rejection evidence.

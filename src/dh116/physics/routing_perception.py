@@ -995,10 +995,12 @@ def estimate_markerless_rectified(calibration, prediction, *, supported=None, ne
 def load_stereo_dlo(path, *, device='cpu'):
     """Load an opt-in markerless predictor with an explicit input and feature contract."""
     import torch
-    from dh116.physics.stereo_dlo_net import DLO_CHECKPOINT_SCHEMA, DLO_CHECKPOINT_SCHEMA_V2, StereoDLOFixtureNet
+    from dh116.physics.stereo_dlo_net import (
+        DLO_CHECKPOINT_SCHEMA, DLO_CHECKPOINT_SCHEMA_V2, DLO_CHECKPOINT_SCHEMA_V3, StereoDLOFixtureNet,
+    )
 
     state = torch.load(path, map_location='cpu', weights_only=True)
-    versions = {DLO_CHECKPOINT_SCHEMA: 1, DLO_CHECKPOINT_SCHEMA_V2: 2}
+    versions = {DLO_CHECKPOINT_SCHEMA: 1, DLO_CHECKPOINT_SCHEMA_V2: 2, DLO_CHECKPOINT_SCHEMA_V3: 3}
     if (not isinstance(state, dict) or state.get('schema') not in versions
             or type(state.get('fuse_epipolar')) is not bool
             or not isinstance(state.get('model'), dict)):
@@ -1010,6 +1012,9 @@ def load_stereo_dlo(path, *, device='cpu'):
     model = StereoDLOFixtureNet(fuse_epipolar=state['fuse_epipolar'], version=versions[state['schema']])
     model.load_state_dict(state['model'], strict=True)
     model.input_shape = tuple(shape)
+    model.inference_amp = state.get('inference_amp', 'bfloat16' if model.version == 3 else None)
+    if model.inference_amp not in (None, 'bfloat16', 'float16'):
+        raise ValueError('unsupported markerless inference precision')
     return model.eval().to(device)
 
 
@@ -1124,8 +1129,12 @@ class RoutedStereoEstimator:
             raise ValueError('RGB stereo requires matching float [B,3,H,W] tensors')
         shape = getattr(self.markerless_model, 'input_shape', (DLO_INPUT_HEIGHT, DLO_INPUT_WIDTH))
         device = next(self.markerless_model.parameters()).device
+        half_grid = getattr(self.markerless_model, 'version', 1) == 3
+        raster_shape = tuple(side // 2 for side in shape) if half_grid else shape
         if self._workspace_calibration_sha256 != calibration.sha256:
-            self._markerless_calibration = stere_resol__resize_calibration(calibration, shape[1], shape[0])
+            self._markerless_calibration = stere_resol__resize_calibration(
+                calibration, raster_shape[1], raster_shape[0],
+            )
             self._workspace_calibration_sha256 = calibration.sha256
         reduced = self._markerless_calibration
         with torch.inference_mode():
@@ -1135,11 +1144,15 @@ class RoutedStereoEstimator:
                 rgb_bounds = torch.stack((lower, upper)).reshape(1, 1, 2).expand(pair.shape[0], 2, 2)
             if pair.shape[-2:] != tuple(shape):
                 pair = F.interpolate(pair.flatten(0, 1), size=shape, mode='area').unflatten(0, (-1, 2))
-            prediction = self.markerless_model(pair)
+            amp_dtype = getattr(self.markerless_model, 'inference_amp', None)
+            amp_enabled = device.type == 'cuda' and amp_dtype is not None
+            with torch.autocast(device_type='cuda', dtype=getattr(torch, amp_dtype or 'bfloat16'),
+                                enabled=amp_enabled):
+                prediction = self.markerless_model.forward_half(pair) if half_grid else self.markerless_model(pair)
             support = None
             if not needs_rgb_validation:
                 invalid = (~torch.stack((left_valid, right_valid), dim=1)).to(device=device, dtype=torch.float32)
-                support = 1. - F.adaptive_max_pool2d(invalid, shape)
+                support = 1. - F.adaptive_max_pool2d(invalid, raster_shape)
             has_subpixel = 'landmark_xy' in prediction
             channels = [
                 prediction['wire'][:, :, None],
@@ -1154,7 +1167,10 @@ class RoutedStereoEstimator:
             dense = torch.cat(channels, dim=2)
             payload = dense.flatten(2)
             if has_subpixel:
-                landmarks = torch.cat((prediction['landmark_xy'], prediction['landmark_confidence'][..., None]), -1)
+                xy = prediction['landmark_xy']
+                if half_grid:
+                    xy = xy * .5
+                landmarks = torch.cat((xy, prediction['landmark_confidence'][..., None]), -1)
                 payload = torch.cat((payload, landmarks.flatten(2)), -1)
             if needs_rgb_validation:
                 payload = torch.cat((payload, rgb_bounds), -1)
@@ -1167,7 +1183,7 @@ class RoutedStereoEstimator:
         estimates = []
         dense_size = int(dense[0, 0].numel())
         for lane in packed:
-            raster = lane[:, :dense_size].reshape(2, -1, *shape)
+            raster = lane[:, :dense_size].reshape(2, -1, *raster_shape)
             fields = dict(wire=raster[:, 0], reliability=raster[:, 1], tangent=raster[:, 2:4], disparity=raster[:, 4])
             if has_subpixel:
                 points = lane[:, dense_size:].reshape(2, 5, 3)

@@ -694,16 +694,19 @@ def test_guided_shield_tries_measured_recenter_retreat_then_hold():
         bore_axis=np.array([0., 1., 0.]), wrist_step_m=.004,
     ))
     assert [p[0] for p in primitives] == [
-        'guided_shield_recenter', 'guided_shield_retreat', 'guided_shield_hold',
+        'guided_shield_recenter', 'guided_shield_retreat', 'guided_shield_retreat_side_positive',
+        'guided_shield_retreat_side_negative', 'guided_shield_retreat_axial', 'guided_shield_hold',
     ]
     for _, proposed, forecast in primitives:
         np.testing.assert_array_equal(proposed[:12], grip)
         np.testing.assert_array_equal(proposed[18:], 0.)
         assert forecast.dtype == np.float64 and forecast.shape[1:] == nodes.shape
+        assert np.linalg.norm(proposed[15:18]) <= 1. + 1.e-12
     np.testing.assert_allclose(primitives[0][1][15:18], [-.5, 0., 0.], atol=1e-14)
-    np.testing.assert_allclose(primitives[1][1][15:18], [-.5, -.75, 0.], atol=1e-14)
-    np.testing.assert_allclose(primitives[0][2][-1, -1], [.0005, .001, 0.], atol=1e-14)
-    np.testing.assert_array_equal(primitives[2][1][12:], 0.)
+    assert primitives[1][1][16] < -.90
+    assert primitives[2][1][17] * primitives[3][1][17] < 0.
+    np.testing.assert_allclose(primitives[4][1][15:18], [0., -1., 0.], atol=1e-14)
+    np.testing.assert_array_equal(primitives[-1][1][12:], 0.)
 
     def guard(action, _forecast):
         return 'native_bore_sweep' if not action[16] else None
@@ -714,8 +717,54 @@ def test_guided_shield_tries_measured_recenter_retreat_then_hold():
     np.testing.assert_allclose(action, primitives[1][1])
     action, reason, rejected = resolve_guided_action(primitives, lambda *_: 'native_bore_sweep')
     assert reason == 'guided_shield_stop'
-    assert len(rejected) == 3
+    assert len(rejected) == len(primitives)
     np.testing.assert_array_equal(action, np.zeros(24))
+
+
+def test_guided_progress_requires_in_bore_centered_wire_and_keeps_fallbacks():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    options = dict(left_grasp_s=0., right_grasp_s=.08, bore_center=np.zeros(3),
+                   bore_axis=np.array([0., 1., 0.]), bore_half_thickness_m=.003, wrist_step_m=.004)
+    rod = np.array([[0., -.15, 0.], [0., -.07, 0.], [.001, .001, 0.]])
+    def propose(nodes):
+        return list(guided_shield_primitives(np.zeros(12), nodes, np.zeros_like(nodes),
+                                             np.array([0., .08, .15]), **options))
+
+    proposals = propose(rod)
+    reason, command, _ = proposals[0]
+    assert reason == 'guided_shield_progress'
+    assert .25 <= command[16] <= .35
+    assert command[15] < 0. and command[13] > 0.
+    assert proposals[1][0] == 'guided_shield_recenter' and proposals[1][1][16] == 0.
+    exited = np.array([[0., -.15, 0.], [0., .012, 0.], [.006, .017, 0.]])
+    assert propose(exited)[0][0] == 'guided_shield_progress'
+    for offset in ([.003, 0., 0.], [0., -.012, 0.], [0., .049, 0.]):
+        assert all(row[0] != 'guided_shield_progress' for row in propose(rod + offset))
+
+
+def test_guided_batch_bore_prescreen_skips_only_witnessed_candidates():
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing_mpc import bore_sweep_sample_clear, predict_bore_motion_clear
+    from dh116.rl.routing_skills import resolve_guided_action
+
+    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
+    nodes = np.array([[0., -.006, 0.], [0., -.002, 0.], [0., .002, 0.], [0., .006, 0.]])
+    bad = (nodes + [.004, 0., 0.])[None]
+    clear = (nodes + [.001, 0., 0.])[None]
+    assert bore_sweep_sample_clear(nodes, np.concatenate((bad, clear)), (bore,), .005).tolist() == [False, True]
+
+    exact = []
+    def final(_action, proposal):
+        exact.append(proposal)
+        return None if predict_bore_motion_clear(nodes, proposal, (bore,), .005) else 'native_bore_sweep'
+
+    _action, reason, failed = resolve_guided_action(
+        [('bad', np.zeros(24), bad), ('safe', np.zeros(24), clear)],
+        final, prefilter=lambda p: bore_sweep_sample_clear(nodes, p, (bore,), .005),
+    )
+    assert reason == 'safe' and failed == {'bad': 'native_bore_sweep_sample'} and len(exact) == 1
+
 
 
 def test_guided_shield_allows_physical_clearance_inside_virtual_margin():

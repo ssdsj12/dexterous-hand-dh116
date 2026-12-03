@@ -79,9 +79,9 @@ def guided_hold_action(nominal, axis):
 
 def guided_shield_primitives(
     grip, nodes, velocity, material_s, *, left_grasp_s, right_grasp_s, bore_center, bore_axis,
-    wrist_step_m, dt_s=1. / 60.,
+    wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, dt_s=1. / 60.,
 ):
-    """Build zero-expert wrist escape proposals and one-step FP64 tube forecasts."""
+    """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
     coast = nodes + np.asarray(velocity, dtype=np.float64) * dt_s
     material_s = np.asarray(material_s, dtype=np.float64)
@@ -93,9 +93,9 @@ def guided_shield_primitives(
         right_weight = np.clip((material_s - left_grasp_s) / (right_grasp_s - left_grasp_s), 0., 1.)
         offset = coast - bore_center
         axial = offset @ axis
-        tail = np.flatnonzero((axial[:-1] <= 0.) & (axial[1:] > 0.) & (material_s[1:] >= right_grasp_s))
-        if tail.size:
-            index = tail[-1]
+        crossings = np.flatnonzero((axial[:-1] <= 0.) & (axial[1:] > 0.) & (material_s[1:] >= right_grasp_s))
+        if crossings.size:
+            index = crossings[-1]
             fraction = -axial[index] / (axial[index + 1] - axial[index])
             target_offset = offset[index] + fraction * (offset[index + 1] - offset[index])
         else:
@@ -103,11 +103,39 @@ def guided_shield_primitives(
         radial = target_offset - (target_offset @ axis) * axis
         length = np.linalg.norm(radial)
         recenter = -radial * min(1., .002 / max(length, 1.e-12))
-        for reason, retreat in (('guided_shield_recenter', 0.), ('guided_shield_retreat', .003)):
-            if not retreat and length < 1.e-6:
-                continue
-            right = recenter - retreat * axis
-            left = -.65 * retreat * axis
+        tip = nodes[-1] - bore_center
+        tip_axial = float(tip @ axis)
+        tip_radial = np.linalg.norm(tip - tip_axial * axis)
+        tangent = nodes[-1] - nodes[-2]
+        side = np.cross(axis, tangent)
+        side_norm = np.linalg.norm(side)
+        if side_norm <= 1.e-8:
+            lateral = (np.eye(3)[np.argmin(np.abs(axis))] if bore_lateral is None
+                       else np.asarray(bore_lateral, dtype=np.float64))
+            side = lateral - (lateral @ axis) * axis
+            side_norm = np.linalg.norm(side)
+        side_step = (0.0015 / side_norm) * side
+        moves = []
+        advance = .30 * wrist_step_m
+        # Once the free tip is clearly beyond the lip, it can bend without
+        # displacing the section that still occupies the throat.
+        tip_beyond_exit = tip_axial >= bore_half_thickness_m + .002 and crossings.size > 0
+        tip_centered = tip_radial < .002 or tip_beyond_exit
+        if (bore_half_thickness_m > 0. and tip_centered and length < .002 and tangent @ axis > 0.
+                and -bore_half_thickness_m <= tip_axial < bore_half_thickness_m + .030 + GUIDED_HANDOFF_RESERVE_M):
+            moves.append(('guided_shield_progress', advance, recenter))
+        if length >= 1.e-6:
+            moves.append(('guided_shield_recenter', 0., recenter))
+        moves.extend((
+            ('guided_shield_retreat', -.005, recenter),
+            ('guided_shield_retreat_side_positive', -.005, side_step),
+            ('guided_shield_retreat_side_negative', -.005, -side_step),
+            ('guided_shield_retreat_axial', -.008, np.zeros(3)),
+        ))
+        for reason, feed, offset_m in moves:
+            right = offset_m + feed * axis
+            left = .65 * feed * axis
+            # The calibrated wrist-speed limit bounds every one-window command.
             scale = min(1., wrist_step_m / max(np.linalg.norm(right), 1.e-12))
             right *= scale
             left *= scale
@@ -115,16 +143,25 @@ def guided_shield_primitives(
             action[12:15] = left / wrist_step_m
             action[15:18] = right / wrist_step_m
             displacement = left + right_weight[:, None] * (right - left)
-            # Check both partial and full transmission to the measured material span.
             forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
             yield reason, action, forecast
     yield 'guided_shield_hold', hold, coast[None]
 
 
-def resolve_guided_action(primitives, physical_guard):
-    """Accept the first physical certificate, or report the exact failed checks."""
+def resolve_guided_action(primitives, physical_guard, *, prefilter=None):
+    """Reject batched penetration witnesses, then fully certify the chosen move."""
+    candidates = tuple(primitives)
+    eligible = [True] * len(candidates)
+    if prefilter is not None and len(candidates) > 1:
+        forecasts = [forecast for _, _, forecast in candidates]
+        bounds = np.cumsum([len(forecast) for forecast in forecasts])
+        members = prefilter(np.concatenate(forecasts))
+        eligible = np.logical_and.reduceat(members, np.r_[0, bounds[:-1]])
     rejected = {}
-    for reason, action, forecast in primitives:
+    for may_clear, (reason, action, forecast) in zip(eligible, candidates, strict=True):
+        if not may_clear:
+            rejected[reason] = 'native_bore_sweep_sample'
+            continue
         failure = physical_guard(action, forecast)
         if failure is None:
             return action, reason, rejected
@@ -667,7 +704,11 @@ class PhysicsGuidance:
         slip = (forecast['anchor_drift'] / .008).square().mean(dim=(1, 2))
         snag = torch.sigmoid(forecast['failure_logits'][..., 4] / self.risk_t + self.risk_bias).mean(dim=(1, 2))
         variance = ensemble[:, :, -1, -1].var(dim=1, unbiased=False).sum(-1) * self.spread_scale**2
-        return (align + 1.15 * advance + 1.4 * penetration.square().amax(dim=(1, 2, 3))
+        measured_tip_axial = (self.state['nodes_xyz'][0, -1] - self.fixture[:3]) @ self.axis
+        in_bore = ((measured_tip_axial >= -self.fixture[10])
+                   & (measured_tip_axial < self.fixture[10] + .030 + GUIDED_HANDOFF_RESERVE_M))
+        advance_weight = 1.15 + .65 * in_bore if self.stage == 'thread_send' else 1.15
+        return (align + advance_weight * advance + 1.4 * penetration.square().amax(dim=(1, 2, 3))
                 + 3. * bore_penalty + .25 * slip + .7 * self.risk_weight * snag + .35 * variance / .008**2)
 
     def step(self, local, scale, *, gradient_cap=1.):
