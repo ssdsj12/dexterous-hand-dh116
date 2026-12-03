@@ -1184,7 +1184,8 @@ _CLOCK_KEYS = {'frame_id', 'simulation_time', 'render_frame_number'}
 class SequentialNativeStereoReader:
     pose_backend = 'usd_camera_prim_isaac45'
 
-    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, side='left', rig_path=tiled_stere_nativ__RIG_PATH):
+    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, side='left',
+                 rig_path=tiled_stere_nativ__RIG_PATH, include_depth=False):
         try:
             self.resources = tiled_stere_nativ__TiledResources(rig_path=rig_path)
             self.sensor = None
@@ -1196,6 +1197,7 @@ class SequentialNativeStereoReader:
             self._native_initialized = False
             self._last_valid_clock = None
             self.reference = self.times = self.core = None
+            self.include_depth = include_depth
             try:
                 if self.device.type != 'cuda':
                     raise ValueError('native tiled preview requires CUDA')
@@ -1205,7 +1207,8 @@ class SequentialNativeStereoReader:
                     raise ValueError('finite native camera origins [N,3] required')
                 if type(max_readback_bytes) is not int or max_readback_bytes < 1:
                     raise ValueError('positive RGB readback budget required')
-                estimate = 2 * len(origin) * calibration.width * calibration.height * 16
+                bytes_per_pixel = 20 if include_depth else 16
+                estimate = 2 * len(origin) * calibration.width * calibration.height * bytes_per_pixel
                 if estimate > max_readback_bytes:
                     raise ValueError('native RGB readback exceeds resource budget')
                 self.origins = origin
@@ -1240,8 +1243,10 @@ class SequentialNativeStereoReader:
                     camera.CreateVerticalApertureAttr(c.height * focal / float(c.K_left[1, 1]))
                     camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10.0))
                 path_expr = path if self.n == 1 else rig_path + '/env_.*/Camera'
+                data_types = ['rgb', 'distance_to_image_plane'] if include_depth else ['rgb']
                 cfg = TiledCameraCfg(prim_path=path_expr, spawn=None, width=c.width, height=c.height,
-                                     data_types=['rgb'], update_period=0.0, update_latest_camera_pose=True, debug_vis=False)
+                                     data_types=data_types, update_period=0.0, update_latest_camera_pose=True,
+                                     debug_vis=False)
 
                 class ExplicitTiledCamera(TiledCamera):
 
@@ -1340,11 +1345,20 @@ class SequentialNativeStereoReader:
             if image.dtype != tiled_stere_nativ__torch.uint8:
                 raise ValueError('native RGB must retain audited uint8 source')
             rgb = image[self.view_from_authored].permute(0, 3, 1, 2).contiguous().float() / 255.0
+            depth = None
+            if self.include_depth:
+                depth = self.sensor.data.output['distance_to_image_plane']
+                if depth.shape != (self.n, c.height, c.width, 1) or not depth.is_floating_point():
+                    raise ValueError('unexpected native image-plane depth shape or dtype')
+                depth = depth[self.view_from_authored, ..., 0].clone()
             (k, transform) = self._readback()
         after = self.read_clock()
         if before != after:
             raise ValueError('raw render clock changed during TiledCamera update')
-        return dict(rgb=rgb.clone(), K=k, T_world=transform, raw_clock=before, raw_time_metadata=str(getattr(self, 'last_clock_diagnostic', None))[:4096], native_evidence=getattr(self, '_native_initialized', False) is True)
+        return dict(rgb=rgb.clone(), K=k, T_world=transform, raw_clock=before,
+                    raw_time_metadata=str(getattr(self, 'last_clock_diagnostic', None))[:4096],
+                    native_evidence=getattr(self, '_native_initialized', False) is True,
+                    **({'depth_m': depth} if depth is not None else {}))
 
     def close(self):
         if self._closed:
@@ -1391,15 +1405,19 @@ class TiledNativeStereoReader:
     """Two fixed camera prims, two render products, one external render boundary."""
     pose_backend = 'two_fixed_usd_cameras_isaac45'
 
-    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3):
+    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, include_depth=False):
         self.cameras = {}
+        self.include_depth = include_depth
         self._closed = False
         self._close_error = None
         try:
             if type(max_readback_bytes) is not int or max_readback_bytes < 2:
                 raise ValueError('positive dual camera readback budget required')
             for side in ('left', 'right'):
-                self.cameras[side] = FixedNativeCameraReader(sim, origins, calibration, device, max_readback_bytes=max_readback_bytes // 2, side=side, rig_path=tiled_stere_nativ__RIG_PATH + '_' + side.title())
+                self.cameras[side] = FixedNativeCameraReader(
+                    sim, origins, calibration, device, max_readback_bytes=max_readback_bytes // 2,
+                    side=side, rig_path=tiled_stere_nativ__RIG_PATH + '_' + side.title(), include_depth=include_depth,
+                )
         except BaseException:
             self.close()
             raise
@@ -1478,7 +1496,8 @@ class TiledStereoCapture:
     @classmethod
     def from_native(cls, sim, origins, calibration, snapshot, *, width=640, height=480,
                     horizontal_fov_degrees=75.0, device='cuda:0', render_setting=None,
-                    max_render_attempts=4, max_readback_bytes=1024 ** 3, initial_reset_clock=False):
+                    max_render_attempts=4, max_readback_bytes=1024 ** 3, initial_reset_clock=False,
+                    include_depth=False):
         try:
             _tiled_stere_captu_import__TiledNativeStereoReader = TiledNativeStereoReader
             if not callable(snapshot):
@@ -1489,7 +1508,9 @@ class TiledStereoCapture:
             setting = tiled_stere_captu___NativeRenderSetting() if render_setting is None else render_setting
             if any((not callable(getattr(setting, n, None)) for n in ('get', 'set'))) or type(setting.get()) is not bool:
                 raise ValueError('readable boolean render setting required')
-            reader = _tiled_stere_captu_import__TiledNativeStereoReader(sim, origins, cal, device, max_readback_bytes=max_readback_bytes)
+            reader = _tiled_stere_captu_import__TiledNativeStereoReader(
+                sim, origins, cal, device, max_readback_bytes=max_readback_bytes, include_depth=include_depth,
+            )
             try:
                 return cls(sim, reader, cal, snapshot, render_setting=setting, origins=origins,
                            max_render_attempts=max_render_attempts, initial_reset_clock=initial_reset_clock)
@@ -1588,7 +1609,9 @@ class TiledStereoCapture:
             candidate = {}
             for side in ('left', 'right'):
                 packet = pair[side]
-                if not isinstance(packet, dict) or not set(packet) <= _FRAME_KEYS or (not _FRAME_KEYS - {'raw_time_metadata'} <= set(packet)):
+                expected_keys = _FRAME_KEYS | ({'depth_m'} if getattr(self.reader, 'include_depth', False) else set())
+                if (not isinstance(packet, dict) or not set(packet) <= expected_keys
+                        or not expected_keys - {'raw_time_metadata'} <= set(packet)):
                     raise ValueError('reader returned forbidden or missing fields')
                 raw = _clock(packet['raw_clock'])
                 if raw != current:
@@ -1598,7 +1621,14 @@ class TiledStereoCapture:
                     raise ValueError('raw render clock changed during paired image read')
                 if type(packet['native_evidence']) is not bool:
                     raise ValueError('explicit reader source required')
-                candidate[side] = {**packet, 'rgb': packet['rgb'].clone(), 'K': tiled_stere_captu__torch.as_tensor(packet['K']).clone(), 'T_world': tiled_stere_captu__torch.as_tensor(packet['T_world']).clone()}
+                candidate[side] = {**packet, 'rgb': packet['rgb'].clone(),
+                                   'K': tiled_stere_captu__torch.as_tensor(packet['K']).clone(),
+                                   'T_world': tiled_stere_captu__torch.as_tensor(packet['T_world']).clone()}
+                if 'depth_m' in packet:
+                    depth = packet['depth_m']
+                    if depth.shape != packet['rgb'].shape[0:1] + packet['rgb'].shape[2:] or not depth.is_floating_point():
+                        raise ValueError('image depth must match RGB lane/height/width')
+                    candidate[side]['depth_m'] = depth.clone()
             frames = candidate
             break
         if frames is None:
@@ -1622,7 +1652,14 @@ class TiledStereoCapture:
             else 'same_render_and_absolute_sdk',
             native_synchronization_qualified=False,
         )
-        return dict(left_rgb=left['rgb'], right_rgb=right['rgb'], identity=before, calibration_sha256=self.calibration.sha256, K_left=left['K'], K_right=right['K'], T_world_left=left['T_world'], T_world_right=right['T_world'], render_timing=timing, render_passes=render_calls, source_scope='native_tiled_reader' if left['native_evidence'] and right['native_evidence'] else 'cpu_fixture')
+        packet = dict(left_rgb=left['rgb'], right_rgb=right['rgb'], identity=before,
+                      calibration_sha256=self.calibration.sha256, K_left=left['K'], K_right=right['K'],
+                      T_world_left=left['T_world'], T_world_right=right['T_world'], render_timing=timing,
+                      render_passes=render_calls,
+                      source_scope='native_tiled_reader' if left['native_evidence'] and right['native_evidence'] else 'cpu_fixture')
+        if 'depth_m' in left:
+            packet.update(left_depth_m=left['depth_m'], right_depth_m=right['depth_m'])
+        return packet
 
     def close(self):
         if self._closed:

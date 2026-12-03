@@ -1,5 +1,13 @@
 # Changelog
 
+## R25 geometric bore shielding and native stereo
+
+- Certify zero-expert recenter, retreat and hold at the physical wire radius with per-primitive rejection evidence.
+- Use the in-bore cable section for short-horizon feed and raise the compact-board supporting hand.
+- Capture calibrated native stereo pairs and continuous geometry with optional synchronized depth.
+- Train backward-compatible markerless stereo with subpixel localization and vectorized reconstruction.
+- Record 475 passing CPU and CUDA tests and publish native acceptance results separately from camera provenance.
+
 ## R24 guarded authority, markerless stereo and independent-frame video
 
 - Restrict guided DDIM safety screening to its executed horizon and check at most two ranked proposals with the native guard.

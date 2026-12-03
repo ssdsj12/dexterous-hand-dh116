@@ -48,14 +48,17 @@ class GuidedRoutingHorizon:
             self.clear()
         return self._plan is not None
 
-    def take(self, window, stage_key, nominal, axis, nodes, guard):
+    def take(self, window, stage_key, nominal, axis, nodes, guard, *, keep_left_lift=False):
         if not self.ready(window, stage_key):
             raise ValueError('no consecutive guided action is available')
         _, _, commands, displacements = self._plan
         action = commands[0].astype(np.float64, copy=True)
         action[:12] = nominal[:12]
         action[18:21] = nominal[18:21]
-        action[12:15] = nominal[12:15] + axis * ((action[12:15] - nominal[12:15]) @ axis)
+        left_command = action[12:15].copy()
+        action[12:15] = nominal[12:15] + axis * ((left_command - nominal[12:15]) @ axis)
+        if keep_left_lift:
+            action[14] = left_command[2]
         np.clip(action, -1., 1., out=action)
         reason = guard(action, np.asarray(nodes, dtype=np.float64)[None] + displacements[0])
         if reason is not None or len(commands) == 1:
@@ -74,15 +77,59 @@ def guided_hold_action(nominal, axis):
     return hold
 
 
-def resolve_guided_action(candidate, grip, reason, forecast, brake_guard):
-    # Keep authority during rejection and stop when even a brake is uncertified.
-    if reason == 'applied':
-        return candidate, reason
-    hold = np.zeros_like(grip)
-    hold[:12] = grip[:12]
-    if brake_guard(hold, forecast) is None:
-        return hold, 'guided_shield_hold'
-    return np.zeros_like(grip), 'guided_shield_stop'
+def guided_shield_primitives(
+    grip, nodes, velocity, material_s, *, left_grasp_s, right_grasp_s, bore_center, bore_axis,
+    wrist_step_m, dt_s=1. / 60.,
+):
+    """Build zero-expert wrist escape proposals and one-step FP64 tube forecasts."""
+    nodes = np.asarray(nodes, dtype=np.float64)
+    coast = nodes + np.asarray(velocity, dtype=np.float64) * dt_s
+    material_s = np.asarray(material_s, dtype=np.float64)
+    axis = np.asarray(bore_axis, dtype=np.float64)
+    hold = np.zeros(24, dtype=np.float64)
+    hold[:12] = grip
+    if (np.isfinite(coast).all() and left_grasp_s is not None and right_grasp_s is not None
+            and np.isfinite((left_grasp_s, right_grasp_s)).all() and right_grasp_s > left_grasp_s):
+        right_weight = np.clip((material_s - left_grasp_s) / (right_grasp_s - left_grasp_s), 0., 1.)
+        offset = coast - bore_center
+        axial = offset @ axis
+        tail = np.flatnonzero((axial[:-1] <= 0.) & (axial[1:] > 0.) & (material_s[1:] >= right_grasp_s))
+        if tail.size:
+            index = tail[-1]
+            fraction = -axial[index] / (axial[index + 1] - axial[index])
+            target_offset = offset[index] + fraction * (offset[index + 1] - offset[index])
+        else:
+            target_offset = offset[-1]
+        radial = target_offset - (target_offset @ axis) * axis
+        length = np.linalg.norm(radial)
+        recenter = -radial * min(1., .002 / max(length, 1.e-12))
+        for reason, retreat in (('guided_shield_recenter', 0.), ('guided_shield_retreat', .003)):
+            if not retreat and length < 1.e-6:
+                continue
+            right = recenter - retreat * axis
+            left = -.65 * retreat * axis
+            scale = min(1., wrist_step_m / max(np.linalg.norm(right), 1.e-12))
+            right *= scale
+            left *= scale
+            action = hold.copy()
+            action[12:15] = left / wrist_step_m
+            action[15:18] = right / wrist_step_m
+            displacement = left + right_weight[:, None] * (right - left)
+            # Check both partial and full transmission to the measured material span.
+            forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
+            yield reason, action, forecast
+    yield 'guided_shield_hold', hold, coast[None]
+
+
+def resolve_guided_action(primitives, physical_guard):
+    """Accept the first physical certificate, or report the exact failed checks."""
+    rejected = {}
+    for reason, action, forecast in primitives:
+        failure = physical_guard(action, forecast)
+        if failure is None:
+            return action, reason, rejected
+        rejected[reason] = failure
+    return np.zeros(24, dtype=np.float64), 'guided_shield_stop', rejected
 
 
 class RoutingRecoveryGate:
@@ -666,19 +713,54 @@ def _choose_pure_ddim(chunks, state, nominal, guard, started_at, deadline_ms):
 
 
 def _guided_approach_commands(chunks, state, bore_index):
-    # Keep positive feed proportional to measured aperture clearance near entry.
+    # Measure clearance on the cable segments inside the bore. A free end below
+    # the exit should not halt progress when the loaded section is still centered.
     fixture = state['fixtures'][0, 4 + bore_index]
     axis = torch.nn.functional.normalize(fixture[3:6], dim=-1)
-    tip_offset = state['nodes_xyz'][0, -1] - fixture[:3]
-    axial_tip = tip_offset @ axis
-    radial = torch.linalg.vector_norm(tip_offset - axial_tip * axis)
+    offsets = state['nodes_xyz'][0, -20:] - fixture[:3]
+    axial = offsets @ axis
+    radial = offsets - axial[:, None] * axis
+    half = fixture[10]
+    tip_radial = torch.linalg.vector_norm(radial[-1])
+    axial_tip = axial[-1]
+    has_section = False
+    if len(offsets) > 1:
+        start, end = axial[:-1], axial[1:]
+        delta = end - start
+        intersects = (torch.minimum(start, end) <= half) & (torch.maximum(start, end) >= -half)
+        denominator = torch.where(delta.abs() > 1.e-8, delta, 1.)
+        lower = torch.minimum((-half - start) / denominator, (half - start) / denominator).clamp(0., 1.)
+        upper = torch.maximum((-half - start) / denominator, (half - start) / denominator).clamp(0., 1.)
+        lower = torch.where(delta.abs() > 1.e-8, lower, 0.)
+        upper = torch.where(delta.abs() > 1.e-8, upper, 1.)
+        shift = radial[1:] - radial[:-1]
+        clipped_ends = radial[:-1] + torch.stack((lower, upper))[..., None] * shift
+        section_radial = torch.linalg.vector_norm(clipped_ends, dim=-1).amax(dim=0)
+        tube_radial = torch.where(intersects, section_radial, 0.).amax()
+        has_section = intersects.any()
+        tip_radial = torch.where(has_section, tube_radial, tip_radial)
     room = fixture[8] - state['material'][0, 0] - GUIDED_BORE_MARGIN_M
-    gain = ((room - radial) / .001).clamp(0., 1.)
-    gain = torch.where((axial_tip >= -.023) & (axial_tip <= fixture[10]), gain, 1.)
+    gain = ((room - tip_radial) / .001).clamp(0., 1.)
+    target = half + .030 + GUIDED_HANDOFF_RESERVE_M
+    near = (axial_tip >= -.023) & (axial_tip <= target) & ((axial_tip <= half) | has_section)
     translation = chunks[..., 12:18].reshape(*chunks.shape[:-1], 2, 3)
-    advance = (translation @ axis).clamp_min(0.)
+    axial_motion = translation @ axis
+    positive = axial_motion.clamp_min(0.)
+    limited = axial_motion - torch.where(near, 1. - gain, 0.) * positive
+    # Small independent forward intent within the clear aperture, while preserving
+    # explicit reverse commands and leaving FP64 continuous acceptance to the guard.
+    advance_floor = .16 * torch.stack((.65 * gain, gain))
+    limited = torch.where(near & (axial_motion > -.045), torch.maximum(limited, advance_floor), limited)
     out = chunks.clone()
-    out[..., 12:18] = (translation - (1. - gain) * advance[..., None] * axis).flatten(-2)
+    out[..., 12:18] = (translation + (limited - axial_motion)[..., None] * axis).flatten(-2).clamp(-1., 1.)
+    if 'wrist_pos' in state:
+        pegs = state['fixtures'][0, 1:4]
+        short_peg = (pegs[:, 6] == 1.) & (pegs[:, 9] <= .07)
+        left_z = state['wrist_pos'][0, 0, 2]
+        support_z = torch.where(short_peg, pegs[:, 2] - .030, left_z).amax()
+        # Raise the supporting pocket over the short peg's envelope while feeding.
+        lift = ((support_z - left_z) * 12.).clamp(0., .16)
+        out[..., 14] = (out[..., 14] + torch.where(axial_tip >= -.026, lift, 0.)).clamp(-1., 1.)
     return out
 
 

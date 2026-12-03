@@ -1012,3 +1012,73 @@ def test_markerless_temporal_ridge_refines_only_consecutive_observations():
     assert not temporal.update(hidden, timestamp_s=2/60, trial=0).wire.valid
     fresh = temporal.update(moved, timestamp_s=3/60, trial=0)
     np.testing.assert_array_equal(fresh.wire.points_m, moved.wire.points_m)
+
+
+
+def test_markerless_v2_has_subpixel_landmark_head_and_native_checkpoint(tmp_path):
+    import torch
+
+    from dh116.physics.routing_perception import load_stereo_dlo
+    from dh116.physics.stereo_dlo_net import (
+        DLO_CHECKPOINT_SCHEMA_V2,
+        StereoDLOFixtureNet,
+        stereo_dlo_loss,
+    )
+
+    model = StereoDLOFixtureNet(fuse_epipolar=True, version=2)
+    weights_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    assert 2_000_000 <= weights_bytes <= 6_000_000
+    rgb = torch.rand((1, 2, 3, 48, 64))
+    result = model(rgb)
+    assert result["wire"].shape == (1, 2, 48, 64)
+    assert result["landmark_xy"].shape == (1, 2, 5, 2)
+    assert result["landmark_confidence"].shape == (1, 2, 5)
+    truth_xy = result["landmark_xy"].detach() + 0.25
+    targets = {key: torch.zeros_like(result[key]) for key in ("wire", "reliability", "tangent", "landmarks")}
+    targets["landmarks"][..., 15, 20] = 1.
+    targets["landmark_xy"] = truth_xy
+    targets["landmark_valid"] = torch.ones_like(result["landmark_confidence"], dtype=torch.bool)
+    loss = stereo_dlo_loss(result, targets)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert model.head.weight.grad is not None and model.head.weight.grad.abs().sum() > 0.
+    path = tmp_path / "native-stereo.pt"
+    torch.save(dict(schema=DLO_CHECKPOINT_SCHEMA_V2, fuse_epipolar=True,
+                    input_shape=(48, 64), model=model.state_dict()), path)
+    loaded = load_stereo_dlo(path)
+    assert loaded.version == 2 and loaded.input_shape == (48, 64)
+    with torch.inference_mode():
+        torch.testing.assert_close(loaded(rgb)["landmark_xy"], result["landmark_xy"])
+    from dh116.physics.routing_perception import RoutedStereoEstimator
+    from dh116.physics.vision import stere_resol__resize_calibration
+
+    resized = stere_resol__resize_calibration(_routing_stereo_calibration(), 64, 48)
+    estimator = RoutedStereoEstimator(resized, markerless_model=loaded)
+    observations = estimator.estimate(rgb[:, 0], rgb[:, 1])
+    assert observations[0].inference_calibration_sha256 == resized.sha256
+    rgb[..., 0, 0] = torch.nan
+    with pytest.raises(ValueError, match="finite in"):
+        estimator.estimate(rgb[:, 0], rgb[:, 1])
+
+
+
+def test_markerless_native_landmarks_keep_calibrated_subpixel_depth_and_support():
+    import numpy as np
+    from dh116.physics.routing_perception import estimate_markerless_rectified
+
+    calibration = _routing_stereo_calibration()
+    h, w = calibration.height, calibration.width
+    uv = np.broadcast_to(np.array([50.3, 30.4]), (2, 5, 2)).copy()
+    uv[1, :, 0] -= np.array([40.2, 40.2, 44.4, 40.2, 40.4])
+    uv[:, 2, 1] += 2.
+    prediction = dict(wire=np.full((2, h, w), -10., dtype=np.float16), reliability=np.zeros((2, h, w)),
+                      tangent=np.zeros((2, 2, h, w)), disparity=np.ones((2, h, w)),
+                      landmark_xy=uv, landmark_confidence=np.ones((2, 5)))
+    estimate = estimate_markerless_rectified(calibration, prediction)
+    assert estimate.peg.valid
+    z = float(calibration.K_left[0, 0]) * calibration.baseline_m / 40.2
+    assert estimate.peg.endpoints_m[0, 2] == pytest.approx(z, abs=1.e-7)
+    support = np.ones((2, h, w), dtype=bool)
+    support[1, 30:32, 9:12] = False
+    rejected = estimate_markerless_rectified(calibration, prediction, supported=support)
+    assert not rejected.peg.valid

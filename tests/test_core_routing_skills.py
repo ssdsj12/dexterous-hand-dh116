@@ -683,21 +683,65 @@ def test_guided_physics_proposal_begins_at_zero_and_skips_denoiser():
     torch.testing.assert_close(proposed[-1], torch.full_like(proposed[-1], .04))
 
 
-def test_guided_guard_rejection_holds_or_stops_without_expert_wrist():
-    from dh116.rl.routing_skills import resolve_guided_action
+def test_guided_shield_tries_measured_recenter_retreat_then_hold():
+    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
 
-    nominal = np.full(24, .2)
-    wire = np.zeros((3, 3))
-    forecast = np.stack((wire, wire + .001))
-    stopped, reason = resolve_guided_action(nominal, nominal, 'deadline', forecast,
-                                            lambda *_: 'native_bore_sweep')
+    grip = np.full(12, .2)
+    nodes = np.array([[0., -.15, 0.], [.001, -.07, 0.], [.0025, .001, 0.]])
+    primitives = tuple(guided_shield_primitives(
+        grip, nodes, np.zeros_like(nodes), np.array([0., .08, .15]),
+        left_grasp_s=0., right_grasp_s=.08, bore_center=np.zeros(3),
+        bore_axis=np.array([0., 1., 0.]), wrist_step_m=.004,
+    ))
+    assert [p[0] for p in primitives] == [
+        'guided_shield_recenter', 'guided_shield_retreat', 'guided_shield_hold',
+    ]
+    for _, proposed, forecast in primitives:
+        np.testing.assert_array_equal(proposed[:12], grip)
+        np.testing.assert_array_equal(proposed[18:], 0.)
+        assert forecast.dtype == np.float64 and forecast.shape[1:] == nodes.shape
+    np.testing.assert_allclose(primitives[0][1][15:18], [-.5, 0., 0.], atol=1e-14)
+    np.testing.assert_allclose(primitives[1][1][15:18], [-.5, -.75, 0.], atol=1e-14)
+    np.testing.assert_allclose(primitives[0][2][-1, -1], [.0005, .001, 0.], atol=1e-14)
+    np.testing.assert_array_equal(primitives[2][1][12:], 0.)
+
+    def guard(action, _forecast):
+        return 'native_bore_sweep' if not action[16] else None
+
+    action, reason, rejected = resolve_guided_action(primitives, guard)
+    assert reason == 'guided_shield_retreat'
+    assert rejected == {'guided_shield_recenter': 'native_bore_sweep'}
+    np.testing.assert_allclose(action, primitives[1][1])
+    action, reason, rejected = resolve_guided_action(primitives, lambda *_: 'native_bore_sweep')
     assert reason == 'guided_shield_stop'
-    np.testing.assert_array_equal(stopped, np.zeros(24))
-    held, reason = resolve_guided_action(nominal, nominal, 'deadline', forecast, lambda *_: None)
-    assert reason == 'guided_shield_hold'
-    np.testing.assert_array_equal(held[:12], nominal[:12])
-    np.testing.assert_array_equal(held[12:], np.zeros(12))
+    assert len(rejected) == 3
+    np.testing.assert_array_equal(action, np.zeros(24))
 
+
+def test_guided_shield_allows_physical_clearance_inside_virtual_margin():
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing_mpc import predict_bore_motion_clear
+    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
+
+    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
+    # Straight segment through the actual bore with .1 mm radial clearance.
+    nodes = np.array([[.0029, -.008, 0.], [.0029, .008, 0.]])
+    assert predict_bore_motion_clear(nodes, nodes, (bore,), .005)
+    assert not predict_bore_motion_clear(nodes, nodes, (bore,), .0054)
+    primitives = guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), np.array([0., .016]),
+        left_grasp_s=0., right_grasp_s=.012, bore_center=np.zeros(3),
+        bore_axis=np.array([0., 1., 0.]), wrist_step_m=.004,
+    )
+
+    def physical_guard(action, forecast):
+        if action[12:].any():
+            return 'native_fixture_sdf'
+        return None if predict_bore_motion_clear(nodes, forecast, (bore,), .005) else 'native_bore_sweep'
+
+    action, reason, _ = resolve_guided_action(primitives, physical_guard)
+    assert reason == 'guided_shield_hold'
+    np.testing.assert_array_equal(action, np.zeros(24))
 
 
 def test_guided_approach_slows_feed_until_tip_can_clear_aperture():
@@ -719,3 +763,43 @@ def test_guided_approach_slows_feed_until_tip_can_clear_aperture():
     torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)
     state['nodes_xyz'][0, 0] = torch.tensor([.004, .020, 0.])
     torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)
+
+def test_guided_feed_uses_the_rod_inside_the_bore_after_the_tip_emerges():
+    from dh116.rl.routing_skills import _guided_approach_commands
+
+    command = torch.zeros((1, 8, 24))
+    geometry = torch.zeros((1, 6, 13))
+    geometry[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .003])
+    # A free end beyond the exit can droop laterally even when the bore is clear.
+    points = torch.tensor([[[0., -.01, 0.], [0., .008, 0.], [.012, .022, 0.]]])
+    state = dict(fixtures=geometry, material=torch.tensor([[.005]]), nodes_xyz=points)
+    centered = _guided_approach_commands(command, state, 0)
+    assert (centered[..., 16] >= .12).all()
+    assert (centered[..., 13] >= .07).all()
+
+    retreat = command.clone()
+    retreat[..., 16] = -.20
+    backed = _guided_approach_commands(retreat, state, 0)
+    torch.testing.assert_close(backed[..., 16], retreat[..., 16])
+
+    state['nodes_xyz'] = points + torch.tensor([.004, 0., 0.])
+    blocked = _guided_approach_commands(command, state, 0)
+    assert not blocked[..., 12:18].any()
+
+def test_guided_compact_left_support_lifts_before_it_enters_the_fixture_envelope():
+    from dh116.rl.routing_skills import _guided_approach_commands
+
+    command = torch.zeros((1, 8, 24))
+    fixtures = torch.zeros((1, 6, 13))
+    fixtures[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .003])
+    fixtures[0, 1, [2, 6, 9]] = torch.tensor([.578, 1., .045])
+    state = dict(fixtures=fixtures, material=torch.tensor([[.005]]),
+                 nodes_xyz=torch.tensor([[[0., -.025, 0.], [0., -.008, 0.]]]),
+                 wrist_pos=torch.tensor([[[0., 0., .528], [0., 0., .55]]]))
+    corrected = _guided_approach_commands(command, state, 0)
+    assert (corrected[..., 14] > .1).all()
+    state['wrist_pos'][0, 0, 2] = .55
+    assert not _guided_approach_commands(command, state, 0)[..., 14].any()
+    state['wrist_pos'][0, 0, 2] = .528
+    fixtures[0, 1, 9] = .155
+    assert not _guided_approach_commands(command, state, 0)[..., 14].any()

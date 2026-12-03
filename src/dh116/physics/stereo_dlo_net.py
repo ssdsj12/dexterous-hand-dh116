@@ -9,6 +9,7 @@ LANDMARKS = ('wire_tip', 'peg_base', 'peg_tip', 'bore_entry', 'bore_exit')
 DLO_INPUT_HEIGHT = 96
 DLO_INPUT_WIDTH = 128
 DLO_CHECKPOINT_SCHEMA = 'dh116-stereo-dlo-fixture-v1'
+DLO_CHECKPOINT_SCHEMA_V2 = 'dh116-stereo-dlo-fixture-v2'
 
 
 def _block(input_channels, output_channels, stride=1):
@@ -20,6 +21,34 @@ def _block(input_channels, output_channels, stride=1):
         nn.GroupNorm(4, output_channels),
         nn.SiLU(),
     )
+
+
+
+def _separable(input_channels, output_channels, stride=1):
+    return nn.Sequential(
+        nn.Conv2d(input_channels, input_channels, 3, stride=stride, padding=1,
+                  groups=input_channels, bias=False),
+        nn.Conv2d(input_channels, output_channels, 1, bias=False),
+        nn.GroupNorm(4, output_channels),
+        nn.SiLU(),
+    )
+
+
+def _local_soft_argmax(heatmap, *, scale):
+    """Refine each strongest landmark mode in calibrated pixel-center coordinates."""
+    height, width = heatmap.shape[-2:]
+    scores = heatmap.flatten(-2)
+    peak = scores.argmax(-1)
+    y, x = peak // width, peak % width
+    grid = torch.arange(-2, 3, device=heatmap.device)
+    xx = x[..., None, None] + grid
+    yy = y[..., None, None] + grid[:, None]
+    valid = (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
+    pos = (yy.clamp(0, height - 1) * width + xx.clamp(0, width - 1)).flatten(-2)
+    local = scores.gather(-1, pos).masked_fill(~valid.flatten(-2), -torch.inf)
+    weights = local.float().softmax(-1).unflatten(-1, (5, 5))
+    xy = torch.stack(((weights * xx).sum((-2, -1)), (weights * yy).sum((-2, -1))), -1)
+    return scale * (xy + .5), scores.gather(-1, peak[..., None]).squeeze(-1).sigmoid()
 
 
 class _EpipolarFusion(nn.Module):
@@ -54,9 +83,15 @@ class _EpipolarFusion(nn.Module):
 class StereoDLOFixtureNet(nn.Module):
     """Predict cable support, tangents and fixture landmarks from a rectified RGB pair."""
 
-    def __init__(self, *, fuse_epipolar=True):
+    def __init__(self, *, fuse_epipolar=True, version=1):
         super().__init__()
         self.fuse_epipolar = bool(fuse_epipolar)
+        self.version = version
+        if version == 2:
+            self._setup_native()
+            return
+        if version != 1:
+            raise ValueError('unknown stereo DLO model version')
         self.fine = _block(4, 12)
         self.half_res = _block(12, 16, 2)
         self.quarter_res = _block(16, 24, 2)
@@ -68,6 +103,42 @@ class StereoDLOFixtureNet(nn.Module):
         self.decode_half = _block(40, 16)
         self.decode_fine = _block(28, 12)
         self.head = nn.Conv2d(12, 10, 1)
+
+    def _setup_native(self):
+        self.half_res = nn.Sequential(
+            nn.Conv2d(4, 32, 5, stride=2, padding=2, bias=False),
+            nn.GroupNorm(4, 32),
+            nn.SiLU(),
+            _separable(32, 32),
+        )
+        self.quarter_res = nn.Sequential(_separable(32, 48, 2), _block(48, 48))
+        self.eighth_res = nn.Sequential(_separable(48, 96, 2), _block(96, 96), _block(96, 96))
+        if self.fuse_epipolar:
+            self.quarter_stereo = _EpipolarFusion(48, 16)
+            self.eighth_stereo = _EpipolarFusion(96, 8)
+        self.decode_quarter = nn.Sequential(_separable(144, 48), _separable(48, 48))
+        self.decode_half = nn.Sequential(_separable(80, 32), _separable(32, 32))
+        self.head = nn.Conv2d(32, 10, 1)
+
+    def _native_output(self, paired, size, coarse):
+        half_logits = self.head(paired)
+        half_landmarks = half_logits.unflatten(0, (-1, 2))[:, :, 4:9]
+        xy, confidence = _local_soft_argmax(half_landmarks, scale=2.)
+        predictions = F.interpolate(half_logits, size=size, mode='bilinear', align_corners=False)
+        predictions = predictions.unflatten(0, (-1, 2))
+        if coarse:
+            disp_4, disp_8 = [
+                scale * F.interpolate(value.flatten(0, 1), size=size, mode='bilinear', align_corners=False)
+                for scale, value in zip((4, 8), coarse, strict=True)
+            ]
+            disparity = .75 * disp_4 + .25 * disp_8
+            disparity = (disparity.unflatten(0, (-1, 2))[:, :, 0]
+                         + 12. * predictions[:, :, 9].tanh()).clamp(.05, 76.)
+        else:
+            disparity = 76. * predictions[:, :, 9].sigmoid()
+        return dict(wire=predictions[:, :, 0], reliability=predictions[:, :, 1],
+                    tangent=predictions[:, :, 2:4], landmarks=predictions[:, :, 4:9], disparity=disparity,
+                    landmark_xy=xy, landmark_confidence=confidence)
 
     @staticmethod
     def _join(low, skip):
@@ -83,7 +154,8 @@ class StereoDLOFixtureNet(nn.Module):
         x = rgb.flatten(0, 1)
         intensity = x.mean(1, keepdim=True)
         highpass = intensity - F.avg_pool2d(intensity, 7, stride=1, padding=3, count_include_pad=False)
-        fine = self.fine(torch.cat((2. * x - 1., (12. * highpass).clamp(-2., 2.)), dim=1))
+        features = torch.cat((2. * x - 1., (12. * highpass).clamp(-2., 2.)), dim=1)
+        fine = self.fine(features) if self.version == 1 else features
         half = self.half_res(fine)
         quarter = self.quarter_res(half)
         if self.fuse_epipolar:
@@ -95,6 +167,9 @@ class StereoDLOFixtureNet(nn.Module):
             eighth = eighth.flatten(0, 1)
         decoded = self.decode_quarter(self._join(eighth, quarter))
         decoded = self.decode_half(self._join(decoded, half))
+        if self.version == 2:
+            coarse = (disparity4, disparity8) if self.fuse_epipolar else ()
+            return self._native_output(decoded, (h, w), coarse)
         decoded = self.decode_fine(self._join(decoded, fine))
         prediction = self.head(decoded).unflatten(0, (b, 2))
         disparity = 32. * prediction[:, :, 9].sigmoid()
@@ -139,6 +214,13 @@ def stereo_dlo_loss(prediction, targets):
         + .50 * _balanced_binary(prediction['landmarks'], landmarks)
         + .25 * spatial_loss
     )
+    if 'landmark_xy' in prediction and 'landmark_xy' in targets:
+        delta = prediction['landmark_xy'] - targets['landmark_xy'].to(prediction['landmark_xy'])
+        # Landmark classification handles a displaced mode. The subpixel head refines
+        # a located one without pulling mass towards an unrelated mode in the image.
+        refine = (target_mass > 0.) & (delta.detach().abs().amax(-1) <= 6.)
+        position = F.smooth_l1_loss(delta, torch.zeros_like(delta), reduction='none', beta=.5).sum(-1)
+        loss = loss + .20 * (refine * position).sum() / refine.sum().clamp_min(1)
     if 'disparity' in targets:
         truth = targets['disparity'].to(prediction['disparity'])
         support = targets.get('disparity_valid', tangent_support).to(truth)

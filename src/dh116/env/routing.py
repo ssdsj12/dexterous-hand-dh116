@@ -488,6 +488,67 @@ class RoutingRealisticClip:
         return report
 
 
+def author_routing_stereo_dataset_visuals(stage, env_prefixes, origins, scope, profile, seed):
+    """Change visible appearance for supervised native RGB capture without altering physics."""
+    from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdShade
+
+    rng = np.random.default_rng(seed)
+    base = f'{scope}/DatasetAppearance'
+    UsdGeom.Scope.Define(stage, base)
+
+    def surface(name, rgb, roughness):
+        material = UsdShade.Material.Define(stage, f'{base}/{name}')
+        shader = UsdShade.Shader.Define(stage, f'{base}/{name}/Surface')
+        shader.CreateIdAttr('UsdPreviewSurface')
+        shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*map(float, rgb)))
+        shader.CreateInput('roughness', Sdf.ValueTypeNames.Float).Set(roughness)
+        shader.CreateOutput('surface', Sdf.ValueTypeNames.Token)
+        material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
+        return material
+
+    def bind(prim, material):
+        api = UsdShade.MaterialBindingAPI.Apply(prim)
+        for purpose in (UsdShade.Tokens.full, UsdShade.Tokens.preview):
+            api.Bind(material, bindingStrength=UsdShade.Tokens.strongerThanDescendants, materialPurpose=purpose)
+
+    if profile == 'orange':
+        cable = np.array([.58, .154, .021]) * rng.uniform(.85, 1.2)
+        bench = np.array([.13, .16, .19]) * rng.uniform(.8, 1.2)
+    elif profile == 'black_on_dark':
+        bench = np.array([.032, .034, .036]) * rng.uniform(.85, 1.16)
+        cable = bench * rng.uniform(.68, .96)
+    else:
+        palette = np.array([[.055, .073, .102], [.19, .23, .26], [.34, .29, .19], [.48, .24, .08]])
+        cable = palette[int(rng.integers(len(palette)))] * rng.uniform(.80, 1.2)
+        bench = np.array([.075, .084, .092]) * rng.uniform(.65, 1.45)
+
+    table_material = surface('MatteTable', bench, .84)
+    fixture_material = surface('NeutralFixture', [.22, .235, .248], .48)
+    props = [surface(f'Prop{i}', rng.uniform(.055, .35, 3), .84) for i in range(6)] if profile == 'unseen_background' else ()
+    for lane, (prefix, origin) in enumerate(zip(env_prefixes, origins, strict=True)):
+        for suffix, material in (('Table', table_material), ('RoutingFixtures', fixture_material)):
+            prim = stage.GetPrimAtPath(f'{prefix}/{suffix}')
+            if prim:
+                bind(prim, material)
+        for i in range(12 if props else 0):
+            # Place props beyond the working table on the rear and lateral sides of the camera view.
+            offset = np.array([rng.uniform(-.32, .08), rng.uniform(-.9, .9), rng.uniform(.08, .55)])
+            prop = UsdGeom.Cube.Define(stage, f'{base}/Lane{lane}Prop{i}')
+            prop.CreateSizeAttr(1.)
+            prop.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + offset)))
+            prop.AddScaleOp().Set(Gf.Vec3d(*rng.uniform([.03, .035, .06], [.14, .16, .29])))
+            bind(prop.GetPrim(), props[i % len(props)])
+    key = UsdLux.DistantLight.Define(stage, f'{base}/AngledKey')
+    light_rotation = rng.uniform([-53., -25., -35.], [-12., 25., 35.])
+    key.AddRotateXYZOp().Set(Gf.Vec3f(*light_rotation))
+    intensity = float(rng.uniform(650., 1600.))
+    key.CreateIntensityAttr(intensity)
+    key.CreateAngleAttr(float(rng.uniform(2., 12.)))
+    return {'cable_rgb': cable.tolist(), 'bench_rgb': bench.tolist(), 'key_intensity': intensity,
+            'key_rotation_xyz_deg': light_rotation.tolist(), 'background_props_per_lane': 12 if props else 0,
+            'colored_markers': False, 'seed': seed}
+
+
 def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBoardSpec, scope):
     """Decorate the first lane for the hero camera with USD render-purpose opinions."""
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt

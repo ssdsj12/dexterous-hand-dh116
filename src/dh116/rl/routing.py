@@ -3965,6 +3965,10 @@ class _RoutingStereo:
         self.compact = args.micro_angle_profile == 'compact_v3' or board.name == 'one_peg_one_bore_compact'
         self.render_preview = None
         self.realistic_clip = None
+        self.dataset_profile = getattr(args, 'stereo_dlo_collect', None)
+        self.dataset_size = 0
+        self.dataset_stages = {}
+        self.dataset_journal = None
         checkpoint = getattr(args, 'stereo_dlo_checkpoint', None)
         markerless_model = None
         if checkpoint is not None:
@@ -3993,7 +3997,8 @@ class _RoutingStereo:
         self.grid_counts = {'fitted': 0, 'correct': 0}
         self.output_dir = output
         self.per_frame_path = output / 'stereo_frames.jsonl'
-        self.audit_file = None if self.hero else cleanup.enter_context(self.per_frame_path.open('x', encoding='utf-8'))
+        self.audit_file = (None if self.hero or self.dataset_profile else
+                           cleanup.enter_context(self.per_frame_path.open('x', encoding='utf-8')))
         self.path = '/World/DH116RoutingVisuals'
         stage = sim.stage
         UsdGeom.Scope.Define(stage, self.path)
@@ -4023,6 +4028,13 @@ class _RoutingStereo:
                     output, start_s=record_range[0], duration_s=record_range[1], control_dt_s=DT_CTRL,
                 )
                 cleanup.callback(self.realistic_clip.finish, publish=False)
+        elif self.dataset_profile:
+            from dh116.env.routing import author_routing_stereo_dataset_visuals
+
+            self.dataset_visuals = author_routing_stereo_dataset_visuals(
+                stage, env_prefixes, origins, self.path, self.dataset_profile, args.seed,
+            )
+            self.material = material('DatasetCable', self.dataset_visuals['cable_rgb'], emission=0.)
         elif markerless_model is not None:
             self.material = material('MatteCable', (0.055, 0.053, 0.051), emission=0.)
         else:
@@ -4055,6 +4067,14 @@ class _RoutingStereo:
             eye, target = (1.60, -1.19, 1.15), (0.49, 0.12, 0.44)
             horizontal_fov = math.degrees(2. * math.atan(36. / (2. * 42.)))
             width, height = 1600, 1000
+        elif self.dataset_profile:
+            rng = np.random.default_rng(args.seed)
+            offset = rng.uniform([-.055, -.095, -.055], [.055, .095, .055])
+            if self.dataset_profile == 'compact_markerless':
+                offset[0] -= .08
+            eye, target = np.array([1.27, -.46, 1.20]) + offset, (.51, .04, .48)
+            horizontal_fov = 86.
+            width, height = 320, 240
         else:
             eye, target = (1.27, -0.46, 1.20), (0.51, 0.04, 0.48)
             horizontal_fov = 86.0
@@ -4067,11 +4087,38 @@ class _RoutingStereo:
         self.capture_pair = TiledStereoCapture.from_native(
             sim, origins, cal, lambda: self.rows,
             width=width, height=height, horizontal_fov_degrees=horizontal_fov,
-            initial_reset_clock=True,
+            initial_reset_clock=True, include_depth=getattr(args, 'stereo_dlo_depth', False),
         )
         cleanup.callback(self.capture_pair.close)
         self.calibration = self.capture_pair.calibration
         if self.hero:
+            return
+        if self.dataset_profile:
+            self.dataset_path = output / 'stereo_dataset'
+            self.dataset_path.mkdir()
+            self.dataset_journal = cleanup.enter_context(
+                (self.dataset_path / 'frames.jsonl').open('x', encoding='utf-8'))
+            self.dataset_manifest = {
+                'schema': 'dh116-native-routing-stereo-v1',
+                'backend': 'native_tiled_reader',
+                'source_scope': 'native_tiled_reader',
+                'profile': self.dataset_profile,
+                'run_uuid': run_uuid,
+                'board': board.name,
+                'seed': args.seed,
+                'split': args.stereo_dlo_split,
+                'cadence_windows': args.stereo_dlo_stride,
+                'visual_recipe': self.dataset_visuals,
+                'depth_semantics': ('distance to optical image plane in metres, same verified render clock as RGB'
+                                    if args.stereo_dlo_depth else None),
+                'source_attempt_sha256': file_sha256(output.parent / 'attempt.json'),
+                'calibration': self.calibration.to_dict(),
+                'calibration_sha256': self.calibration.sha256,
+                'landmarks': ['wire_tip', 'peg_base', 'peg_tip', 'bore_entry', 'bore_exit'],
+                'frame_coordinates': 'lane-local world; native pinhole optical x-right y-down z-forward',
+                'pixel_coordinates': 'continuous image coordinates; pixel centers at (col+.5,row+.5)',
+            }
+            write_new(self.dataset_path / 'capture.json', self.dataset_manifest)
             return
         # The board installation datum bounds marker search, while stereo determines the pose.
         grid_z = 0.575 if board.name == 'one_peg_one_bore' else 0.580
@@ -4133,6 +4180,9 @@ class _RoutingStereo:
         if packet['source_scope'] != 'native_tiled_reader':
             raise RuntimeError('routing stereo requires a native RGB source')
         timings = packet['render_timing']
+        if self.dataset_profile:
+            self._record_dataset(packet, trial, window, nodes_world, experts)
+            return None
         if self.hero:
             recording = self.wants_recording_frame(trial, window)
             if recording or self.render_preview is None:
@@ -4296,10 +4346,62 @@ class _RoutingStereo:
             and (bore.grid_cell is not None or bore.axial_thickness_m is not None)
         }
 
+    def _record_dataset(self, packet, trial, window, nodes_world, experts):
+        rgb = np.stack([packet[f'{side}_rgb'].mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
+                        for side in ('left', 'right')], axis=1)
+        intrinsics = np.stack([np.asarray(packet[f'K_{side}'].cpu()) for side in ('left', 'right')], axis=1)
+        transforms = np.stack([np.asarray(packet[f'T_world_{side}'].cpu()) for side in ('left', 'right')], axis=1).copy()
+        transforms[:, :, :3, 3] -= np.asarray(self.origins)[:, None, :]
+        depth = (np.stack([packet[f'{side}_depth_m'].cpu().numpy() for side in ('left', 'right')], axis=1)
+                 if 'left_depth_m' in packet else None)
+        peg, bore = self.board.pegs[0], self.board.bores[0].bore
+        peg_base = np.asarray(peg.center_m) - np.array([peg.half_length_m, 0., 0.])
+        peg_tip = np.asarray(peg.center_m) + np.array([peg.half_length_m, 0., 0.])
+        bore_delta = bore.axial_thickness_m * .5 * bore.frame[:, 1]
+        for lane, expert in enumerate(experts):
+            if expert.done:
+                continue
+            wire = nodes_world[lane] - self.origins[lane]
+            landmarks = np.stack((wire[-1], peg_base, peg_tip,
+                                  np.asarray(bore.center_m) - bore_delta, np.asarray(bore.center_m) + bore_delta))
+            name = f'view_{self.dataset_size:08d}.npz'
+            path = self.dataset_path / name
+            with path.open('xb') as stream:
+                np.savez(stream, rgb=rgb[lane], wire_world=wire, landmarks_world=landmarks,
+                         K=intrinsics[lane], T_world_optical=transforms[lane],
+                         radius_m=np.float64(self.args.wire_radius_m),
+                         **({'depth_m': depth[lane]} if depth is not None else {}))
+            identity = self.rows[lane]
+            timing = packet['render_timing']
+            row = {
+                'file': name, 'sha256': file_sha256(path), 'trial': trial, 'lane': lane,
+                'window': window, 'stage': expert.stage, 'trajectory_group': identity['episode_uid'],
+                'state_sha256': identity['state_sha256'], 'sdk_step': identity['sdk_step'],
+                'render_frame': timing['capture_id'], 'physical_time_s': timing['physical_timestamp_s'],
+            }
+            self.dataset_journal.write(json.dumps(row, allow_nan=False, sort_keys=True) + '\n')
+            self.dataset_journal.flush()
+            self.dataset_size += 1
+            self.dataset_stages[expert.stage] = self.dataset_stages.get(expert.stage, 0) + 1
+
+    def wants_dataset_frame(self, window, experts):
+        return self.dataset_profile and any(not expert.done for expert in experts) and (
+            window % self.args.stereo_dlo_stride == 0
+            or (window == 0)
+        )
+
     def wants_recording_frame(self, trial, window):
         return self.realistic_clip is not None and self.realistic_clip.wants_frame(trial, window)
 
     def summary(self):
+        if self.dataset_profile:
+            manifest = {
+                **self.dataset_manifest, 'frames': self.dataset_size, 'stage_counts': self.dataset_stages,
+                'frames_sha256': file_sha256(self.dataset_path / 'frames.jsonl'),
+            }
+            write_new(self.dataset_path / 'manifest.json', manifest)
+            return {'mode': 'native_stereo_dataset', 'frames': self.dataset_size,
+                    'manifest_sha256': file_sha256(self.dataset_path / 'manifest.json')}
         if self.hero:
             if self.realistic_clip is not None:
                 self.render_preview['recording'] = self.realistic_clip.finish()
@@ -4717,7 +4819,7 @@ def _exercise_routing_native(
         from dh116.rl.routing_skills import (
             GUIDED_BORE_MARGIN_M, GUIDED_EXECUTION_WINDOWS, GUIDED_HANDOFF_RESERVE_M, LOCAL_RESIDUAL_LAYOUT,
             GuidedRoutingHorizon, RoutingRecoveryGate, apply_routing_residual, augment_routing_stereo, choose_diffusion,
-            encode_routing_residual, fixture_to_world_action, load_routing_skill, resolve_guided_action, skill_condition,
+            encode_routing_residual, fixture_to_world_action, load_routing_skill, resolve_guided_action, guided_shield_primitives, skill_condition,
             world_to_fixture_action, world_to_fixture_frame,
         )
         if use_skill:
@@ -4777,6 +4879,7 @@ def _exercise_routing_native(
     skill_sensor_times = []
     skill_stage_counts = {}
     guided_rejection_counts = {}
+    guided_authority_latency_ms = []
     prepared_guided_keys = set()
     skill_noise_cpu_rng = None
     if use_skill and args.skill_perturbation == 'noisy' and policy_mode != 'stereo':
@@ -4935,7 +5038,9 @@ def _exercise_routing_native(
         recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
         guided_horizons = [GuidedRoutingHorizon() for _ in range(num_envs)] if guided_diffusion else []
         guided_lane_counts = [dict(authority_windows=0, learner_applied_windows=0, retained_windows=0,
+                                   shield_recenter_windows=0, shield_retreat_windows=0,
                                    shield_hold_windows=0, shield_stop_windows=0, handoff_brake_windows=0,
+                                   shield_physical_rejections={},
                                    expert_fallback_windows=0)
                               for _ in range(num_envs)] if guided_diffusion else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
@@ -4970,8 +5075,11 @@ def _exercise_routing_native(
             visual_samples = None
             skill_windows = any(not lane.done and lane.stage in skill_stages for lane in experts)
             if stereo is not None and (
-                args.perception_mode != 'ground_truth' or win_idx == 0 or skill_windows
-                or stereo.wants_recording_frame(trial_idx, win_idx)
+                stereo.wants_dataset_frame(win_idx, experts)
+                or (not stereo.dataset_profile and (
+                    args.perception_mode != 'ground_truth' or win_idx == 0 or skill_windows
+                    or stereo.wants_recording_frame(trial_idx, win_idx)
+                ))
             ):
                 sensor_started = perf_counter()
                 visual_samples = stereo.capture(trial_idx, win_idx, runtime, nodes_w_np, link_wxyz_np, experts)
@@ -5255,6 +5363,7 @@ def _exercise_routing_native(
                         stage_counts = skill_stage_counts.setdefault(data_stage, {})
                         authority = guided_diffusion and (data_stage != 'thread_send' or expert.send_staged)
                         if authority:
+                            live_grip = actions_24d[i, :12].copy()
                             expert.guided_owned_stage = data_stage
                             # The native finger servo keeps the grasp. The planner owns wrist motion.
                             nominal[12:] = 0.
@@ -5311,7 +5420,9 @@ def _exercise_routing_native(
                                 reason = rejected or 'perturbation_clipped'
                         elif horizon is not None and horizon.ready(win_idx, stage_key):
                             retained = True
-                            candidate, reason = horizon.take(win_idx, stage_key, nominal, axis, nodes_env_i, guard)
+                            candidate, reason = horizon.take(
+                                win_idx, stage_key, nominal, axis, nodes_env_i, guard, keep_left_lift=compact,
+                            )
                         elif use_skill:
                             if policy_mode == 'stereo' and obs is None:
                                 reason = 'invalid_visual_observation'
@@ -5443,17 +5554,29 @@ def _exercise_routing_native(
                         if authority and reason != 'applied':
                             rejected = reason
                             guided_rejection_counts[rejected] = guided_rejection_counts.get(rejected, 0) + 1
-                            coast = nodes_env_i + DT_CTRL * nodes_vel[i]
                             _hold_measured_wrists(
                                 cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
                                 expert.anchor_rot, wrist_rotations,
                             )
-                            actions_24d[i], reason = resolve_guided_action(
-                                candidate, nominal, reason, np.stack((nodes_env_i, coast)),
-                                partial(guard, bore_margin_m=0.),
+                            primitives = guided_shield_primitives(
+                                live_grip, nodes_env_i, nodes_vel[i], sensor_rest_s,
+                                left_grasp_s=expert.ledger.left_station_m,
+                                right_grasp_s=(None if rejected in ('contact_or_stage', 'invalid_visual_fixture')
+                                               else expert.ledger.right_station_m),
+                                bore_center=bore.center_m, bore_axis=axis,
+                                wrist_step_m=DT_CTRL * wrist_rate,
                             )
+                            actions_24d[i], reason, physical_rejections = resolve_guided_action(
+                                primitives, partial(guard, bore_margin_m=0.),
+                            )
+                            counts = guided_lane_counts[i]['shield_physical_rejections']
+                            for primitive, cause in physical_rejections.items():
+                                by_cause = counts.setdefault(primitive, {})
+                                by_cause[cause] = by_cause.get(cause, 0) + 1
                             if reason == 'guided_shield_stop':
-                                expert.failure_reason = 'guided_brake_uncertified:' + rejected
+                                expert.failure_reason = 'guided_shield_uncertified:' + physical_rejections[
+                                    'guided_shield_hold'
+                                ]
                                 expert.done = True
                             elapsed = (perf_counter() - started) * 1000.
                         if horizon is not None:
@@ -5462,10 +5585,13 @@ def _exercise_routing_native(
                             elif continuation is not None:
                                 horizon.start(win_idx, stage_key, continuation)
                             if authority:
+                                guided_authority_latency_ms.append(elapsed)
                                 counts = guided_lane_counts[i]
                                 counts['authority_windows'] += 1
                                 counts['learner_applied_windows'] += int(reason == 'applied')
                                 counts['retained_windows'] += int(retained and reason == 'applied')
+                                counts['shield_recenter_windows'] += int(reason == 'guided_shield_recenter')
+                                counts['shield_retreat_windows'] += int(reason == 'guided_shield_retreat')
                                 counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
                                 counts['shield_stop_windows'] += int(reason == 'guided_shield_stop')
                         skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
@@ -5882,12 +6008,17 @@ def _exercise_routing_native(
                 'guided_execution_windows': GUIDED_EXECUTION_WINDOWS,
                 'compares_expert_score': False,
                 'guided_rejections': guided_rejection_counts,
+                'authority_decision_ms': RoutingPolicyMetrics._percentiles(guided_authority_latency_ms),
                 'handoff_brake_windows': sum(lane['guided_control']['handoff_brake_windows']
                                              for lane in all_trial_summaries),
                 'shield_stop_windows': sum(lane['guided_control']['shield_stop_windows'] for lane in all_trial_summaries),
                 'learner_applied_windows': sum(lane['guided_control']['learner_applied_windows']
                                                for lane in all_trial_summaries),
                 'retained_windows': sum(lane['guided_control']['retained_windows'] for lane in all_trial_summaries),
+                'shield_recenter_windows': sum(lane['guided_control']['shield_recenter_windows']
+                                               for lane in all_trial_summaries),
+                'shield_retreat_windows': sum(lane['guided_control']['shield_retreat_windows']
+                                              for lane in all_trial_summaries),
                 'shield_hold_windows': sum(lane['guided_control']['shield_hold_windows'] for lane in all_trial_summaries),
                 'expert_fallback_windows': sum(lane['guided_control']['expert_fallback_windows']
                                                for lane in all_trial_summaries),
@@ -5982,7 +6113,7 @@ def _requested_routing_board(args):
 
 def _needs_routing_stereo(args):
     return (args.perception_mode != 'ground_truth' or args.routing_policy == 'stereo'
-            or args.collect_stereo_skills)
+            or args.collect_stereo_skills or getattr(args, 'stereo_dlo_collect', None) is not None)
 
 
 def _needs_routing_cameras(args):
@@ -6100,6 +6231,13 @@ def run_routing_main(argv=None) -> int:
         default='ground_truth',
         help='In stereo_closed_loop, simulation truth is the logged fallback for unusable RGB estimates.',
     )
+    parser.add_argument('--stereo-dlo-collect',
+                        choices=('orange', 'black_on_dark', 'unseen_background', 'compact_markerless'),
+                        help='Collect calibrated markerless RGB and measured 3D labels from native routing.')
+    parser.add_argument('--stereo-dlo-depth', action='store_true',
+                        help='Save depth to the image plane in the same native RGB render.')
+    parser.add_argument('--stereo-dlo-split', choices=('train', 'val', 'test'), default='train')
+    parser.add_argument('--stereo-dlo-stride', type=int, default=12, help='Control windows between native RGB captures.')
     parser.add_argument('--stereo-dlo-checkpoint', type=Path,
                         help='Use markerless calibrated stereo with this StereoDLOFixtureNet checkpoint.')
     parser.add_argument('--segment-contact-manifest', type=Path, help='SHA-bound segment contact solver for bore_0')
@@ -6120,6 +6258,14 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--routing-checkpoint', type=Path, help='Offline Cosserat-FGN variant checkpoint')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.stereo_dlo_depth and not args.stereo_dlo_collect:
+        parser.error('--stereo-dlo-depth requires --stereo-dlo-collect')
+    if args.stereo_dlo_collect and (
+        args.stereo_dlo_stride < 1 or args.routing_policy != 'expert' or args.render_profile != 'default'
+        or args.perception_mode != 'ground_truth' or args.stereo_dlo_checkpoint or args.collect_stereo_skills
+        or args.board not in ('one_peg_one_bore', 'one_peg_one_bore_compact') or args.micro_seed is not None
+    ):
+        parser.error('native stereo dataset collection requires a supported nominal board and the default expert acquisition mode')
     if args.gpu_min_free_mib is not None and (args.gpu not in (0, 2) or args.gpu_min_free_mib < 8192):
         parser.error('capacity admission requires physical GPU 0 or 2 and at least 8192 free MiB')
     learned_policies = ('data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES)
@@ -6255,6 +6401,9 @@ def run_routing_main(argv=None) -> int:
         'fgn_observation_noise': args.fgn_observation_noise,
         'skill_disturbance_mm': args.skill_disturbance_mm,
         'collect_stereo_skills': args.collect_stereo_skills,
+        **({'stereo_dlo_collect': args.stereo_dlo_collect, 'stereo_dlo_split': args.stereo_dlo_split,
+            'stereo_dlo_stride': args.stereo_dlo_stride, 'stereo_dlo_depth': args.stereo_dlo_depth}
+           if args.stereo_dlo_collect else {}),
         'skill_takeover': args.skill_takeover,
         'skill_perturbation': args.skill_perturbation,
         'max_windows': args.max_windows,

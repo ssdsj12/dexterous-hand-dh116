@@ -69,6 +69,26 @@ def test_both_fixed_cameras_share_one_render_keep_raw_clock_and_own_images():
     cap.close()
     assert reader.closes == 1 and cap.sim is None and (cap.snapshot is None)
 
+def test_opt_in_image_depth_uses_the_rgb_pair_render_and_owns_the_samples():
+    capture, _, reader, _, _ = harness()
+    source = reader.read_pair
+    depth = torch.full((1, 24, 32), 0.9)
+
+    def pair_with_depth():
+        pair = source()
+        for row in pair.values():
+            row['depth_m'] = depth
+        return pair
+
+    reader.include_depth = True
+    reader.read_pair = pair_with_depth
+    captured = capture.capture()
+    assert captured['render_timing']['raw_left_clock'] == captured['render_timing']['raw_right_clock']
+    depth.fill_(1.5)
+    torch.testing.assert_close(captured['left_depth_m'], torch.full_like(depth, 0.9))
+    torch.testing.assert_close(captured['right_depth_m'], torch.full_like(depth, 0.9))
+
+
 @pytest.mark.parametrize('fault', ['clock', 'right_pose', 'physical', 'depth'])
 def test_fixed_capture_rejects_bad_pair_without_committing_identity(fault):
     (cap, sim, reader, state, setting) = harness()
