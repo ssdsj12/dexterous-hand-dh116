@@ -1,5 +1,12 @@
 # Changelog
 
+## R28 native-resolution markerless stereo V5
+
+- Use calibrated full-resolution silhouette correspondences and paired landmark epipolar rows.
+- Supervise the physical bore center directly and track fixture estimates causally.
+- Preserve all R27 controller sources and re-evaluate the exact 876-frame holdout.
+- Record complete RGB-to-3D results and 497 passing CPU and CUDA tests.
+
 ## R27 tabletop working span and markerless stereo V4
 
 - Qualify tabletop pull by material-station clearance and measured working-segment table load at the SDK cadence.

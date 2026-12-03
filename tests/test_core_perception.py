@@ -1225,3 +1225,174 @@ def test_markerless_bore_refines_both_landmarks_with_one_supported_stereo_shift(
     np.testing.assert_array_equal(
         _dlo_refine_bore_pair(left, predicted_right, (left_rgb, flat), (8., 26.)), predicted_right,
     )
+
+
+def test_markerless_native_wire_uses_only_reciprocal_bilateral_geometry():
+    import numpy as np
+    from dh116.physics.routing_perception import estimate_markerless_rectified
+
+    height, width = 72, 96
+    k = [[100., 0., 48.], [0., 100., 36.], [0., 0., 1.]]
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .08
+    native = StereoCalibration(k, k, left, right, width, height, .08)
+    y, x = np.mgrid[:height, :width].astype(float) + .5
+    logits = []
+    for eye in (0, 1):
+        column = x + eye * 10.
+        ribbon = (abs(y - (16. + .5 * column)) < 1.4) & (column >= 17.) & (column <= 83.)
+        logits.append(np.where(ribbon, 8., -8.))
+    logits = np.asarray(logits, dtype=np.float32)
+    # The supplied keypoint is on the opposite end of the rigidly oriented cable.
+    uv = np.zeros((2, 5, 2), dtype=float)
+    uv[0, 0] = [18., 25.]
+    uv[1, 0] = [8., 25.]
+    confidence = np.zeros((2, 5), dtype=float)
+    confidence[:, 0] = .99
+    prediction = dict(wire=logits, reliability=logits, landmark_xy=uv, landmark_confidence=confidence)
+    images = np.asarray(logits > 0., dtype=np.float32) * .5 + .2
+    estimate = estimate_markerless_rectified(native, prediction, native_calibration=native,
+                                             images_gray=images)
+    assert estimate.wire.valid
+    assert len(estimate.wire.points_m) >= 12
+    np.testing.assert_allclose(estimate.wire.points_m[:, 2], .8, atol=.008)
+    assert estimate.wire.tip_m is None or estimate.wire.tip_m[1] > .12
+    prediction["wire"] = logits.copy()
+    prediction["wire"][1] = -8.
+    invalid = estimate_markerless_rectified(native, prediction, native_calibration=native,
+                                            images_gray=images)
+    assert not invalid.wire.valid
+
+
+def test_markerless_native_horizontal_wire_requires_reciprocal_texture():
+    import numpy as np
+    from dh116.physics.routing_perception import estimate_markerless_rectified
+
+    height, width = 72, 120
+    k = [[100., 0., 60.], [0., 100., 36.], [0., 0., 1.]]
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .08
+    calibration = StereoCalibration(k, k, left, right, width, height, .08)
+    y, x = np.mgrid[:height, :width].astype(float) + .5
+    left_mask = (np.abs(y - 35.5) < 1.7) & (x >= 23.) & (x <= 96.)
+    rng = np.random.default_rng(28)
+    texture = np.broadcast_to(rng.uniform(.25, .85, width), (height, width))
+    left_gray = np.where(left_mask, texture, .15)
+    masks = np.stack((left_mask, np.roll(left_mask, -10, axis=1)))
+    gray = np.stack((left_gray, np.roll(left_gray, -10, axis=1))).astype(np.float32)
+    logits = np.where(masks, 8., -8.)
+    prediction = dict(wire=logits, reliability=logits, landmark_xy=np.zeros((2, 5, 2)),
+                      landmark_confidence=np.zeros((2, 5)))
+    estimate = estimate_markerless_rectified(calibration, prediction, native_calibration=calibration,
+                                             images_gray=gray)
+    assert estimate.wire.valid
+    assert len(estimate.wire.points_m) >= 12
+    np.testing.assert_allclose(estimate.wire.points_m[:, 2], .8, atol=.015)
+    invalid = estimate_markerless_rectified(calibration, prediction, native_calibration=calibration,
+                                            images_gray=np.zeros_like(gray))
+    assert not invalid.wire.valid
+
+
+def test_routing_reciprocal_row_crossings_filter_separated_candidates():
+    import numpy as np
+    from dh116.physics.routing_perception import _WireTrace, _unique_crossings
+
+    main = _WireTrace(np.array([[12., 22.], [16., 24.], [20., 26.]]), False, False)
+    near = _WireTrace(main.points_px + [.5, 0.], False, False)
+    far = _WireTrace(main.points_px + [3., 0.], False, False)
+    query = np.array([[31., 22., .5], [32., 24., .5], [32., 26., .5], [32., 22., -.5]])
+    valid = _unique_crossings(query, [main, near], 1, (7., 20.))
+    np.testing.assert_allclose(valid[:2], [[12.25, 2.], [16.25, 2.]])
+    assert np.isnan(valid[2:]).all()
+    assert np.isnan(_unique_crossings(query, [main, far], 1, (7., 20.))).all()
+
+def test_v5_joint_landmarks_find_shared_row_and_keep_signed_disparity():
+    import torch
+
+    from dh116.physics.routing_perception import _dlo_joint_epipolar_landmark_peaks
+
+    logits = torch.full((1, 2, 5, 18, 36), -7.)
+    support = torch.ones((1, 2, 18, 36), dtype=torch.bool)
+    logits[0, 0, 3, 5, 18] = 8.
+    logits[0, 1, 3, 12, 24] = 8.
+    logits[0, 0, 3, 9, 23] = 5.
+    logits[0, 1, 3, 9, 18] = 5.
+    logits[0, 1, 3, 9, 26] = 6.   # A stronger right response has negative disparity.
+    xy, confidence = _dlo_joint_epipolar_landmark_peaks(logits, support, (3., 7.))
+    torch.testing.assert_close(xy[0, :, 3], torch.tensor([[23.5, 9.5], [18.5, 9.5]]))
+    assert torch.count_nonzero(confidence) == 2
+    assert (confidence[0, :, 3] > .95).all()
+
+
+def test_v5_center_only_bore_latch_is_causal_and_not_a_pose_measurement():
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        BoreFitPrior, RoutingStereoTemporalFilter, _dlo_v5_bore_center,
+    )
+
+    prior = BoreFitPrior('bore_0', (.35, .2, .8), measure_thickness=True)
+    temporal = RoutingStereoTemporalFilter((prior,), markerless_fixture_consensus=True)
+    temporal.bore_locks = {}
+    temporal.bore_samples = {}
+    from collections import Counter
+
+    temporal.bore_conflicts = Counter()
+    xyz = np.array([.35, .2, .8])
+    positions = [xyz + [0, delta, 0] for delta in (0., .002, -.002, .001, -.001)]
+    for index, value in enumerate(positions):
+        observed = _dlo_v5_bore_center((value, .9, .05), prior)
+        estimate = temporal._bore(observed)
+        assert estimate.temporal_samples == (0 if index < 4 else 5)
+    missing = temporal._bore(_dlo_v5_bore_center((None, 0., None), prior))
+    assert missing.valid and missing.validation == 'occluded'
+    np.testing.assert_allclose(missing.center_m, xyz)
+    assert missing.axis_source == 'fixture_orientation_prior'
+    assert missing.grid_cell is None and missing.axial_thickness_m is None
+    inconsistent = _dlo_v5_bore_center((xyz + [.04, 0., 0.], .9, .0), prior)
+    for _ in range(2):
+        assert temporal._bore(inconsistent).valid
+    assert not temporal._bore(inconsistent).valid
+
+
+def test_v5_peg_axis_fit_preserves_bilateral_reprojection():
+    import numpy as np
+
+    from dh116.physics.routing_perception import _RectifiedPair, _dlo_v5_peg_from_pair
+
+    pair = _RectifiedPair(_routing_stereo_calibration())
+    measured = (np.array([.09, .045, .82]), np.array([.191, .047, .813]))
+    points = [(None, 0., None), *((p, .90, .0) for p in measured)]
+    peg = _dlo_v5_peg_from_pair(None, None, pair, None, None, landmarks=points)
+    assert peg.valid
+    np.testing.assert_allclose(peg.axis_xyz, [1., 0., 0.])
+    np.testing.assert_allclose(peg.center_m, [.14, .046, .816], atol=.008)
+
+
+def test_v5_tip_tracking_uses_one_measured_native_cadence():
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    temporal = RoutingStereoTemporalFilter(())
+    base = np.column_stack((np.zeros(6), np.linspace(.0, .12, 6), np.full(6, .8)))
+    axis = np.array([0., 1., 0.])
+
+    def frame(i, visible):
+        points = base + [0., .002 * i, 0.]
+        wire = RoutingWireEstimate(points, np.zeros(len(points), dtype=int), .12,
+            points[-1] if visible else None, axis if visible else None,
+            True, visible, .4, not visible, False, 'test', .4,
+            tip_source='bilateral_learned_landmark', tip_confidence=.99,
+            source='bilateral_markerless_native_epipolar_geometry')
+        return RoutingStereoEstimate(wire, (), 'cal-test')
+
+    for i in range(3):
+        result = temporal.update(frame(i, True), timestamp_s=.2 * i, trial=1)
+        np.testing.assert_allclose(result.wire.tip_m, frame(i, True).wire.tip_m)
+    predicted = temporal.update(frame(3, False), timestamp_s=.6, trial=1).wire
+    assert predicted.tip_valid and predicted.tip_source == 'predicted'
+    assert not temporal.update(frame(4, False), timestamp_s=.8, trial=1).wire.tip_valid
+    assert not temporal.update(frame(4, False), timestamp_s=.0, trial=2).wire.tip_valid
