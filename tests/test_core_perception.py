@@ -1396,3 +1396,137 @@ def test_v5_tip_tracking_uses_one_measured_native_cadence():
     assert predicted.tip_valid and predicted.tip_source == 'predicted'
     assert not temporal.update(frame(4, False), timestamp_s=.8, trial=1).wire.tip_valid
     assert not temporal.update(frame(4, False), timestamp_s=.0, trial=2).wire.tip_valid
+
+
+
+def test_v6_sparse_ridge_keeps_native_subpixel_center_and_workspace():
+    import torch
+
+    from dh116.physics.routing_perception import _dlo_v6_ridges
+
+    height, width = 12, 16
+    rows = torch.arange(height, dtype=torch.float32)[None, None, :, None] + .5
+    center = 4.8
+    logits = (5. - 3. * (rows - center).square()).expand(1, 2, height, width).clone()
+    reliability = torch.full_like(logits, 5.)
+    support = torch.ones((1, 2, height, width), dtype=torch.bool)
+    support[..., :3] = False
+    ridges = _dlo_v6_ridges(logits, reliability, support)
+    assert ridges.shape == (1, 2, width, 2)
+    torch.testing.assert_close(ridges[..., 3:, 0], torch.full((1, 2, width - 3), center), atol=1e-5, rtol=0.)
+    assert not ridges[..., :3, 1].any()
+    assert (ridges[..., 3:, 1] > .9).all()
+
+
+def test_v6_tip_requires_bilateral_support_but_can_bridge_visible_ridge_gap():
+    import numpy as np
+
+    from dh116.physics.routing_perception import _dlo_v6_tip
+
+    ridge_end = np.array([.40, .25, .55])
+    candidate = np.array([.41, .49, .57])
+    tangent = np.array([0., 1., 0.])
+    result, source = _dlo_v6_tip((candidate, .97, .0), True, ridge_end, tangent, tangent)
+    np.testing.assert_array_equal(result[0], candidate)
+    np.testing.assert_array_equal(result[1], tangent)
+    assert source == 'bilateral_supported_tip_landmark'
+
+    assert _dlo_v6_tip((candidate, .97, .0), False, ridge_end, tangent, tangent)[0] is None
+    assert _dlo_v6_tip((candidate, .55, .0), True, ridge_end, tangent, tangent)[0] is None
+    wrong_end = candidate - [0., .45, 0.]
+    assert _dlo_v6_tip((wrong_end, .97, .0), True, ridge_end, tangent, tangent)[0] is None
+
+
+def test_v6_tip_is_not_rejected_as_occluded_silhouette_cap():
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    t = RoutingStereoTemporalFilter(())
+    points = np.array([[.40, .20, .55], [.40, .25, .55]])
+    tip = np.array([.40, .49, .55])
+    wire = RoutingWireEstimate(points, np.zeros(2, dtype=int), .05, tip, np.array([0., 1., 0.]),
+        True, True, .30, True, False, 'observed', .30,
+        tip_source='bilateral_supported_tip_landmark', tip_confidence=.99,
+        source='bilateral_markerless_full_resolution')
+    observed = t.update(RoutingStereoEstimate(wire, (), 'synthetic'), timestamp_s=0., trial=0).wire
+    assert observed.tip_valid
+    np.testing.assert_array_equal(observed.tip_m, tip)
+
+
+
+def test_v6_native_refinement_resolves_known_disparity():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet
+
+    rng = torch.Generator().manual_seed(29)
+    left = torch.randn((2, 1, 40, 48), generator=rng)
+    right = left.roll(-8, dims=-1)
+    descriptors = torch.stack((left, right), dim=1)
+    coarse = torch.tensor([[[27., 20.]], [[22., 20.]]]).expand(2, 5, 2)[None].expand(2, 2, 5, 2)
+    refined, support = StereoDLOFixtureNet._refine_epipolar(descriptors, coarse)
+    disparity = refined[:, 0, :, 0] - refined[:, 1, :, 0]
+    torch.testing.assert_close(disparity, torch.full_like(disparity, 8.), atol=.2, rtol=0.)
+    torch.testing.assert_close(refined[:, 0, :, 1], refined[:, 1, :, 1])
+    assert (support[..., 1] < .1).all()
+
+
+def test_v6_static_fixture_fit_excludes_outlier_without_future_input():
+    import numpy as np
+
+    from dataclasses import replace
+
+    from dh116.physics.routing_perception import (
+        BoreFitPrior, RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+        _dlo_v5_bore_center,
+    )
+
+    p = BoreFitPrior('bore_0', (.35, .2, .8), measure_thickness=True)
+    tracker = RoutingStereoTemporalFilter((p,))
+    xyz = np.array([.35, .2, .8])
+    blank = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None,
+                                False, False, 0., True, False, 'test', 0.)
+
+    def update(frame, center):
+        confidence = .98 if center is not None else 0.
+        measured = _dlo_v5_bore_center((center, confidence, .1), p)
+        measured = replace(measured, source='bilateral_markerless_v6_bore_center')
+        return tracker.update(RoutingStereoEstimate(blank, (measured,), 'static'), timestamp_s=frame / 60.,
+                              trial=0).bores[0]
+
+    for frame, shift in enumerate((.080, -.002, .001, -.001, .002)):
+        estimate = update(frame, xyz + [0, shift, 0])
+        assert estimate.temporal_samples == 0
+    locked = update(5, xyz)
+    assert locked.temporal_samples == 5
+    np.testing.assert_allclose(locked.center_m, xyz, atol=.002)
+    assert locked.axial_thickness_m is None and locked.grid_cell is None
+    assert update(6, None).validation == 'occluded'
+    np.testing.assert_allclose(update(7, xyz + [0, .09, 0]).center_m, xyz, atol=.002)
+
+
+def test_v6_masks_and_runtime_accept_uint8_without_changing_float():
+    import numpy as np
+    import torch
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet
+
+    height, width = 56, 80
+    k = [[75., 0., 40.], [0., 75., 28.], [0., 0., 1.]]
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .08
+    calibration = StereoCalibration(k, k, left, right, width, height, .08)
+    model = StereoDLOFixtureNet(version=6).eval()
+    model.input_shape = (height, width)
+    estimate = RoutedStereoEstimator(calibration, markerless_model=model)
+    rng = torch.Generator().manual_seed(31)
+    view = torch.randint(0, 256, size=(2, 3, height, width), generator=rng, dtype=torch.uint8)
+    other = view.roll(-9, dims=-1)
+    actual = estimate.estimate(view, other)
+    expected = estimate.estimate(view.float().mul_(1. / 255.), other.float().mul_(1. / 255.))
+    assert len(actual) == 2
+    assert [lane.as_dict() for lane in actual] == [lane.as_dict() for lane in expected]
