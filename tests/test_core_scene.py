@@ -551,6 +551,36 @@ def test_compact_fixture_lengths_are_physical_and_old_board_dimensions_stay_fixe
         assert peg.center_m[0] - peg.half_length_m == pytest.approx(bore.board_front_x_m)
 
 
+def test_micro_board_dimension_randomization_preserves_fixture_mounts():
+    import numpy as np
+
+    from dh116.env.routing import random_routing_micro_board
+    from dh116.physics.bore import build_convex_bore_sectors
+
+    dimensions = set()
+    for seed, profile in ((33044, 'tabletop_v2'), (33008, 'compact_v3'), (33010, 'tabletop_v2')):
+        nominal = random_routing_micro_board(seed, fixture_count=2, angle_profile=profile)
+        board = random_routing_micro_board(seed, fixture_count=2, angle_profile=profile, randomize_board_size=True)
+        assert (.84 <= board.board_size_m[1] <= 1.22 and .38 <= board.board_size_m[2] <= .50)
+        assert board.board_size_m[1:] != nominal.board_size_m[1:]
+        assert board.board_center_m == nominal.board_center_m
+        assert board.board_size_m[0] == nominal.board_size_m[0]
+        assert board.pegs == nominal.pegs and board.bores == nominal.bores
+        assert board.to_support_scene_dict()['pegboard']['size_m'] == list(board.board_size_m)
+        dimensions.add(board.board_size_m[1:])
+
+        peg = board.pegs[0]
+        strut = build_convex_bore_sectors(board.bores[0].bore)['strut_world']
+        front = board.board_center_m[0] + .5 * board.board_size_m[0]
+        assert peg.center_m[0] - peg.half_length_m == pytest.approx(front)
+        assert strut['start_m'][0] == pytest.approx(front)
+        center = np.array(board.board_center_m[1:])
+        half_extents = .5 * np.array(board.board_size_m[1:])
+        for mount, radius in ((peg.center_m, peg.radius_m), (strut['start_m'], strut['radius_m'])):
+            assert (np.abs(np.asarray(mount[1:]) - center) + radius < half_extents).all()
+    assert len(dimensions) == 3
+
+
 def test_compact_peg_covers_bore_axis_and_receiver_with_fifteen_mm_margin():
     from dh116.env.routing import preset_routing_boards, random_routing_micro_board
 

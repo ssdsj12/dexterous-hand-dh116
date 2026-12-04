@@ -77,9 +77,28 @@ def guided_hold_action(nominal, axis):
     return hold
 
 
+def _overhang_lift(nodes, material_s, grasp_s, axis, target_offset, bore_center, clearance):
+    """Estimate downward bend relative to the grasp in the bore cross-section."""
+    up = np.array([0., 0., 1.]) - axis[2] * axis
+    vertical = np.linalg.norm(up)
+    if vertical < 1.e-6 or clearance <= 0.:
+        return up, 0.
+    up /= vertical
+    index = np.searchsorted(material_s, grasp_s).clip(1, len(material_s) - 1)
+    start, end = material_s[index - 1:index + 1]
+    fraction = np.clip((grasp_s - start) / max(end - start, 1.e-12), 0., 1.)
+    grasp = nodes[index - 1] + fraction * (nodes[index] - nodes[index - 1])
+    drop = (grasp - bore_center - target_offset) @ up
+    below_center = max(0., -float(target_offset @ up))
+    lift = min(.25 * max(0., drop - .00075), .35 * clearance, below_center + .00035)
+    return up, lift
+
+
 def guided_shield_primitives(
     grip, nodes, velocity, material_s, *, left_grasp_s, right_grasp_s, bore_center, bore_axis,
-    wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, dt_s=1. / 60., compact_rescue_only=False,
+    wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, bore_clearance_m=.003,
+    dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
+    right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -116,14 +135,51 @@ def guided_shield_primitives(
             side_norm = np.linalg.norm(side)
         side_step = (0.0015 / side_norm) * side
         moves = []
-        advance = .30 * wrist_step_m
-        # Once the free tip is clearly beyond the lip, it can bend without
-        # displacing the section that still occupies the throat.
+        pitch = np.zeros(3)
+        pitch_command = np.zeros(3)
+        # Once the free tip is beyond the lip, use the crossing section.
         tip_beyond_exit = tip_axial >= bore_half_thickness_m + .002 and crossings.size > 0
         tip_centered = tip_radial < .002 or tip_beyond_exit
-        if (bore_half_thickness_m > 0. and tip_centered and length < .002 and tangent @ axis > 0.
-                and -bore_half_thickness_m <= tip_axial < bore_half_thickness_m + .030 + GUIDED_HANDOFF_RESERVE_M):
-            moves.append(('guided_shield_progress', advance, recenter))
+        near = -bore_half_thickness_m - .025 <= tip_axial < (
+            bore_half_thickness_m + .030 + GUIDED_HANDOFF_RESERVE_M)
+        if not compact_rescue_only and bore_half_thickness_m > 0. and near and tangent @ axis > 0.:
+            up, sag_lift = _overhang_lift(
+                coast, material_s, right_grasp_s, axis, target_offset, bore_center, bore_clearance_m,
+            )
+            reach = min(1.5 * bore_clearance_m, bore_clearance_m + .0015)
+            sag_feed = sag_lift > .00015 and length <= reach and (tip_radial <= reach or tip_beyond_exit)
+            centered_feed = tip_centered and length < .002 and tip_axial >= -bore_half_thickness_m
+            # Once the sleeve section is clear, an emerging tip can hang
+            # freely. Test forward-only motion before bending that section.
+            sleeve_progress = tip_beyond_exit and stalled_recenter and length < .55 * bore_clearance_m
+            if sleeve_progress:
+                moves.append(('guided_shield_progress_sleeve', .22 * wrist_step_m, np.zeros(3)))
+            if centered_feed and not (sag_feed and stalled_recenter):
+                moves.append(('guided_shield_progress', .30 * wrist_step_m, recenter))
+            if sag_feed:
+                correction = recenter + sag_lift * up
+                if right_wrist_pos is not None and right_wrist_rot is not None and right_anchor_rot is not None:
+                    # Limit wrist pitch to a small fraction of the window's angular travel.
+                    lever = max(.035, float(np.linalg.norm(coast[-1] - right_wrist_pos)))
+                    pitch = min(.18 * dt_s, .4 * sag_lift / lever) * np.cross(axis, up)
+                    wrist = right_anchor_rot.T @ right_wrist_rot
+                    tilted = right_anchor_rot.T @ Rotation.from_rotvec(pitch).as_matrix() @ right_wrist_rot
+                    pitch_command = (Rotation.from_matrix(tilted).as_euler('XYZ')
+                                     - Rotation.from_matrix(wrist).as_euler('XYZ'))
+                    pitch_command = (pitch_command + np.pi) % (2. * np.pi) - np.pi
+                    pitch_command /= dt_s
+                moves.extend((
+                    ('guided_shield_progress_sag', .30 * wrist_step_m, correction),
+                    ('guided_shield_progress_sag_slow', .18 * wrist_step_m, .70 * correction),
+                ))
+                if stalled_recenter:
+                    moves.extend((
+                        ('guided_shield_progress_sag_small', .12 * wrist_step_m, .40 * correction),
+                        ('guided_shield_progress_sag_side_positive', .18 * wrist_step_m, .60 * correction + .35 * side_step),
+                        ('guided_shield_progress_sag_side_negative', .18 * wrist_step_m, .60 * correction - .35 * side_step),
+                    ))
+            if sag_lift > .00015 and not tip_beyond_exit and length <= reach:
+                recenter = recenter + .30 * sag_lift * up
         if length >= 1.e-6:
             moves.append(('guided_shield_recenter', 0., recenter))
         moves.extend((
@@ -163,6 +219,9 @@ def guided_shield_primitives(
             action[12:15] = left / wrist_step_m
             action[15:18] = right / wrist_step_m
             displacement = left + right_weight[:, None] * (right - left)
+            if reason == 'guided_shield_progress_sag' and right_wrist_pos is not None:
+                action[21:24] = pitch_command
+                displacement += right_weight[:, None] * np.cross(pitch, coast - right_wrist_pos)
             forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
             yield reason, action, forecast
     if not compact_rescue_only:

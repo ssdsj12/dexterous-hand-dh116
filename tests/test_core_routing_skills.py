@@ -983,3 +983,54 @@ def test_guided_compact_rescue_certifies_a_right_only_escape():
     assert reason.startswith('guided_shield_retreat_compact_')
     assert np.any(chosen[15:18])
     assert all(value == 'native_bore_sweep' for value in rejected.values())
+
+
+def test_guided_soft_overhang_centers_upward_while_advancing_before_the_inlet():
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing_mpc import predict_bore_motion_clear
+    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
+
+    axis = np.array([0., 1., 0.])
+    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=tuple(axis), inner_radius_m=.008, axial_thickness_m=.004)
+    stations = np.linspace(0., .15, 4)
+    nodes = np.array([[0., -.15, 0.], [0., -.10, 0.], [0., -.055, -.0005], [0., -.008, -.0035]])
+
+    def select(positions):
+        return resolve_guided_action(
+            guided_shield_primitives(
+                np.zeros(12), positions, np.zeros_like(positions), stations,
+                left_grasp_s=.04, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=axis,
+                wrist_step_m=.004, bore_half_thickness_m=.002,
+            ),
+            lambda action, proposal: (None if predict_bore_motion_clear(positions, proposal, (bore,), .005)
+                                      else 'native_bore_sweep'),
+        )
+
+    action, _reason, _ = select(nodes)
+    assert action[16] > 0. and action[17] > 0.
+    level = nodes.copy()
+    level[:, 2] = nodes[-1, 2]
+    action, _reason, _ = select(level)
+    assert action[16] == 0.
+
+
+def test_guided_soft_overhang_can_use_slower_feed_when_first_sweep_is_rejected():
+    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
+
+    nodes = np.array([[0., -.13, 0.], [0., -.09, 0.], [0., -.04, -.001], [0., -.009, -.004]])
+    checked = []
+    def guard(action, forecast):
+        checked.append(action)
+        # A fixture guard may reject the higher-speed translation envelope.
+        return 'native_fixture_sdf' if action[16] > .20 else None
+
+    action, reason, _ = resolve_guided_action(
+        guided_shield_primitives(
+            np.zeros(12), nodes, np.zeros_like(nodes), np.linspace(0., .15, 4),
+            left_grasp_s=.02, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
+            bore_half_thickness_m=.002, wrist_step_m=.004,
+        ),
+        guard,
+    )
+    assert len(checked) >= 2 and 0. < action[16] <= .20
+    assert action[17] > 0. and reason != 'guided_shield_stop'

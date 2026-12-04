@@ -1,5 +1,11 @@
 # Changelog
 
+## R33 geometry-adaptive cable threading
+
+- Add measured sag compensation, graded guarded feed and stalled recenter recovery.
+- Validate seeded board size and fixture variation with matched native runs.
+- Preserve independent timing, contact and regression receipts.
+
 ## R31 routing release evidence
 
 - Record the five-policy paired native routing matrix and qualify expert-free control separately.

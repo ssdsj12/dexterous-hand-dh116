@@ -2505,6 +2505,9 @@ class SingleLaneRoutingExpert:
                                 'thumb_station_m': thumb_s, 'index_station_m': index_s,
                                 'peg_load_n': peg_load, 'crossing_xyz_m': comp.get('crossing_xyz_m'),
                                 'axial_offset_m': axial_offset, 'vertical_offset_m': vertical_offset,
+                                'table_n': float(contacts['table_n']), 'seated_age_s': float(seat_age),
+                                'side_margin_m': comp.get('side_margin_m'), 'side_ok': bool(comp['passed']),
+                                'paired_stations': bool(paired_stations), 'dwell': int(self.dwell),
                             }
                         seated = seated and paired_stations
             else:
@@ -5167,6 +5170,7 @@ def _exercise_routing_native(
                                    shield_physical_rejections={},
                                    expert_fallback_windows=0)
                               for _ in range(num_envs)] if guided_diffusion else []
+        guided_recenter_streak = [0] * num_envs if guided_diffusion else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
         skill_generator = None
         if use_diffusion:
@@ -5695,6 +5699,10 @@ def _exercise_routing_native(
                                 bore_half_thickness_m=(.5 * bore.axial_thickness_m
                                                        if data_stage == 'thread_send' else 0.),
                                 wrist_step_m=DT_CTRL * wrist_rate,
+                                bore_clearance_m=bore.inner_radius_m - native_guard.wire_radius_m,
+                                stalled_recenter=guided_recenter_streak[i] >= 3,
+                                right_wrist_pos=cur_pos_env[i, 1], right_wrist_rot=wrist_rotations[1],
+                                right_anchor_rot=expert.anchor_rot[1],
                             )
                             physical_guard = partial(guard, bore_margin_m=0.)
                             sweep_prefilter = partial(
@@ -5731,7 +5739,11 @@ def _exercise_routing_native(
                                 counts['authority_windows'] += 1
                                 counts['learner_applied_windows'] += int(reason == 'applied')
                                 counts['retained_windows'] += int(retained and reason == 'applied')
-                                counts['shield_progress_windows'] += int(reason == 'guided_shield_progress')
+                                counts['shield_progress_windows'] += int(reason.startswith('guided_shield_progress'))
+                                if reason == 'guided_shield_recenter':
+                                    guided_recenter_streak[i] = min(6, guided_recenter_streak[i] + 1)
+                                else:
+                                    guided_recenter_streak[i] = max(0, guided_recenter_streak[i] - 1)
                                 counts['shield_recenter_windows'] += int(reason == 'guided_shield_recenter')
                                 counts['shield_retreat_windows'] += int(reason.startswith('guided_shield_retreat'))
                                 counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
@@ -6268,6 +6280,7 @@ def _requested_routing_board(args):
 
         return random_routing_micro_board(
             args.micro_seed, fixture_count=args.micro_fixtures, angle_profile=args.micro_angle_profile,
+            randomize_board_size=args.micro_randomize_board_size,
         )
     return preset_routing_boards()[args.board]
 
@@ -6411,6 +6424,8 @@ def run_routing_main(argv=None) -> int:
     )
     parser.add_argument('--micro-seed', type=int)
     parser.add_argument('--micro-fixtures', choices=(1, 2), type=int)
+    parser.add_argument('--micro-randomize-board-size', action='store_true',
+                        help='Sample the width and height of the micro board face.')
     parser.add_argument('--micro-angle-profile', choices=('legacy', 'tabletop_v2', 'compact_v3'), default='legacy')
     parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Residual model for DDIM physics ranking or guidance')
     parser.add_argument('--fgn-observation-noise', choices=('clean', 'noisy'), default='clean')
@@ -6452,6 +6467,8 @@ def run_routing_main(argv=None) -> int:
         args.micro_seed is not None and args.micro_seed < 0
     ):
         parser.error('random fixtures require nonnegative --micro-seed and --micro-fixtures')
+    if args.micro_randomize_board_size and args.micro_seed is None:
+        parser.error('--micro-randomize-board-size requires a micro board seed')
     if args.micro_angle_profile != 'legacy' and (args.micro_seed is None or args.start_mode != 'tabletop'):
         parser.error('randomized tabletop profiles require a tabletop board seed')
     if not 0. <= args.counterfactual_probability <= 1. or (args.counterfactual_probability > 0. and (
@@ -6582,6 +6599,7 @@ def run_routing_main(argv=None) -> int:
         'ppo_updates': 0,
         'scene_build_mode': args.scene_build_mode,
         'micro_angle_profile': args.micro_angle_profile,
+        'micro_randomize_board_size': args.micro_randomize_board_size,
         'bundle_meta': bundle_meta,
     }
     candidate = None

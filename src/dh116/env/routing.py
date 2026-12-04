@@ -259,11 +259,15 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
     }
 
 
-def random_routing_micro_board(seed: int, *, fixture_count: int, angle_profile: str = 'legacy') -> RoutingBoardSpec:
+def random_routing_micro_board(
+    seed: int, *, fixture_count: int, angle_profile: str = 'legacy', randomize_board_size: bool = False,
+) -> RoutingBoardSpec:
     """Sample supported fixture poses around a tested tabletop setup.
 
     The canonical name selects the expert's motion family. The seed and the
     full serialized board geometry identify the individual arrangement.
+    The optional plate dimensions are sampled after the fixture poses to
+    preserve the meaning of existing seeds and the peg and strut mounts.
     """
     if fixture_count not in (1, 2):
         raise ValueError('routing micro boards require one bore, optionally with one peg')
@@ -271,8 +275,18 @@ def random_routing_micro_board(seed: int, *, fixture_count: int, angle_profile: 
     family = ('horizontal_single_bore', 'one_peg_one_bore')[fixture_count - 1]
     presets = preset_routing_boards()
     if angle_profile == 'compact_v3':
-        return _compact_board(presets['one_peg_one_bore'], fixture_count, generator)
-    base = presets[family]
+        board = _compact_board(presets['one_peg_one_bore'], fixture_count, generator)
+    else:
+        board = _shift_routing_micro_fixtures(presets[family], generator, angle_profile)
+    if not randomize_board_size:
+        return board
+    # Keep the X thickness and face fixed. Even the smallest face leaves room
+    # for the full projected peg and bore-strut mount footprints.
+    width, height = generator.uniform((.84, .38), (1.22, .50))
+    return replace(board, board_size_m=(board.board_size_m[0], float(width), float(height)))
+
+
+def _shift_routing_micro_fixtures(base, generator, angle_profile):
     slot = base.bores[0]
     bore_position = np.asarray(slot.bore.center_m) + generator.uniform(
         (-0.008, -0.012, -0.006), (0.008, 0.012, 0.006),

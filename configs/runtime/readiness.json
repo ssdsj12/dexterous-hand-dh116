@@ -15968,5 +15968,28 @@
       "tests": 20,
       "locked_diff": 0
     }
+  },
+  "routing_r33_sag_generality": {
+    "native": {
+      "path": "runs/routing-p5-learning/agy-r33/result.json",
+      "sha256": "310dbe709119bb638ed9c97e70154590733fa7a3f822ae866f939c65476c1b24"
+    },
+    "ledger": {
+      "path": "runs/routing-p5-learning/agy-r33/core_innovations_ablation.json",
+      "sha256": "43ec87da425347ace2615a77df9225d8041939cba55d4bbf78fa49dc6938a8cc"
+    },
+    "verification": {
+      "passed": 518,
+      "failed": 0,
+      "skipped": 0,
+      "log": {
+        "path": "runs/routing-p5-learning/agy-r33/pytest-full.log",
+        "sha256": "630445b82ffb76ed6ab346f076f7a104277c6b770e1c609dde31730f2131787b"
+      },
+      "exit": {
+        "path": "runs/routing-p5-learning/agy-r33/pytest-full-exit.json",
+        "sha256": "11d6cc0ec4290223f5b991398a41b54d56be26348891fb8709b56272c20f92f4"
+      }
+    }
   }
 }
