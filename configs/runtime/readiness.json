@@ -16148,5 +16148,132 @@
         "sha256": "0b151f4d2156432dff929b1e7ab3f285db74401b82c2c8349b334fced8b2d618"
       }
     }
+  },
+  "routing_r37_practical_cooperative_multifixture": {
+    "benchmark": {
+      "path": "runs/routing-p5-learning/agy-r37/result.json",
+      "sha256": "ff86e8438ed5dae6e1e04d802836fd3a1f2490d0235e6ce004d3964142f7e3cf"
+    },
+    "frozen_matrix": {
+      "path": "runs/routing-p5-learning/agy-r37/matrix-freeze-v2.json",
+      "sha256": "f0efaba3927f9cffec12d0b8bff3cc4f8bc0cb3fa133032a0a1c7c7c3d654408"
+    },
+    "physics_gpu": 2,
+    "practical_wire_sweep_limit_mm": 1.25,
+    "historical_diagnostic_sweep_limit_mm": 0.15,
+    "core": {
+      "trials": 10,
+      "practical_passes": 9,
+      "diagnostic_strict_passes": 9,
+      "practical_autonomous_passes": 9,
+      "planned_trials": 10,
+      "failure_reasons": {
+        "guided_skill_failed:thread_tip_not_ready_for_handoff": 1
+      }
+    },
+    "ood": {
+      "trials": 10,
+      "practical_passes": 4,
+      "diagnostic_strict_passes": 2,
+      "practical_autonomous_passes": 4,
+      "planned_trials": 10,
+      "failure_reasons": {
+        "guided_skill_failed:thread_tip_not_ready_for_handoff": 5,
+        "tabletop_right_pinch_lost_during_power_entry": 1
+      }
+    },
+    "multi": {
+      "trials": 2,
+      "practical_passes": 0,
+      "diagnostic_strict_passes": 0,
+      "practical_autonomous_passes": 0,
+      "planned_trials": 2,
+      "failure_reasons": {
+        "tabletop_right_pinch_lost_during_power_entry": 1,
+        "insufficient_wire_height_for_power": 1
+      }
+    },
+    "zero_expert_fallback": true,
+    "isolated_timing_gpu2": {
+      "long-clean": {
+        "isolated_gpu2": true,
+        "decision_ms": {
+          "p50": 10.813733097165823,
+          "p95": 14.54938156530261,
+          "samples": 153
+        },
+        "p95_60hz_pass": true
+      },
+      "soft-noisy": {
+        "isolated_gpu2": true,
+        "decision_ms": {
+          "p50": 12.503729201853275,
+          "p95": 17.617796547710896,
+          "samples": 331
+        },
+        "p95_60hz_pass": false
+      }
+    },
+    "two_peg_two_bore_dp": {
+      "path": "runs/routing-p5-learning/agy-r37/two-peg-two-bore-plan.json",
+      "sha256": "5d37d0576373365478f3c3442a20d2fe46c2e4d7c65129278efa3832db80224f"
+    },
+    "supplemental": {
+      "scope": "Additional two-peg/two-bore diagnostics on GPU 2, excluded from the 22 formal 81-node tabletop trials.",
+      "static_route_dp": {
+        "path": "runs/routing-p5-learning/agy-r37/two-peg-two-bore-plan.json",
+        "sha256": "5d37d0576373365478f3c3442a20d2fe46c2e4d7c65129278efa3832db80224f"
+      },
+      "waypoint_and_usd_audit": {
+        "path": "runs/routing-p5-learning/agy-r37/two-peg-two-bore-waypoint-reachability.json",
+        "sha256": "3bd55e961645cbedc66385981f7f73dbe0ffb67f2cad2eedd025dca6e8fd4f9c"
+      },
+      "airborne_81": {
+        "result": {
+          "path": "runs/routing-p5-learning/agy-r37/diagnostics/relay-airborne/result.json",
+          "sha256": "6fc47b4f08d99c77f6cd1e270671119bc6497eac9900ee4f281223a60d8f5267"
+        },
+        "receipt": {
+          "path": "runs/routing-p5-learning/agy-r37/diagnostics/relay-airborne/native-run/routing_receipt.json",
+          "sha256": "50cea113fddf3f65c416be6ecf47a773fa9b71b1b19eaf23b03c2d97535c590f"
+        },
+        "start_mode": "airborne",
+        "node_count": 81,
+        "returncode": 0
+      },
+      "tabletop_121": {
+        "receipt": {
+          "path": "runs/routing-p5-learning/agy-r37/diagnostics/multi-tabletop-121/native-run/routing_receipt.json",
+          "sha256": "1808de120517f148580c79ca4644ff62fc0c5dbc53a233e1c862500b0f845389"
+        },
+        "command": {
+          "path": "runs/routing-p5-learning/agy-r37/diagnostics/multi-tabletop-121/command.json",
+          "sha256": "4ba98171b99a9647f1b6e6807bfbd5af63604a679f7b7722cf232131fe470b52"
+        },
+        "process_exit": {
+          "path": "runs/routing-p5-learning/agy-r37/diagnostics/multi-tabletop-121/exit.json",
+          "sha256": "df4d721d233a2334088d2d2e0110346ae9e509ff46bf0b379fbcfa85c715af4d"
+        },
+        "start_mode": "tabletop",
+        "node_count": 121,
+        "returncode": 0
+      }
+    },
+    "waypoint_and_usd_audit": {
+      "path": "runs/routing-p5-learning/agy-r37/two-peg-two-bore-waypoint-reachability.json",
+      "sha256": "3bd55e961645cbedc66385981f7f73dbe0ffb67f2cad2eedd025dca6e8fd4f9c"
+    },
+    "verification": {
+      "passed": 550,
+      "failed": 0,
+      "skipped": 0,
+      "scripts": 12,
+      "tests": 20,
+      "locked_and_vision_diff": 0,
+      "log": {
+        "path": "runs/routing-p5-learning/agy-r37/pytest-full.log",
+        "sha256": "dc765ad4ee019c1b5967680c2e46a38d8473c68bdca8f3b8b2139677cef5c3c0"
+      }
+    }
   }
 }

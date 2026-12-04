@@ -101,7 +101,7 @@ def guided_shield_primitives(
     wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, bore_clearance_m=.003,
     dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
     right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None, left_follow_scale=1.0,
-    left_keepout=None,
+    left_keepout=None, left_feed_direction=None,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -157,6 +157,9 @@ def guided_shield_primitives(
             sleeve_progress = tip_beyond_exit and stalled_recenter and length < .55 * bore_clearance_m
             if sleeve_progress:
                 moves.append(('guided_shield_progress_sleeve', .22 * wrist_step_m, np.zeros(3)))
+            if left_feed_direction is not None and not centered_feed and length <= bore_clearance_m + .002:
+                # Try a short supported advance rather than waiting for perfect alignment.
+                moves.append(('guided_shield_progress_supported', .20 * wrist_step_m, recenter))
             if centered_feed and not (sag_feed and stalled_recenter):
                 moves.append(('guided_shield_progress', .30 * wrist_step_m, recenter))
             if sag_feed:
@@ -212,8 +215,12 @@ def guided_shield_primitives(
         right_steps = np.stack(offsets) + feed[:, None] * axis
         scale = np.minimum(1., wrist_step_m / np.maximum(np.linalg.norm(right_steps, axis=1), 1.e-12))
         right_steps *= scale[:, None]
-        left_steps = (np.zeros_like(right_steps) if compact_rescue_only
-                      else (.65 * left_follow_scale * feed * scale)[:, None] * axis)
+        if compact_rescue_only:
+            left_steps = np.zeros_like(right_steps)
+        elif left_feed_direction is not None:
+            left_steps = (.85 * left_follow_scale * np.maximum(0., feed) * scale)[:, None] * left_feed_direction
+        else:
+            left_steps = (.65 * left_follow_scale * feed * scale)[:, None] * axis
         if left_keepout is not None and not compact_rescue_only:
             speed = np.linalg.norm(left_keepout)
             direction = np.asarray(left_keepout) / max(speed, 1.e-12)
@@ -923,7 +930,7 @@ def _guided_approach_commands(chunks, state, bore_index):
 
 def _diffusion_bore_clear(intrusion, *, guided):
     safety_horizon = intrusion[:, :GUIDED_EXECUTION_WINDOWS] if guided else intrusion
-    return safety_horizon.amax(dim=(1, 2)) <= 0.00015
+    return safety_horizon.amax(dim=(1, 2)) <= .00015
 
 
 def _rank_diffusion_candidates(chunks, fgn_mpc, fgn_state, nominal_tensor, guidance, *, stage,

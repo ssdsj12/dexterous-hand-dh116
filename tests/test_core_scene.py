@@ -760,3 +760,78 @@ def test_single_peg_waypoints_preserve_clearance_when_layout_moves():
     tilted_plan = routing._single_peg_waypoints(board, moved_peg, tilted, .005)
     np.testing.assert_allclose(tilted_plan.peg_over[0], moved.peg_over[0], atol=1e-12)
     assert tilted_plan.peg_over[1, 0] < moved.peg_over[1, 0] - .015
+
+
+def test_two_peg_two_bore_keeps_an_alternating_route_with_material_reserve():
+    from dh116.env.contracts import PROJECT_ROOT
+    from dh116.env.routing import (
+        MUJOCO_TO_ISAAC_TRANSLATION_M,
+        measure_routing_reachability,
+        preset_routing_boards,
+    )
+    from dh116.physics.bore import measure_bore_threading, sweep_segments_against_bore
+    from dh116.rl.routing import check_peg_compliance, plan_board_route
+
+    board = preset_routing_boards()['two_peg_two_bore']
+    # The tabletop wire is centered at Y=0 and the nominal left grip is Y=-62.5 mm.
+    wire_length_m = 1.20
+    anchor_station_m = .5 * wire_length_m - .0625
+    plan = plan_board_route(board, wire_length_m=wire_length_m, anchor_station_m=anchor_station_m)
+    assert plan['dp_matches_enumeration']
+    assert plan['visited_order'] == ['peg_0', 'bore_0', 'peg_1', 'bore_1']
+    assert plan['feasible'] and plan['slack_margin_m'] >= .025
+
+    front = board.board_center_m[0] + .5 * board.board_size_m[0]
+    for peg, slot in zip(board.pegs, board.bores, strict=True):
+        bore = slot.bore
+        assert peg.center_m[0] - peg.half_length_m == pytest.approx(front)
+        assert bore.board_front_x_m == pytest.approx(front)
+        assert peg.center_m[0] + peg.half_length_m - bore.center_m[0] >= .025
+        assert peg.center_m[2] + peg.radius_m > bore.center_m[2]
+
+
+    # The left hand guides upstream. The right hand must reach each receiver.
+    recipe = json.loads((PROJECT_ROOT / 'configs/tasks/routing.json').read_text())
+    hands = recipe['tabletop_reset_reference']['hands']
+    anchors = {
+        side: np.r_[
+            np.asarray(ref['base_pos_mujoco']) + MUJOCO_TO_ISAAC_TRANSLATION_M
+            + [board.tabletop_x_shift_m, 0., 0.],
+            ref['base_quat_wxyz'],
+        ]
+        for side, ref in hands.items()
+    }
+    targets = {'left': [], 'right': []}
+    for subgoal in plan['subgoals']:
+        entry = subgoal['entry_region']['center_xyz_m']
+        receiver = subgoal['receive_region']
+        targets['right'].append(entry)
+        if receiver is None:
+            targets['left'].append(entry)
+        else:
+            targets['right'].append(receiver['center_xyz_m'])
+    static_reach = measure_routing_reachability(
+        {side: np.asarray(points) for side, points in targets.items()}, anchors,
+    )
+    assert static_reach['left']['routing_contract_margin_m'] > .05
+    assert static_reach['right']['routing_contract_margin_m'] > .10
+
+    # A simultaneous seated and threaded shape must pass both native geometry
+    # checks. This excludes manifests with nominal route points but no usable path.
+    seated = np.array([
+        [.514621, -.080, .530],
+        [.514621, .040, .5995],
+        [.514621, .137, .575],
+        [.514621, .169, .575],
+        [.514621, .265, .5995],
+        [.514621, .367, .575],
+        [.514621, .399, .575],
+        [.514621, .448, .575],
+    ])
+    for peg in board.pegs:
+        assert check_peg_compliance(seated, peg)['passed']
+    for slot in board.bores:
+        measured = measure_bore_threading(seated, slot.bore, wire_radius_m=.005)
+        assert measured['threaded'] and measured['exposed_past_exit_face_m'] >= .026
+        swept = sweep_segments_against_bore(seated, slot.bore, wire_radius_m=.005)
+        assert swept['segment_sweep_max_penetration_upper_bound_m'] <= .00015

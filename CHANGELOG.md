@@ -1,5 +1,12 @@
 # Changelog
 
+## R37 practical routing and coordinated feed/draw
+
+- Add practical completion alongside the legacy slip, sweep, and working-span table diagnostics.
+- Guide the left hand along measured material while the right hand advances or draws the cable.
+- Add two-peg/two-bore geometry and measured exit-grasp relay with retention checks across earlier fixtures.
+- Record 9/10 core, 4/10 OOD and 0/2 multi-fixture practical completions. Pass 550 CPU and CUDA tests.
+
 ## R36 wide-baseline V8.1 and causal physics–visual belief
 
 - Expand the HD stereo features, widen foreground epipolar refinement and re-evaluate the exact R34 holdout.

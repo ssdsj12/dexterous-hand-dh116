@@ -121,7 +121,7 @@ def soft_wire_working_lift_m(gravity_length_m: float, *, reference_lg_m: float) 
     return 0.022 * lift_fraction
 
 
-def bore_sweep_sample_clear(nodes, predicted, bores, radius_m):
+def bore_sweep_sample_clear(nodes, predicted, bores, radius_m, *, penetration_limit_m=0.00015):
     """Batch rejection-only FP64 sample check. True still requires a continuous certificate."""
     nodes = np.asarray(nodes, dtype=np.float64)
     predicted = np.asarray(predicted, dtype=np.float64)
@@ -144,7 +144,7 @@ def bore_sweep_sample_clear(nodes, predicted, bores, radius_m):
         times = np.stack((prior, (prior + future) * .5, future), axis=1)
         points = np.concatenate((times, times.mean(axis=2, keepdims=True)), axis=2)
         signed = axisymmetric_bushing_signed_distance((points - center) @ frame, bore)
-        witnessed = (radius_m - signed).max(axis=(1, 2)) > 0.00015 + 1.e-10
+        witnessed = (radius_m - signed).max(axis=(1, 2)) > penetration_limit_m + 1.e-10
         possible[member[witnessed]] = False
     return possible
 
@@ -154,6 +154,8 @@ def predict_bore_motion_clear(
     predicted: np.ndarray,
     bores: tuple[BoreSpec, ...],
     radius_m: float,
+    *,
+    penetration_limit_m: float = 0.00015,
 ) -> bool:
     """Check the first swept interval for each proposed ensemble member."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -164,12 +166,12 @@ def predict_bore_motion_clear(
             or not np.isfinite(predicted).all()):
         return False
     if len(predicted) > 1:
-        return all(certify_bore_ensemble_clear(nodes, predicted, bore, radius_m) for bore in bores)
+        return all(certify_bore_ensemble_clear(nodes, predicted, bore, radius_m, penetration_limit_m) for bore in bores)
     return all(
         certify_bore_sweep(
             predicted[0], bore, previous_nodes_world=nodes,
-            wire_radius_m=radius_m, penetration_limit_m=0.00015, threshold_only=True,
-        )['max_penetration_upper_bound_m'] <= 0.00015
+            wire_radius_m=radius_m, penetration_limit_m=penetration_limit_m, threshold_only=True,
+        )['max_penetration_upper_bound_m'] <= penetration_limit_m
         for bore in bores
     )
 
@@ -190,8 +192,13 @@ def _fixture_clearance_bound(centers, fixture):
 class NativeRightWristGuard:
     """Conservative broad phase over measured collision links and native fixture SDFs."""
 
+    penetration_limit_m = .00015
+
     def __init__(self, hand_meshes, fixture_meshes, bores, wire_radius_m, table_top_m=0.300, *,
-                 refine_fixtures=False, analytic_board_sdf=None):
+                 refine_fixtures=False, analytic_board_sdf=None, penetration_limit_m=0.00015):
+        self.penetration_limit_m = float(penetration_limit_m)
+        if not 0. <= self.penetration_limit_m <= .0015:
+            raise ValueError("native wire penetration limit must be in [0, 1.5] mm")
         centers, radii, link_covers = [], [], []
         for mesh in hand_meshes:
             spacing = float(mesh['spacing'])
@@ -256,7 +263,7 @@ class NativeRightWristGuard:
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,
         dt_s=1.0 / 60.0, spatial=False, _skip_shared_wire=False, bore_margin_m=0.0,
-        diagnose_margin=True,
+        diagnose_margin=True, penetration_limit_m=None,
     ) -> str | None:
         """Check command bounds and conservative clearance before applying the residual."""
         action = np.asarray(candidate).reshape(24)
@@ -308,11 +315,18 @@ class NativeRightWristGuard:
                 return 'native_bore_sweep'
             # A valid larger-radius certificate also certifies the physical radius.
             padded = bore_margin_m > 0.0
+            limit = self.penetration_limit_m if penetration_limit_m is None else float(penetration_limit_m)
+            if not 0. <= limit <= .0015:
+                raise ValueError('invalid native sweep limit')
+            limits = {'penetration_limit_m': limit} if limit != .00015 else {}
             if not predict_bore_motion_clear(nodes, predicted, self.bores,
-                                             self.wire_radius_m + (bore_margin_m if padded else 0.0)):
+                                             self.wire_radius_m + (bore_margin_m if padded else 0.0),
+                                              **limits):
                 if padded and not diagnose_margin:
                     return 'padded_native_bore_sweep'
-                if padded and predict_bore_motion_clear(nodes, predicted, self.bores, self.wire_radius_m):
+                if padded and predict_bore_motion_clear(
+                        nodes, predicted, self.bores, self.wire_radius_m,
+                        **limits):
                     return 'soft_wire_bore_margin'
                 return 'native_bore_sweep'
         return None

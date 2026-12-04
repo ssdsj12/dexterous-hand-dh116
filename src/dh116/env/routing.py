@@ -231,6 +231,23 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
         ),
     )
 
+    # Separate the fixtures by 112–118 mm so the right hand can turn
+    # between groups while the left hand stays within its upstream carriage.
+    # A 1.20 m tabletop cable leaves material reserve for both groups.
+    two_peg_two_bore = RoutingBoardSpec(
+        name='two_peg_two_bore',
+        board_center_m=board_center,
+        tabletop_x_shift_m=0.175,
+        pegs=(
+            PegSpec('peg_0', (round(board_front_x + 0.160, 6), 0.040, 0.578), 0.016, 0.160),
+            PegSpec('peg_1', (round(board_front_x + 0.160, 6), 0.265, 0.578), 0.016, 0.160),
+        ),
+        bores=(
+            BoreSlotSpec('bore_0', replace(one_peg_one_bore.bores[0].bore, center_m=(bore_xyz[0], 0.153, 0.575))),
+            BoreSlotSpec('bore_1', replace(one_peg_one_bore.bores[0].bore, center_m=(bore_xyz[0], 0.383, 0.575))),
+        ),
+    )
+
     slalom_three_guided = RoutingBoardSpec(
         name='slalom_three_guided',
         board_center_m=board_center,
@@ -256,6 +273,7 @@ def preset_routing_boards() -> dict[str, RoutingBoardSpec]:
         'one_peg_one_bore': one_peg_one_bore,
         COMPACT_ROUTING_BOARD: _compact_board(one_peg_one_bore, 2),
         'slalom_three_guided': slalom_three_guided,
+        'two_peg_two_bore': two_peg_two_bore,
     }
 
 

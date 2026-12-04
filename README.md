@@ -106,24 +106,35 @@ V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融�
 回放显示，稀疏图像间隔与不完整触觉下，物理先验仍会偏离实际材料站位。融合线尖误差高于纯视觉，完整视觉与滤波串行运行也超过 60 Hz 预算。
 当前原生控制继续读仿真几何，以上融合记录用于分析遮挡与回捕。
 
-### 未见线材与板型
+### 未见线材、随机板型与多夹具
 
-逃逸动作按实际推进方向选择预筛。非推进候选直接接受原生 FP64 认证。随机板路点由板面、导柱和孔轴几何生成，左腕根据夹具 SDF 避让。工作段桌面载荷按求解器环境所有者和材料坐标逐步核验。
+`--routing-gate-mode practical` 按逐柱保留、逐孔穿入并净拉穿至少 26 mm、持续 0.5 s 验收。线缆保守扫掠上限为 1.25 mm。
+左手沿实测材料方向送线，并在受力时微松指形成导向。右手推进并在出口抽线。回执分别记录同窗协同和实测进给距离。
+双孔接力设计在首孔后从出口双指接触复测抓点，接力期间逐件复核已完成的柱和孔。静态 DP 与枚举一致，1.20 m 线缆按桌面锚位规划余量 32.13 mm。
 
-核心五组严格自主通过 **7/10**，送线接管零专家回退。逐组为 long-clean 2/2 / long-noisy 2/2 / compact-clean 2/2 / compact-noisy 0/2 / soft-noisy 1/2。
-长板干净与长板软线的独占 GPU 0 时延待测。共享卡原生数据保留在物理回执中，60 Hz 时限为 16.7 ms。
+| 原生配对 | 实用通过 | 严格诊断 | 实用未通过原因 |
+|---|---:|---:|---|
+| 长板干净 | 2/2 | 2/2 | — |
+| 长板带噪 | 2/2 | 2/2 | — |
+| 短板干净 | 2/2 | 2/2 | — |
+| 短板带噪 | 2/2 | 2/2 | — |
+| 未见软线带噪 | 1/2 | 1/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
+| 未见宽板 | 2/2 | 1/2 | — |
+| 未见高板 | 0/2 | 0/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
+| 未见随机紧致板 | 1/2 | 1/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
+| 未见板面及软线 | 0/2 | 0/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
+| 紧致短板及软线 | 1/2 | 0/2 | tabletop_right_pinch_lost_during_power_entry |
+| 两柱两孔 | 0/2 | 0/2 | insufficient_wire_height_for_power, tabletop_right_pinch_lost_during_power_entry |
 
-| 原生配对 | 板面宽 × 高（m） | EI（N·m²） | 引导扩散 | 专家 |
-|---|---:|---:|---:|---:|
-| 宽板与治具偏移 | 1.144 × 0.475 | 0.010 | 0/2 | 0/2 |
-| 高板 | 0.967 × 0.492 | 0.010 | 0/2 | 0/2 |
-| 随机紧致短板 | 0.944 × 0.447 | 0.010 | 0/2 | 0/2 |
-| 随机板与软线 | 0.901 × 0.426 | 0.005 | 0/2 | 0/2 |
-| 紧致短板与软线补充组 | 1.080 × 0.460 | 0.005 | 0/2 | 0/2 |
-
-回执记录逐路拉穿、锚点滑移、保守扫掠、工作段桌面载荷及终止原因。
+核心组实用 / 严格为 **9/10 / 9/10**，五组 OOD 为 **4/10 / 2/10**。
+独占 GPU 2 重规划 P95 为长板干净 **14.55 ms**、未见软线 **17.62 ms**。两柱两孔实用结果为 **0/2**。
+长板达到 16.7 ms 预算，软线超出预算。两柱两孔的 81 和 121 节点桌面试次均卡在起抬交接。补充的空中起手在初始孔壁干涉时停止。
+未见宽板与短板软线各有一路完成拉穿，滑移分别为 13.20 与 9.33 mm，计入实用通过和严格未通过。
+矩阵回执保留逐路滑移、保守扫掠、工作段触桌载荷、专家回退及每件治具的终态证据。
 
 ## 物理验收
+
+默认 `strict` 继续使用下表。两个模式都输出严格诊断字段。
 
 | 检查项 | 严格验收条件 |
 |---|---|
@@ -232,6 +243,7 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 |---|---|
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
+| R37 实用 / 严格与两柱两孔 | `runs/routing-p5-learning/agy-r37/result.json` |
 | R35 五组与随机板配对 | `runs/routing-p5-learning/agy-r35/physical-result.json` |
 | R33 五组复验和新增 OOD 配对 | `runs/routing-p5-learning/agy-r33/result.json` |
 | R33 总台账 | `runs/routing-p5-learning/agy-r33/core_innovations_ablation.json` |
@@ -243,4 +255,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
 R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **545 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **550 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

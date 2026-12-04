@@ -1164,3 +1164,94 @@ def test_material_span_reserve_can_preserve_upstream_grasp():
     np.testing.assert_array_equal(default, grips)
     np.testing.assert_array_equal(guarded[0], grips[0])
     assert np.linalg.norm(guarded[1] - guarded[0]) <= .418 + 1.e-12
+
+
+def test_practical_bore_guard_certifies_minor_wall_rub_but_rejects_deep_interference():
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing_mpc import bore_sweep_sample_clear, predict_bore_motion_clear
+
+    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.),
+                    inner_radius_m=.008, axial_thickness_m=.004)
+    safe = np.column_stack((np.full(21, .00335), np.linspace(-.025, .025, 21), np.zeros(21)))
+    blocked = safe.copy()
+    blocked[:, 0] = .005
+    candidates = np.stack((safe, blocked))
+    assert not predict_bore_motion_clear(safe, safe, (bore,), .005)
+    assert bore_sweep_sample_clear(safe, candidates, (bore,), .005,
+                                   penetration_limit_m=.00125).tolist() == [True, False]
+    assert predict_bore_motion_clear(safe, safe, (bore,), .005, penetration_limit_m=.00125)
+    assert not predict_bore_motion_clear(safe, blocked, (bore,), .005, penetration_limit_m=.00125)
+
+
+def test_cooperative_feed_follows_the_upstream_material_without_reversing_on_retreat():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    station = np.linspace(0., 1., 81)
+    nodes = np.column_stack((np.full(81, .001), .35 * station - .34, np.zeros(81)))
+    moves = dict((reason, (action, prediction)) for reason, action, prediction in guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), station,
+        left_grasp_s=.25, right_grasp_s=.85, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
+        bore_half_thickness_m=.002, wrist_step_m=.004, left_feed_direction=np.array([.6, .8, 0.]),
+    ))
+    progress, forecast = moves['guided_shield_progress']
+    assert progress[12] > 0. and progress[13] > 0. and progress[16] > 0.
+    assert forecast[-1, 20, 0] > nodes[20, 0]
+    assert not moves['guided_shield_retreat_axial'][0][12:15].any()
+
+
+def test_practical_qualification_keeps_legacy_diagnostic_failures_visible():
+    from dh116.rl.routing import classify_routing_completion
+
+    facts = dict(task_completed=True, physical_failure=None,
+                 required_pegs=('peg_0', 'peg_1'), required_bores=('bore_0', 'bore_1'),
+                 peg_retained={'peg_0': True, 'peg_1': True},
+                 peg_contact_windows={'peg_0': 8, 'peg_1': 5},
+                 bore_threaded={'bore_0': True, 'bore_1': True},
+                 bore_held_extension_m={'bore_0': .034, 'bore_1': .028},
+                 left_slip_samples=12, left_slip_exceeded=True,
+                 peak_bore_m=.00016, work_table_n=.014, work_clearance_mm=-.1)
+    outcome = classify_routing_completion(**facts)
+    assert outcome['practical_pass'] and not outcome['diagnostic_strict_pass']
+    assert set(outcome['diagnostic_strict_failures']) == {
+        'left_anchor_slip_exceeded', 'bore_penetration_exceeded_0p15mm',
+        'working_wire_not_clear_of_table_during_pull',
+    }
+    incomplete = dict(facts, bore_held_extension_m={'bore_0': .034})
+    assert not classify_routing_completion(**incomplete)['practical_pass']
+    dropped = dict(facts, peg_retained={'peg_0': False, 'peg_1': True})
+    assert not classify_routing_completion(**dropped)['practical_pass']
+    assert not classify_routing_completion(**dict(facts, physical_failure='wire_dropped'))['practical_pass']
+
+def test_multibore_relay_uses_latest_measured_grasp_and_preserves_previous_routes():
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['two_peg_two_bore']
+    plan = plan_board_route(board, wire_length_m=1.2, anchor_station_m=.538)
+    pose = np.array([[.52, -.06, .56, 1., 0., 0., 0.], [.51, .214, .58, 1., 0., 0., 0.]])
+    controller = SingleLaneRoutingExpert(
+        0, board, plan, start_mode='tabletop', wire_length_m=1.2, wire_radius_m=.005,
+        anchor_poses_wxyz=pose, initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+    )
+    live = {name: {'base_pos': pose[i, :3], 'base_rot': np.eye(3)}
+            for i, name in enumerate(('left', 'right'))}
+    nodes = np.column_stack((np.full(81, .514621), np.linspace(-.86, .34, 81), np.full(81, .605)))
+    controller.ledger.set_initial_anchors(.54, 1.164)
+    controller._capture_relay_grasp(nodes, live, .54, 1.164)
+    np.testing.assert_allclose(
+        live['right']['base_pos'] + live['right']['base_rot'] @ controller.air_regrasp_pivots[1],
+        [.514621, .304, .605],
+    )
+    controller.stage = 'thread_pull'
+    controller.completed_pegs.append('peg_0')
+    controller.completed_bores.append('bore_0')
+    controller.subgoal_idx = 2
+    controller._enter('route_peg', 10., live)
+    assert controller.stage == 'fixture_relay'
+    controller._step_fixture_relay(
+        10., 0., nodes, live, live, {'left_total_n': .6},
+        {'bore_0': {'threaded': False}}, right_mesh_poses=None,
+    )
+    assert controller.done
+    assert controller.failure_reason == 'prior_fixture_lost_during_relay'
+    assert controller.completed_bores == ['bore_0']
