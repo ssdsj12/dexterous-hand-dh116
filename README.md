@@ -129,7 +129,7 @@ V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融�
 | 紧致短板及软线 | 1/2 / 0/2 | 3/4 / 0/4 |
 | 两柱两孔 | 0/2 / 0/2 | 0/4 / 0/4 |
 
-R38 核心组实用通过 **9/10**，五组泛化 **9/20**。泛化组在同一板面上增加了第二对初态。回执区分 34 次首轮矩阵与修正接取后 12 次定向复测。
+R40 将桌面侧方对位、短悬臂与逐段 SDF 脱困接入原生控制。核心组、未见组、两柱两孔的实用通过分别为 **8/10**、**8/20**、**0/4**。低位接取仍有右手失夹，高板坐柱后仍有送线交接超时。逐试次严格诊断、GPU 共用情况与原始回执见 R40 台账。R38 对照为核心 9/10、未见 9/20。
 两柱两孔 **0/4**，四次均停在左掌接取，完成 0 柱、0 孔。121 节点补充试验也停在起抬阶段。
 独占 GPU 2 重规划 P95 为长板干净 **14.82 ms**、未见软线 **13.45 ms**，实时预算为 16.7 ms。回执记录送线接管、专家回退、交接门控与逐件治具证据。
 
@@ -244,6 +244,7 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
 | R39 原生双目闭环诊断及分域时延 | `runs/routing-p5-learning/agy-r39/result.json` |
+| R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
 | R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
 | R37 实用 / 严格与两柱两孔 | `runs/routing-p5-learning/agy-r37/result.json` |
 | R35 五组与随机板配对 | `runs/routing-p5-learning/agy-r35/physical-result.json` |
@@ -256,5 +257,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **562 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **567 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

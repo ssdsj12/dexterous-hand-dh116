@@ -189,6 +189,27 @@ def _fixture_clearance_bound(centers, fixture):
     return bound - math.sqrt(3.0) * spacing
 
 
+def _fixture_barrier_allows_translation(world, radii, clearance, fixture, shift, deformation_budget):
+    """Certify a monotone departure of each threatened link sphere, including the swept interval."""
+    travel = np.linalg.norm(shift) + deformation_budget
+    if travel <= .0002:
+        return False
+    threatened = clearance <= travel + 1e-6
+    arrival = _fixture_clearance_bound(world + shift, fixture) - radii - deformation_budget
+    if np.any(arrival[threatened] <= clearance[threatened] + .0002):
+        return False
+    fractions = np.arange(1, 4) * .25
+    clouds = world[None] + fractions[:, None, None] * shift
+    middle = _fixture_clearance_bound(clouds.reshape(-1, 3), fixture).reshape(clouds.shape[:2])
+    middle -= radii + fractions[:, None] * deformation_budget
+    distance = np.vstack((clearance, middle, arrival))
+    if np.any(np.diff(distance[:, threatened], axis=0) < -1e-7):
+        return False
+    # Signed distance is 1-Lipschitz along a link sphere's center path.
+    swept_lower = .5 * (distance[:-1] + distance[1:] - travel * .25)
+    return bool(np.all(swept_lower >= np.minimum(clearance, 0.) - 1e-7))
+
+
 class NativeRightWristGuard:
     """Conservative broad phase over measured collision links and native fixture SDFs."""
 
@@ -263,7 +284,7 @@ class NativeRightWristGuard:
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,
         dt_s=1.0 / 60.0, spatial=False, _skip_shared_wire=False, bore_margin_m=0.0,
-        diagnose_margin=True, penetration_limit_m=None,
+        diagnose_margin=True, penetration_limit_m=None, allow_fixture_escape=False,
     ) -> str | None:
         """Check command bounds and conservative clearance before applying the residual."""
         action = np.asarray(candidate).reshape(24)
@@ -294,21 +315,27 @@ class NativeRightWristGuard:
         centers = np.einsum('nij,nj->ni', rot, self.centers) + poses[:, :3]
         # The start-of-window link envelopes stay clear even with the commanded
         # translation, rotation, and finger speed over this one control window.
-        motion_budget = np.linalg.norm(action[RIGHT_TRANSLATION]) * (dt_s * wrist_rate)
-        motion_budget += (0.16 * np.linalg.norm(action[21:24])
-                          + 0.16 * 2.0 * np.abs(action[6:12]).max()) * dt_s
+        shift = right_target - pos[1]
+        deformation_budget = (0.16 * np.linalg.norm(action[21:24])
+                              + 0.16 * 2.0 * np.abs(action[6:12]).max()) * dt_s
+        motion_budget = np.linalg.norm(shift) + deformation_budget
         margin = self.radii + motion_budget + 1e-6
         if np.any(centers[:, 2] - self.table_top_m - margin < 0.0021):
             return 'native_table_sdf'
         for fixture in self.fixtures:
             broad = _fixture_clearance_bound(centers, fixture) - margin
             for link in np.flatnonzero(broad <= 0.0):
-                if not self.link_covers:
-                    return 'native_fixture_sdf'
-                subcenters, subradii = self.link_covers[link]
-                world = subcenters @ rot[link].T + poses[link, :3]
+                if self.link_covers:
+                    subcenters, subradii = self.link_covers[link]
+                    world = subcenters @ rot[link].T + poses[link, :3]
+                else:
+                    world, subradii = centers[link:link + 1], self.radii[link:link + 1]
                 clearance = _fixture_clearance_bound(world, fixture) - subradii
-                if np.any(clearance <= motion_budget + 1e-6):
+                if np.any(clearance <= motion_budget + 1e-6) and (
+                    not allow_fixture_escape or not _fixture_barrier_allows_translation(
+                        world, subradii, clearance, fixture, shift, deformation_budget,
+                    )
+                ):
                     return 'native_fixture_sdf'
         if not _skip_shared_wire:
             if predicted is None:

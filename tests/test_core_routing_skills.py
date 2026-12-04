@@ -1278,7 +1278,7 @@ def test_terminal_tail_reserve_tracks_fixture_geometry_without_moving_nominal_gr
         assert .87 < c < b <= a < nominal
 
 
-def test_angled_bore_escape_rotates_free_tail_before_feeding_an_oblique_tip():
+def test_angled_bore_escape_rotates_the_free_tail_and_advances_inside_the_chamfer_approach():
     from dh116.rl.routing_skills import guided_shield_primitives
 
     station = np.linspace(0., 1., 81)
@@ -1297,7 +1297,7 @@ def test_angled_bore_escape_rotates_free_tail_before_feeding_an_oblique_tip():
     assert reason == 'guided_shield_align_tip_axis'
     assert np.linalg.norm(action[21:24]) > 0
     assert (prediction[-1, -1] - prediction[-1, -3]) @ axis > (nodes[-1] - nodes[-3]) @ axis
-    assert action[15:18] @ axis <= 1.e-10
+    assert (prediction[-1, -1] - nodes[-1]) @ axis > .0002
     np.testing.assert_array_equal(action[:12], np.full(12, .25))
 
 
@@ -1443,3 +1443,53 @@ def test_stereo_peg_seating_requires_measured_contact_and_an_inboard_crossing_on
     assert not _rgb_peg_seat_contact(crossing, peg, .005, 0.)
     assert not _rgb_peg_seat_contact(crossing | {'depth_margin_m': .002}, peg, .005, .3)
     assert not _rgb_peg_seat_contact(crossing | {'crossing_xyz_m': [.48, .18, .564]}, peg, .005, .3)
+
+
+def test_fixture_barrier_passes_outward_translation_from_motion_buffer_only():
+    from dh116.rl.routing_mpc import NativeRightWristGuard
+
+    hand = dict(spacing=.001, origin=np.zeros(3), values=np.zeros((1, 1, 1)))
+    board = dict(name='pegboard', spacing=.005, origin=np.zeros(3),
+                 values=np.zeros((3, 3, 3)), static_pose=([.41, 0., .6], [0., 0., 0., 1.]))
+    guard = NativeRightWristGuard([hand], [board], (), .005, refine_fixtures=True,
+                                  analytic_board_sdf=lambda p: p[:, 0])
+    wrist = np.array([.412, 0., .6])
+    q = np.zeros((2, 6))
+    action = np.zeros(24)
+    nodes = np.array([[0., 0., .6], [0., .1, .6]])
+    kwargs = dict(nominal=action.copy(), nodes=nodes, right_mesh_poses=np.array([[*wrist, 1., 0., 0., 0.]]),
+                  q=q, pos=np.array([wrist, wrist]), angles=np.zeros((2, 3)), q_low=-1., q_high=1.,
+                  anchor_pos=wrist, anchor_rot=np.eye(3), mount_limit=1., wrist_rate=.24,
+                  angular_limit=1., bore_axis=np.array([0., 1., 0.]), spatial=True, allow_fixture_escape=True)
+    action[15] = .5
+    assert guard.verify(action, nodes, **kwargs) is None
+    assert guard.verify(action, None, **kwargs) == 'native_bore_sweep'
+    action[15] = -.5
+    assert guard.verify(action, nodes, **kwargs) == 'native_fixture_sdf'
+
+
+def test_guided_takeover_waits_for_touch_and_does_not_revert_owned_wrist_to_nominal():
+    from types import SimpleNamespace
+    from dh116.rl.routing import _guided_wrist_authority
+
+    expert = SimpleNamespace(done=False, start_mode='tabletop', peak_bore_conservative_upper_m=0.,
+                             send_staged=False, guided_owned_stage=None)
+    touch = dict(left_total_n=3., right_thumb_n=.3, right_index_n=.3)
+    assert not _guided_wrist_authority('thread_send', expert, touch)
+    expert.send_staged = True
+    lost_digit = touch | {'right_thumb_n': .035}
+    assert not _guided_wrist_authority('thread_send', expert, lost_digit)
+    assert _guided_wrist_authority('thread_send', expert, touch)
+    expert.guided_owned_stage = 'thread_send'
+    assert _guided_wrist_authority('thread_send', expert, lost_digit)
+
+
+def test_flexible_terminal_grasp_shortens_tail_without_retargeting_nominal_board():
+    from dataclasses import replace
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import _terminal_tail_station
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    bore = replace(board.bores[0].bore, axis_xyz=(-.26, .92, .29))
+    compliant = _terminal_tail_station(board.pegs[0], bore, 1., .0125, .019, short_overhang=True)
+    assert .055 <= 1. - compliant <= .075 + 1e-9

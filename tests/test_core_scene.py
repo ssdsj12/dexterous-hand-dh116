@@ -835,3 +835,46 @@ def test_two_peg_two_bore_keeps_an_alternating_route_with_material_reserve():
         assert measured['threaded'] and measured['exposed_past_exit_face_m'] >= .026
         swept = sweep_segments_against_bore(seated, slot.bore, wire_radius_m=.005)
         assert swept['segment_sweep_max_penetration_upper_bound_m'] <= .00015
+
+
+def test_low_tabletop_capture_enters_only_when_palm_target_is_reachable_and_the_pinch_is_loaded():
+    from dh116.rl.routing import _low_tabletop_capture_ready
+
+    assert not _low_tabletop_capture_ready(.327, .305, .140, .60)
+    assert not _low_tabletop_capture_ready(.327, .305, .025, .02)
+    assert not _low_tabletop_capture_ready(.318, .305, .025, .60)
+    assert _low_tabletop_capture_ready(.327, .305, .105, .60)
+
+
+def test_multibore_uses_the_low_palm_gate_before_beginning_dual_capture():
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['two_peg_two_bore']
+    positions = np.array([[.72, -.06, .380], [.72, .10, .456]])
+    pose = np.column_stack((positions, np.tile([1., 0., 0., 0.], (2, 1))))
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board, wire_length_m=1.2, anchor_station_m=.538),
+        start_mode='tabletop', wire_length_m=1.2, wire_radius_m=.005,
+        anchor_poses_wxyz=pose, initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+        routing_gate_mode='practical',
+    )
+    pads = {side: {'base_pos': positions[k], 'base_rot': np.eye(3),
+                   'pocket': np.array([.660, -.06, .325])}
+            for k, side in enumerate(('left', 'right'))}
+    contacts = {'table_n': 1., 'left_total_n': 0., 'right_thumb_n': 1., 'right_index_n': 1.,
+                'right_thumb_station_m': .70, 'right_index_station_m': .70,
+                'left_station_m': None, 'fixture_loads_n': {}}
+    wire = np.column_stack((np.full(81, .605), np.linspace(-.6, .6, 81), np.full(81, .305)))
+    expert._enter('pickup_raise_for_power', 0., pads)
+    expert.step(.10, wire, pads, contacts)
+    assert expert.stage == 'pickup_raise_for_power'
+    wire[:, 2] += .020
+    expert.step(2., wire, pads, contacts | {'right_thumb_n': 0.})
+    assert expert.stage == 'pickup_raise_for_power'
+    expert.step(2.01, wire, pads, contacts)
+    assert expert.stage == 'airborne_power_wrap'
+    assert expert.events['tabletop_low_dual_capture'] == 2.01
+    assert expert.cmd_pos[1, 2] <= positions[1, 2] + .055 + 1e-9

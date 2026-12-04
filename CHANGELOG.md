@@ -1,5 +1,13 @@
 # Changelog
 
+## R40 low tabletop capture and monotone fixture escape
+
+- Coordinate low tabletop entry with measured opposing contact, then require both hands to carry the cable during the first lift.
+- Keep the preparation controller active until the guided send can take ownership. Allow a guarded recovery move from partial contact and bounded oblique feed near the bore.
+- Check monotone fixture escape per link in the motion buffer and retain the native wire sweep and practical/strict qualification.
+- Record practical/strict outcomes of 8/10 / 8/10 core, 8/20 / 5/20 unseen and 0/4 / 0/4 multibore lanes.
+- Verify 567 CPU and CUDA tests. Record GPU occupancy with each native timing measurement.
+
 ## R39 native wide-baseline RGB routing experiment
 
 - Map partial V8.1 stereo observations into causal material-ordered wire geometry and pass detected fixtures to the native controller and FP64 guards. Record measured holds when the visual state is unavailable.

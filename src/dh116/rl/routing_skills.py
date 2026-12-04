@@ -102,7 +102,7 @@ def guided_shield_primitives(
     dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
     right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None, left_follow_scale=1.0,
     left_keepout=None, left_feed_direction=None, adapt_tip_axis=False, advance_seated_sleeve=False,
-    left_peg_support=None,
+    left_peg_support=None, allow_feed=True,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -160,15 +160,19 @@ def guided_shield_primitives(
             turn = np.cross(tip_tangent, axis)
             turn_norm = float(np.linalg.norm(turn))
             if turn_norm > 1.e-8 and tip_tangent @ axis < .76 * np.linalg.norm(tip_tangent):
-                # Pivot the gripped segment toward the channel while holding the tip
-                # outside the lip. Certify the swept wire with the rotation included.
+                # Rotate while advancing gently when the observed tangent still
+                # points into the chamfer. Certify the swept wire with the rotation.
                 omega = (.75 * dt_s / turn_norm) * turn
                 rotation_step = np.cross(omega, coast - right_wrist_pos)
                 end_shift = rotation_step[-1]
-                # Progress toward the pre-insertion standoff while aligning.
-                # Holding that position closer to the lip avoids repeated backtracking.
-                advance = .20 * wrist_step_m if tip_axial < -.012 else 0.
-                compensation = recenter + advance * axis - end_shift
+                in_funnel = (
+                    tip_radial <= bore_clearance_m + .004
+                    and tip_tangent @ axis > .15 * np.linalg.norm(tip_tangent)
+                )
+                advance = wrist_step_m * (.20 if tip_axial < -.012 else .12 if in_funnel else 0.) if allow_feed else 0.
+                up, lift = _overhang_lift(coast, material_s, right_grasp_s, axis, target_offset,
+                                          bore_center, bore_clearance_m)
+                compensation = recenter + advance * axis + (lift * up if in_funnel and allow_feed else 0.) - end_shift
                 compensation *= min(1., wrist_step_m / max(np.linalg.norm(compensation), 1.e-12))
                 local_wrist = right_anchor_rot.T @ right_wrist_rot
                 aimed = right_anchor_rot.T @ Rotation.from_rotvec(omega).as_matrix() @ right_wrist_rot
@@ -179,7 +183,7 @@ def guided_shield_primitives(
                 action[21:24] = ((angles + np.pi) % (2. * np.pi) - np.pi) / dt_s
                 displacement = right_weight[:, None] * (compensation + rotation_step)
                 yield 'guided_shield_align_tip_axis', action, coast[None] + np.array([.5, 1.])[:, None, None] * displacement
-        if not compact_rescue_only and bore_half_thickness_m > 0. and near and tangent @ axis > 0.:
+        if allow_feed and not compact_rescue_only and bore_half_thickness_m > 0. and near and tangent @ axis > 0.:
             up, sag_lift = _overhang_lift(
                 coast, material_s, right_grasp_s, axis, target_offset, bore_center, bore_clearance_m,
             )
@@ -243,10 +247,9 @@ def guided_shield_primitives(
             vertical = np.cross(lateral, axis)
             for index, angle in enumerate(np.arange(16) * (np.pi / 8.)):
                 direction = np.cos(angle) * lateral + np.sin(angle) * vertical
-                moves.extend((
-                    (f'guided_shield_retreat_compact_radial_{index}', 0., .004 * direction),
-                    (f'guided_shield_retreat_compact_advance_{index}', .002, .003 * direction),
-                ))
+                moves.append((f'guided_shield_retreat_compact_radial_{index}', 0., .004 * direction))
+                if allow_feed:
+                    moves.append((f'guided_shield_retreat_compact_advance_{index}', .002, .003 * direction))
         reasons, feed, offsets = zip(*moves, strict=True)
         feed = np.asarray(feed, dtype=np.float64)
         right_steps = np.stack(offsets) + feed[:, None] * axis
