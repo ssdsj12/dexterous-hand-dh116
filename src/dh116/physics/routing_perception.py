@@ -148,6 +148,7 @@ class RoutingBoreEstimate:
     validation: str = 'raw'
     axial_thickness_m: float | None = None
     axis_source: str | None = None
+    stereo_support: float | None = None
 
     def as_dict(self):
         return dict(
@@ -173,6 +174,7 @@ class RoutingPegEstimate:
     reason: str = 'peg_markers_not_observed'
     confidence: float = 0.
     epipolar_error_px: float | None = None
+    stereo_support: float | None = None
 
     @property
     def center_m(self):
@@ -864,7 +866,37 @@ def _dlo_bilateral_keypoint(heatmaps, supported, pair, bounds):
     return point[0], min(peaks[0][1], peaks[1][1]), abs(float(a[1] - b[1])) * .5
 
 
-def _dlo_joint_epipolar_landmark_peaks(logits, supported, bounds, *, suppress=False):
+def _dlo_peg_axis_peaks(row_score, alternatives, columns, geometry):
+    """Rank a small set of bilateral peg modes using the measured mounting direction."""
+    import torch
+    from torch.nn import functional as F
+
+    calibration, world_rotation, normal = geometry
+    fx, fy, cx, cy, cx_right, fb = calibration.unbind()
+    strength = row_score[:, 1:3]
+    local = F.max_pool1d(strength, 9, stride=1, padding=4)
+    strengths, rows = strength.masked_fill(strength < local, -torch.inf).topk(min(7, strength.shape[-1]), dim=-1)
+    modes = alternatives[:, 1:3].gather(-1, rows)
+    row_index = rows[..., None].expand(-1, -1, -1, 2)
+    left = columns[:, 0, 1:3].gather(-2, row_index).gather(-1, (modes // 2)[..., None]).squeeze(-1)
+    right = columns[:, 1, 1:3].gather(-2, row_index).gather(-1, (modes % 2)[..., None]).squeeze(-1)
+    depth = fb / (left - right - cx + cx_right).clamp_min(1.e-3)
+    camera = torch.stack(((left + .5 - cx) * depth / fx,
+                          (rows + .5 - cy) * depth / fy, depth), dim=-1)
+    world = camera @ world_rotation.T
+    delta = world[:, 1, None] - world[:, 0, :, None]
+    axial = delta @ normal
+    transverse = torch.linalg.vector_norm(delta - axial[..., None] * normal, dim=-1)
+    compatible = (axial >= .035) & (axial <= .34) & (transverse <= .035)
+    score = strengths[:, 0, :, None] + strengths[:, 1, None, :] - 125. * transverse
+    score = score.masked_fill(~compatible, -torch.inf)
+    best = score.flatten(1).argmax(-1)
+    select = torch.stack((best // rows.shape[-1], best % rows.shape[-1]), dim=-1)
+    found = score.flatten(1).gather(-1, best[:, None]).isfinite()
+    return rows.gather(-1, select[..., None]).squeeze(-1), found
+
+
+def _dlo_joint_epipolar_landmark_peaks(logits, supported, bounds, *, suppress=False, peg_geometry=None):
     """Find sparse bilateral landmark peaks on a shared calibrated epipolar row."""
     import torch
 
@@ -886,6 +918,9 @@ def _dlo_joint_epipolar_landmark_peaks(logits, supported, bounds, *, suppress=Fa
     score = score.masked_fill(~allowed, -torch.inf)
     row_score, alternatives = score.flatten(-2).max(-1)
     rows = row_score.argmax(-1)
+    if peg_geometry is not None:
+        peg_rows, found = _dlo_peg_axis_peaks(row_score, alternatives, columns, peg_geometry)
+        rows[:, 1:3] = torch.where(found, peg_rows, rows[:, 1:3])
     chosen = alternatives.gather(-1, rows[..., None]).squeeze(-1)
     sample_rows = rows[:, None, :, None, None].expand(count, 2, -1, 1, 2)
     pair_mode = torch.stack((chosen // 2, chosen % 2), dim=1)
@@ -1384,8 +1419,9 @@ def _dlo_v6_texture_matches(images, ridges, disparity_band, *, packed_correlatio
 
 _MARKERLESS_V7_WIRE = 'bilateral_markerless_full_resolution_v7'
 _MARKERLESS_V8_WIRE = 'bilateral_markerless_hd_wide_v8'
-_TEMPORAL_DEPTH_WIRE_SOURCES = (_MARKERLESS_V7_WIRE, _MARKERLESS_V8_WIRE)
-_TEMPORAL_BORE_SOURCES = ('bilateral_markerless_v7_bore_center', 'bilateral_markerless_v8_bore_center')
+_MARKERLESS_V81_WIRE = 'bilateral_markerless_hd_wide_v81'
+_TEMPORAL_DEPTH_WIRE_SOURCES = (_MARKERLESS_V7_WIRE, _MARKERLESS_V8_WIRE, _MARKERLESS_V81_WIRE)
+_TEMPORAL_BORE_SOURCES = ('bilateral_markerless_v7_bore_center', 'bilateral_markerless_v8_bore_center', 'bilateral_markerless_v9_bore_center')
 
 
 def _dlo_v7_ridge_depth(disparity, ridges, bounds):
@@ -1509,7 +1545,7 @@ def _dlo_v7_matched_fragments(traces, pair, bounds, texture, learned, *, column_
     return fragments, len(left)
 
 
-def _dlo_v6_checked_peaks(coarse, refined, confidence, supported, bounds):
+def _dlo_v6_checked_peaks(coarse, refined, confidence, supported, bounds, *, max_shift=5.):
     """Accept a local refinement only when both cameras corroborate its geometry."""
     import torch
 
@@ -1524,7 +1560,7 @@ def _dlo_v6_checked_peaks(coarse, refined, confidence, supported, bounds):
         return (safe.gather(-1, index) & inside).all(1) & (disparity >= bounds[0]) & (disparity <= bounds[1]) & (
             (xy[:, 0, :, 1] - xy[:, 1, :, 1]).abs() <= .85)
 
-    update = ((refined - coarse).abs().amax(dim=(1, 3)) <= 5.) & consistent(refined)
+    update = ((refined - coarse).abs().amax(dim=(1, 3)) <= max_shift) & consistent(refined)
     result = torch.where(update[:, None, :, None], refined, coarse)
     return result, torch.where(consistent(result)[:, None], confidence, 0.)
 
@@ -1587,7 +1623,7 @@ def _dlo_v6_wire(pair, bounds, columns, texture, height, tip, tip_xy, tip_suppor
             fragments, samples = _matched_wire_fragments(traces, pair, bounds, texture=texture)
         else:
             fragments, samples = _dlo_v7_matched_fragments(
-                traces, pair, bounds, texture, learned, column_step=5 if source_version == 8 else 3,
+                traces, pair, bounds, texture, learned, column_step=5 if source_version in (8, 9) else 3,
             )
     lines = [points for _, points in fragments]
     points = np.concatenate(lines) if lines else np.empty((0, 3))
@@ -1611,7 +1647,7 @@ def _dlo_v6_wire(pair, bounds, columns, texture, height, tip, tip_xy, tip_suppor
         occluded or len(lines) > 1, clipped,
         'observed' if terminal is not None else 'no_supported_bilateral_tip' if lines else 'no_bilateral_geometry_match',
         fraction, tip_source=source, tip_confidence=confidence,
-        source={7: _MARKERLESS_V7_WIRE, 8: _MARKERLESS_V8_WIRE}.get(source_version, _MARKERLESS_V6_WIRE),
+        source={7: _MARKERLESS_V7_WIRE, 8: _MARKERLESS_V8_WIRE, 9: _MARKERLESS_V81_WIRE}.get(source_version, _MARKERLESS_V6_WIRE),
     )
 
 
@@ -1769,6 +1805,7 @@ def load_stereo_dlo(path, *, device='cpu'):
         DLO_CHECKPOINT_SCHEMA_V6,
         DLO_CHECKPOINT_SCHEMA_V7,
         DLO_CHECKPOINT_SCHEMA_V8,
+        DLO_CHECKPOINT_SCHEMA_V9,
         DLO_V8_INPUT_SHAPE,
         StereoDLOFixtureNet,
     )
@@ -1777,7 +1814,7 @@ def load_stereo_dlo(path, *, device='cpu'):
     versions = {
         DLO_CHECKPOINT_SCHEMA: 1, DLO_CHECKPOINT_SCHEMA_V2: 2,
         DLO_CHECKPOINT_SCHEMA_V3: 3, DLO_CHECKPOINT_SCHEMA_V4: 4, DLO_CHECKPOINT_SCHEMA_V5: 5, DLO_CHECKPOINT_SCHEMA_V6: 6,
-        DLO_CHECKPOINT_SCHEMA_V7: 7, DLO_CHECKPOINT_SCHEMA_V8: 8,
+        DLO_CHECKPOINT_SCHEMA_V7: 7, DLO_CHECKPOINT_SCHEMA_V8: 8, DLO_CHECKPOINT_SCHEMA_V9: 9,
     }
     if (not isinstance(state, dict) or state.get('schema') not in versions
             or type(state.get('fuse_epipolar')) is not bool
@@ -1787,7 +1824,7 @@ def load_stereo_dlo(path, *, device='cpu'):
     version = versions[state['schema']]
     if not isinstance(shape, (list, tuple)) or len(shape) != 2 or any(type(v) is not int for v in shape):
         raise ValueError('invalid markerless stereo checkpoint resolution')
-    if version == 8:
+    if version in (8, 9):
         if tuple(shape) != DLO_V8_INPUT_SHAPE:
             raise ValueError('V8 markerless checkpoints require 1280x720 resolution')
     elif any(not 16 <= v <= 512 or v % 8 for v in shape):
@@ -1842,7 +1879,7 @@ class RoutedStereoEstimator:
         """Return independent measurements for each BCHW frame pair."""
         import torch
 
-        native_model = getattr(self.markerless_model, 'version', 1) in (6, 7, 8)
+        native_model = getattr(self.markerless_model, 'version', 1) in (6, 7, 8, 9)
         if native_model and self.calibration.rectified:
             return self._estimate_markerless_v6(left_rgb, right_rgb, self.calibration)
         left_is_byte = isinstance(left_rgb, torch.Tensor) and left_rgb.dtype == torch.uint8
@@ -2046,7 +2083,8 @@ class RoutedStereoEstimator:
         model = self.markerless_model
         fused_depth = model.version >= 7 and model.fuse_epipolar
         v7 = model.version >= 7
-        hd_wide = model.version == 8
+        hd_wide = model.version in (8, 9)
+        adaptive_fixture = model.version == 9
         device = next(model.parameters()).device
         shape = tuple(getattr(model, 'input_shape', (calibration.height, calibration.width)))
         height, width = shape
@@ -2070,12 +2108,33 @@ class RoutedStereoEstimator:
                              left_x.clamp(0, width - 1), left_x < width)
             self._v6_cache_key = cache_key
             self._v6_calibration_sha256 = reduced.sha256
+            self._v81_peg_geometry = None
+            if adaptive_fixture and self.observe_compact_peg:
+                left_k, right_k = pair.k, reduced.K_right.numpy()
+                prior = self.bore_priors[0] if self.bore_priors else None
+                direction = np.array((1., 0., 0.) if prior is None else prior.board_normal_xyz)
+                self._v81_peg_geometry = (
+                    torch.tensor([left_k[0, 0], left_k[1, 1], left_k[0, 2],
+                                  left_k[1, 2], right_k[0, 2], pair.focal_baseline],
+                                 dtype=torch.float32, device=device) * .5,
+                    torch.tensor(pair.poses[0][:3, :3], dtype=torch.float32, device=device),
+                    torch.tensor(direction / np.linalg.norm(direction), dtype=torch.float32, device=device),
+                )
         pair, bounds = self._v6_pair, self._v6_bounds
         byte_rgb = left.dtype == torch.uint8
         with torch.inference_mode():
-            left_device, right_device = (image.to(device, non_blocking=v7) for image in (left, right))
             dtype = torch.bfloat16 if hd_wide and byte_rgb and device.type == 'cuda' else torch.float32
-            images = torch.stack((left_device, right_device), dim=1).to(dtype=dtype)
+            plane = 3 * left.shape[-2] * left.shape[-1]
+            packed_views = (adaptive_fixture and byte_rgb and left.device.type == 'cpu' and right.device == left.device
+                            and left.stride() == right.stride() == (2 * plane, height * width, width, 1)
+                            and left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr()
+                            and right.storage_offset() - left.storage_offset() == plane)
+            if packed_views:
+                images = left.as_strided((len(left), 2, *left.shape[1:]), (2 * plane, plane, *left.stride()[1:]))
+                images = images.to(device, non_blocking=True).to(dtype=dtype)
+            else:
+                left_device, right_device = (image.to(device, non_blocking=v7) for image in (left, right))
+                images = torch.stack((left_device, right_device), dim=1).to(dtype=dtype)
             if byte_rgb:
                 images.mul_(1. / 255.)
                 image_bounds = None
@@ -2097,6 +2156,7 @@ class RoutedStereoEstimator:
                 prediction = model.forward_half(images, with_landmark_coordinates=False)
                 coarse_xy, confidence = _dlo_joint_epipolar_landmark_peaks(
                     prediction['landmarks'], coarse_support, (bounds[0] * .5, bounds[1] * .5), suppress=True,
+                    peg_geometry=self._v81_peg_geometry,
                 )
                 coarse_xy = 2. * coarse_xy
                 refined_xy, matching, semantic_xy = model.refine_landmarks(
@@ -2112,7 +2172,7 @@ class RoutedStereoEstimator:
                     reliable[:, 0] &= ((corr[:, 0] >= .72) & (reciprocal_error[:, 0] <= .55)) | (shift[:, 0] <= .25)
                 refined_xy = torch.where(reliable[:, None, :, None], refined_xy, semantic_xy)
             refined_xy, confidence = _dlo_v6_checked_peaks(coarse_xy, refined_xy.float(), confidence, support,
-                                                           bounds)
+                                                           bounds, max_shift=10. if adaptive_fixture else 5.)
             ridges = _dlo_v6_ridges(prediction['wire'], prediction['reliability'], support)
             texture = (_dlo_v6_texture_matches(gray, ridges, self._v6_band, packed_correlation=hd_wide)
                        if self._v6_band[0].shape[1] >= 3 else torch.full_like(ridges[:, 0, :, 0], -1.))
@@ -2123,6 +2183,13 @@ class RoutedStereoEstimator:
             if fused_depth:
                 learned = _dlo_v7_ridge_depth(prediction['disparity'], ridges, bounds)
                 channels.append(learned.flatten(1))
+            if adaptive_fixture:
+                if model.fuse_epipolar:
+                    agreement = (corr >= .48) & (reciprocal_error <= 1.25) & (shift <= 6.)
+                    fixture_support = torch.where(agreement, corr.clamp(0., 1.) * torch.exp(-.4 * reciprocal_error), 0.)
+                else:
+                    fixture_support = confidence.amin(dim=1)
+                channels.append(fixture_support)
             payload = torch.cat(channels, dim=-1)
             if image_bounds is not None:
                 payload = torch.cat((payload, image_bounds[None].expand(len(images), -1)), dim=-1)
@@ -2151,6 +2218,8 @@ class RoutedStereoEstimator:
                 if inside:
                     points[index] = position, float(xy_confidence[:, index].min()), float(row_error[index])
             depth = None
+            if adaptive_fixture:
+                fixture_support, trailing = trailing[-5:], trailing[:-5]
             if v7:
                 depth = trailing[5:].reshape(width, 2) if fused_depth else np.zeros((width, 2))
             wire = _dlo_v6_wire(pair, bounds, ridge_data.reshape(2, width, 2), horizontal, height, points[0],
@@ -2158,14 +2227,16 @@ class RoutedStereoEstimator:
                                 learned=depth)
             bore_source = (f'bilateral_markerless_v{model.version}_bore_center'
                            if v7 else 'bilateral_markerless_v6_bore_center')
-            bore = replace(_dlo_v5_bore_center(points[3], prior), source=bore_source)
+            bore = replace(_dlo_v5_bore_center(points[3], prior), source=bore_source,
+                           stereo_support=float(fixture_support[3]) if adaptive_fixture else None)
             peg = None
             if self.observe_compact_peg:
                 peg = _dlo_v5_peg_from_pair(None, None, pair, bounds, prior, landmarks=points)
                 if peg.valid:
                     if v7:
                         peg = replace(peg, reason=f'observed_markerless_v{model.version}', confidence=min(points[1][1], points[2][1]),
-                                      epipolar_error_px=float(2. * max(row_error[1], row_error[2])))
+                                      epipolar_error_px=float(2. * max(row_error[1], row_error[2])),
+                                      stereo_support=float(min(fixture_support[1:3])) if adaptive_fixture else None)
                     else:
                         peg = replace(peg, reason='observed_markerless_v6')
             estimates.append(RoutingStereoEstimate(wire, (bore,), calibration.sha256, peg,
@@ -2262,6 +2333,7 @@ class RoutingStereoTemporalFilter:
         self.time_s = timestamp_s
         self.view_depth_axis = observation.view_depth_axis_xyz
         self.v7_active = observation.wire.source in _TEMPORAL_DEPTH_WIRE_SOURCES
+        self.v81_active = observation.wire.source == _MARKERLESS_V81_WIRE
         if self.v7_active:
             self.v7_windows += 1
             self.v7_view_origin = getattr(observation, 'view_origin_xyz', None)
@@ -2308,7 +2380,47 @@ class RoutingStereoTemporalFilter:
             return self.peg_lock
         return estimate
 
-    def _v7_fixture_consensus(self, key, points, confidence, error_px):
+    def _v81_fixture_consensus(self, key, points, confidence, error_px, stereo_support):
+        previous = self.v7_fixture_fits.get(key)
+        certified = (points is not None and np.isfinite(points).all() and .70 <= confidence <= 1.
+                     and error_px is not None and 0. <= error_px <= 1.1 and stereo_support is not None
+                     and .30 <= stereo_support <= 1.)
+        if not certified:
+            return previous, 'occluded'
+        history = self.v7_fixture_samples.setdefault(key, deque(maxlen=16))
+        history.append((points, confidence * stereo_support / (1. + error_px)))
+        if len(history) < 2:
+            return None, 'awaiting_consensus'
+        samples = np.stack([sample for sample, _ in history])
+        weights = np.array([weight for _, weight in history])
+        # Evaluate full XYZ distance so a jointly shifted depth cohort cannot
+        # keep a good later cohort merged into an early biased fit.
+        delta = samples[:, None] - samples[None, :]
+        compatible = np.linalg.norm(delta, axis=-1).max(axis=-1) <= .012
+        votes = compatible @ weights
+        counts = compatible.sum(axis=-1)
+        winner = int(np.argmax(np.where(counts >= 2, votes, -np.inf)))
+        if counts[winner] < 2:
+            return previous, 'occluded'
+        rivals = votes[(~compatible[winner]) & (counts >= 2)]
+        rival = float(rivals.max()) if rivals.size else 0.
+        count = int(counts[winner])
+        if votes[winner] <= rival + .18:
+            return previous, 'occluded'
+        members = samples[compatible[winner]]
+        quality = weights[compatible[winner]]
+        center = np.median(members, axis=0)
+        for _ in range(2):
+            residual = np.linalg.norm(members - center, axis=-1).max(axis=-1)
+            center = np.average(members, axis=0, weights=quality * np.minimum(1., .004 / residual.clip(1.e-8)))
+        locked = count >= 4
+        fit = center, count, locked
+        self.v7_fixture_fits[key] = fit
+        return fit, 'locked' if locked else 'provisional'
+
+    def _v7_fixture_consensus(self, key, points, confidence, error_px, stereo_support=None):
+        if self.v81_active:
+            return self._v81_fixture_consensus(key, points, confidence, error_px, stereo_support)
         certified = (points is not None and np.isfinite(points).all()
                      and np.isfinite(confidence) and .70 <= confidence <= 1.
                      and error_px is not None and np.isfinite(error_px) and 0. <= error_px <= 1.5)
@@ -2377,7 +2489,7 @@ class RoutingStereoTemporalFilter:
     def _v7_static_bore(self, observed):
         points = observed.center_m[None] if observed.valid and observed.center_m is not None else None
         fit, state = self._v7_fixture_consensus(observed.slot, points, observed.confidence,
-                                                observed.reprojection_rms_px)
+                                                observed.reprojection_rms_px, observed.stereo_support)
         if fit is None:
             return replace(observed, valid=False, validation=state, temporal_samples=0)
         fitted, count, locked = fit
@@ -2392,7 +2504,8 @@ class RoutingStereoTemporalFilter:
         points = observed.endpoints_m if observed.valid else None
         if points is not None and not .035 <= np.linalg.norm(points[1] - points[0]) <= .34:
             points = None
-        fit, state = self._v7_fixture_consensus(None, points, observed.confidence, observed.epipolar_error_px)
+        fit, state = self._v7_fixture_consensus(None, points, observed.confidence, observed.epipolar_error_px,
+                                                observed.stereo_support)
         if fit is None:
             return replace(observed, valid=False, temporal_samples=0, reason=state + '_markerless_v7')
         endpoints, count, locked = fit
@@ -2424,7 +2537,7 @@ class RoutingStereoTemporalFilter:
                         innovation = point - predicted
                         axial = float(innovation @ ray)
                         lateral = innovation - axial * ray
-                        outlier = (abs(axial) > .035 and np.linalg.norm(lateral) <= .025
+                        outlier = (abs(axial) > (.022 if self.v81_active else .035) and np.linalg.norm(lateral) <= .025
                                    and _dlo_v7_terminal_support(wire, predicted)
                                    and not _dlo_v7_terminal_support(wire, point))
                         if outlier:
@@ -3254,3 +3367,393 @@ def identify_opposed_pad_diameter(
     ):
         return _identification_rejection(field, 'outside_light_force_band', **provenance)
     return dict(result, **provenance)
+
+
+@dataclass(frozen=True)
+class RoutingWireBeliefStep:
+    """One measured 60 Hz command transition, ending at the specified tick."""
+
+    tick: int
+    action_24d: np.ndarray
+    proprio: dict[str, np.ndarray]
+
+
+@dataclass(frozen=True)
+class RoutingWireBelief:
+    """Material-ordered wire posterior with explicit observation support."""
+
+    tick: int
+    nodes_m: np.ndarray
+    velocities_m_s: np.ndarray
+    sigma_m: np.ndarray
+    observed_mask: np.ndarray
+    tip_accepted: bool
+    rejected_observations: int
+
+    @property
+    def tip_m(self):
+        return self.nodes_m[-1]
+
+    @property
+    def estimated_length_m(self):
+        return float(np.linalg.norm(np.diff(self.nodes_m, axis=0), axis=1).sum())
+
+
+def _belief_fragments(wire):
+    if not wire.valid:
+        return ()
+    points = np.asarray(wire.points_m, dtype=float)
+    labels = np.asarray(wire.segment_ids)
+    if points.ndim != 2 or points.shape[-1] != 3 or labels.shape != (len(points),):
+        raise ValueError('wire fragments require one segment id per 3D point')
+    return tuple(block for block in np.split(points, np.flatnonzero(np.diff(labels)) + 1)
+                 if len(block) >= 2 and np.isfinite(block).all())
+
+
+def _belief_tip_measurement(wire):
+    if not wire.tip_valid or wire.tip_m is None:
+        return None
+    confidence = wire.confidence if wire.tip_confidence is None else wire.tip_confidence
+    tip = np.asarray(wire.tip_m, dtype=float)
+    return tip if tip.shape == (3,) and np.isfinite(tip).all() and confidence >= .70 else None
+
+
+def _belief_project_lengths(nodes, observed, step_m, *, iterations):
+    """Resolve excess stretch preferentially on nodes without a visual anchor."""
+    fitted = nodes.copy()
+    mobility = np.where(observed, .08, 1.)
+    for _ in range(iterations):
+        for parity in (0, 1):
+            left = np.arange(parity, len(fitted) - 1, 2)
+            right = left + 1
+            delta = fitted[right] - fitted[left]
+            distance = np.linalg.norm(delta, axis=-1)
+            correction = delta * ((distance - step_m) / np.maximum(distance, 1.e-9))[:, None]
+            left_weight = mobility[left] / (mobility[left] + mobility[right])
+            fitted[left] += left_weight[:, None] * correction
+            fitted[right] -= (1. - left_weight[:, None]) * correction
+    return fitted
+
+
+class RoutingWireBeliefFilter:
+    """Fuse ordered stereo fragments and one-step forecasts without label access.
+
+    The caller supplies exogenous transitions in capture order. A stale or
+    missing action sequence raises before updating any stored belief.
+    """
+
+    def __init__(self, predictor, wire_length_m, node_count=81, *, workspace_bounds_m=None):
+        if not np.isfinite(wire_length_m) or wire_length_m <= 0 or node_count < 3:
+            raise ValueError('positive wire length and at least three material nodes required')
+        self.predictor = predictor
+        self.material_s = np.linspace(0., wire_length_m, node_count)
+        self.step_m = float(self.material_s[1])
+        self.workspace_bounds = None if workspace_bounds_m is None else np.asarray(workspace_bounds_m, dtype=float)
+        if (self.workspace_bounds is not None and
+                (self.workspace_bounds.shape != (2, 3) or not np.isfinite(self.workspace_bounds).all()
+                 or not (self.workspace_bounds[1] > self.workspace_bounds[0]).all())):
+            raise ValueError('positive XYZ workspace extent required')
+        self.belief = None
+        self.visual_anchor = None
+
+    def _limit_workspace(self, nodes):
+        return nodes if self.workspace_bounds is None else nodes.clip(*self.workspace_bounds)
+
+    def _visual_anchor_fit(self, wire, tick):
+        fragments = _belief_fragments(wire)
+        if not fragments:
+            return None
+        seed = max(fragments, key=lambda f: np.linalg.norm(f[-1] - f[0]))
+        direction = seed[-1] - seed[0]
+        length = np.linalg.norm(direction)
+        if length < .035:
+            return None
+        direction *= (1. if direction[1] >= 0. else -1.) / length
+        cloud = np.concatenate(fragments)
+        base = seed.mean(axis=0)
+        order = np.argsort((cloud - base) @ direction, kind='stable')
+        points = cloud[order]
+        axial = (points - base) @ direction
+        off_axis = np.linalg.norm(points - base - axial[:, None] * direction, axis=1)
+        # Only fit stations on an approximately straight visible span.
+        # Keep one sample per small station bin and ignore crossing clutter.
+        keep = off_axis < .08
+        points, axial = points[keep], axial[keep]
+        if len(points) < 4:
+            return None
+        _, unique = np.unique(np.round(axial / .002).astype(int), return_index=True)
+        points = points[unique]
+        if len(points) < 4:
+            return None
+        tip = _belief_tip_measurement(wire)
+        tip_seen = False
+        if tip is not None:
+            delta = tip - points[-1]
+            axial_gap = float(delta @ direction)
+            lateral_gap = np.linalg.norm(delta - axial_gap * direction)
+            tip_seen = -.012 <= axial_gap <= .35 and lateral_gap <= .030
+            if tip_seen and axial_gap > .003:
+                points = np.vstack((points, tip))
+            elif tip_seen:
+                points[-1] = tip
+        steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        arc = np.r_[0., np.cumsum(steps)]
+        total = self.material_s[-1]
+        if arc[-1] < .08 or arc[-1] > 1.15 * total:
+            return None
+        if tip_seen:
+            arc += total - arc[-1]
+        else:
+            arc += .5 * (total - arc[-1])
+        nodes = np.stack([np.interp(self.material_s, arc, column) for column in points.T], axis=-1)
+        before = np.minimum(self.material_s - arc[0], 0.)
+        after = np.maximum(self.material_s - arc[-1], 0.)
+        nodes += (before + after)[:, None] * direction
+        observed = (np.abs(self.material_s[:, None] - arc[None]).min(axis=1) <= 1.1 * self.step_m)
+        if tip_seen:
+            nodes[-1] = tip
+            observed[-1] = True
+        sigma = np.where(observed, .005, .025)
+        return RoutingWireBelief(tick, self._limit_workspace(nodes), np.zeros_like(nodes),
+                                 sigma, observed, tip_seen, int(tip is not None and not tip_seen))
+
+    def _predict(self, previous, transition):
+        position, process_sigma = self.predictor(previous, transition)
+        position = np.asarray(position, dtype=float)
+        process_sigma = np.asarray(process_sigma, dtype=float)
+        if (position.shape != previous.nodes_m.shape or process_sigma.shape != previous.sigma_m.shape
+                or not np.isfinite(position).all() or not np.isfinite(process_sigma).all() or np.any(process_sigma < 0.)):
+            raise ValueError('invalid one-step wire position or uncertainty')
+        # Damp the carried velocity and bound the learned increment separately
+        # to prevent the residual from becoming a new velocity every tick.
+        carried = previous.velocities_m_s / 60.
+        residual = position - previous.nodes_m - carried
+        size = np.linalg.norm(residual, axis=1, keepdims=True)
+        residual *= np.minimum(1., .0008 / np.maximum(size, 1.e-12))
+        displacement = .78 * carried + residual
+        unobserved = np.zeros(len(position), dtype=bool)
+        position = self._limit_workspace(_belief_project_lengths(
+            previous.nodes_m + displacement, unobserved, self.step_m, iterations=2))
+        velocity = np.clip(60. * (position - previous.nodes_m), -.35, .35)
+        sigma = np.hypot(previous.sigma_m, np.clip(process_sigma, .0015, .035)).clip(max=.080)
+        return RoutingWireBelief(transition.tick, position, velocity, sigma, unobserved, False, 0)
+
+    @staticmethod
+    def _correspondences(nodes, points):
+        edges = np.diff(nodes, axis=0)
+        edge_sq = np.maximum(np.einsum('ij,ij->i', edges, edges), 1.e-10)
+        delta = points[:, None] - nodes[None, :-1]
+        u = (np.einsum('mni,ni->mn', delta, edges) / edge_sq).clip(0., 1.)
+        residual = delta - u[..., None] * edges
+        distance2 = np.einsum('mni,mni->mn', residual, residual)
+        row = np.arange(len(points))
+        segment = distance2.argmin(axis=1)
+        return segment + u[row, segment], residual[row, segment], np.sqrt(distance2[row, segment])
+
+    def _visual_recenter(self, nodes, fragments, confidence):
+        # Recover a coherent offset using many observed material stations.
+        # A single endpoint or an isolated hand reflection cannot move the prior.
+        if not fragments or confidence < .50:
+            return nodes
+        points = np.concatenate([fragment[np.linspace(0, len(fragment) - 1, min(64, len(fragment)),
+                                                       dtype=int)] for fragment in fragments])
+        if len(points) < 12:
+            return nodes
+        station, offsets, distance = self._correspondences(nodes, points)
+        eligible = distance <= .090
+        if eligible.sum() < max(12, .70 * len(points)):
+            return nodes
+        common = np.median(offsets[eligible], axis=0)
+        agree = eligible & (np.linalg.norm(offsets - common, axis=1) <= .016)
+        if (agree.sum() < max(12, .65 * len(points)) or np.ptp(station[agree]) * self.step_m < .20
+                or np.linalg.norm(common) < .022):
+            return nodes
+        return self._limit_workspace(nodes + .85 * common)
+
+    def _assimilate(self, prior, wire, elapsed_steps):
+        fragments = _belief_fragments(wire)
+        reference = self.visual_anchor
+        visual = self._visual_anchor_fit(wire, prior.tick) if wire.confidence >= .55 and wire.visible_length_m >= .25 else None
+        consistent = None
+        if visual is not None and reference is not None:
+            common = visual.observed_mask & reference.observed_mask
+            time_s = (prior.tick - reference.tick) / 60.
+            if common.sum() >= 12 and time_s <= .65:
+                error = np.linalg.norm(visual.nodes_m[common] - reference.nodes_m[common], axis=1)
+                if np.median(error) <= .025 + .35 * time_s:
+                    consistent = visual
+        if visual is not None:
+            self.visual_anchor = visual
+        nodes = self._visual_recenter(prior.nodes_m, fragments, wire.confidence).copy()
+        offsets = []
+        indices = []
+        rejected = 0
+        for fragment in fragments:
+            station, residuals, distance = self._correspondences(nodes, fragment)
+            index = np.rint(station).astype(int)
+            sigma = np.hypot(prior.sigma_m[index], .005)
+            good = distance <= np.minimum(3. * sigma, .035)
+            # Association follows increasing or decreasing material station.
+            # Isolated regression across a loop cannot move an earlier grasp.
+            if np.count_nonzero(good) >= 2:
+                i = np.flatnonzero(good)
+                signed = station[i] if station[i[-1]] >= station[i[0]] else -station[i]
+                good[i] &= signed >= np.maximum.accumulate(signed) - .9
+            rejected += int(np.count_nonzero(~good))
+            offsets.extend(residuals[good])
+            indices.extend(index[good])
+        tip = _belief_tip_measurement(wire)
+        tip_accepted = False
+        if tip is not None:
+            residual = tip - nodes[-1]
+            # Full endpoint displacement is needed here, unlike an unlabelled
+            # centerline sample whose tangential station is uncertain.
+            gate = min(.028, 3. * float(np.hypot(prior.sigma_m[-1], .006)))
+            tip_distance = np.linalg.norm(residual)
+            tip_accepted = tip_distance <= gate
+            if not tip_accepted and fragments and tip_distance <= .065:
+                endpoints = [fragment[j] for fragment in fragments for j in (0, -1)]
+                supported_end = max(endpoints, key=lambda endpoint: endpoint[1])
+                tip_accepted = np.linalg.norm(tip - supported_end) <= .016
+            rejected += int(not tip_accepted)
+        displacement = np.zeros_like(nodes)
+        observed = np.zeros(len(nodes), dtype=bool)
+        if indices:
+            indices = np.asarray(indices)
+            offsets = np.asarray(offsets)
+            for i in np.unique(indices):
+                displacement[i] = np.median(offsets[indices == i], axis=0)
+                observed[i] = True
+        if consistent is not None and observed.sum() < .30 * len(nodes):
+            # Repeated stereo support restores lost stations while hidden
+            # samples remain in the predictive state.
+            regain = consistent.observed_mask & ~observed
+            difference = consistent.nodes_m[regain] - nodes[regain]
+            distance = np.linalg.norm(difference, axis=1, keepdims=True)
+            displacement[regain] = difference * np.minimum(1., .16 / np.maximum(distance, 1.e-9))
+            observed[regain] = True
+        if tip is not None and not tip_accepted and consistent is not None and consistent.tip_accepted and reference.tip_accepted:
+            tip_dt = (prior.tick - reference.tick) / 60.
+            tip_accepted = np.linalg.norm(tip - reference.tip_m) <= .018 + .30 * tip_dt
+            rejected -= int(tip_accepted)
+        if tip_accepted:
+            tip_scale = min(1., .16 / max(float(np.linalg.norm(residual)), 1.e-9))
+            displacement[-1] = residual * tip_scale
+            observed[-1] = True
+
+        variance = np.square(prior.sigma_m)
+        noise = .004 + .006 * (1. - np.clip(wire.confidence, 0., 1.))
+        gain = (variance / (variance + noise ** 2)).clip(.15, .80)
+        corrections = displacement * gain[:, None]
+        if observed.any():
+            # A bounded, continuous correction between observed anchors fills
+            # a hidden span without inventing extra visual measurements.
+            stations = self.material_s[observed]
+            index = np.searchsorted(stations, self.material_s)
+            left = stations[np.maximum(index - 1, 0)]
+            right = stations[np.minimum(index, len(stations) - 1)]
+            distance = np.minimum(abs(self.material_s - left), abs(self.material_s - right))
+            for axis in range(3):
+                values = corrections[observed, axis]
+                corrections[~observed, axis] = (
+                    np.interp(self.material_s, stations, values) * np.exp(-distance / .22)
+                )[~observed]
+        nodes += corrections
+        nodes = self._limit_workspace(_belief_project_lengths(nodes, observed, self.step_m, iterations=3))
+        sigma = np.sqrt(np.where(observed, np.maximum((1. - gain) * variance, .003 ** 2), variance))
+        velocity = np.clip(.7 * prior.velocities_m_s + .25 * corrections * (60. / elapsed_steps), -.35, .35)
+        return RoutingWireBelief(prior.tick, nodes, velocity, sigma, observed, tip_accepted, rejected)
+
+    def update(self, wire, *, tick, transitions=()):
+        """Initialize visually or update with each real action between observations."""
+        steps = tuple(transitions)
+        if isinstance(tick, (bool, np.bool_)) or not isinstance(tick, (int, np.integer)) or tick < 0:
+            raise ValueError('tick must be a nonnegative integer')
+        if self.belief is None:
+            if steps:
+                raise ValueError('visual initialization cannot consume prior actions')
+            self.belief = self._visual_anchor_fit(wire, tick)
+            self.visual_anchor = self.belief
+            return self.belief
+        elapsed = tick - self.belief.tick
+        if elapsed <= 0 or len(steps) != elapsed or any(
+                not isinstance(step, RoutingWireBeliefStep) or step.tick != self.belief.tick + i
+                for i, step in enumerate(steps, 1)):
+            raise ValueError('strictly consecutive transitions between visual timestamps are required')
+        for step in steps:
+            action = np.asarray(step.action_24d)
+            if action.shape != (24,) or not np.isfinite(action).all() or np.any(np.abs(action) > 1.000001):
+                raise ValueError('transition requires one finite bounded applied action_24d')
+        predicted = self.belief
+        for step in steps:
+            predicted = self._predict(predicted, step)
+        self.belief = self._assimilate(predicted, wire, elapsed)
+        return self.belief
+
+
+class CosseratBeliefPredictor:
+    """Use the frozen action-chunk v2 checkpoint for exactly one control step."""
+
+    _required = {
+        'wrist_pos': (2, 3), 'wrist_rot': (2, 4), 'wrist_angular_vel': (2, 3), 'active_q': (2, 6),
+        'pad_poses': (2, 6, 7), 'per_finger_n': (2, 5), 'palm_n': (2,),
+        'fixtures': (6, 13), 'material': (5,),
+    }
+    _optional = {'pad_contact_xyz': (2, 6, 3), 'contact_normal': (2, 6, 3),
+                 'per_finger_n_mask': (2, 5), 'palm_n_mask': (2,)}
+
+    def __init__(self, model, material_s, *, device='cpu'):
+        if getattr(model, 'architecture', None) != 'v2' or not getattr(model, 'action_chunk', False):
+            raise ValueError('one-step prediction requires the action-chunk Cosserat-FGN v2 checkpoint')
+        self.model = model.to(device).eval().requires_grad_(False)
+        self.material_s = np.asarray(material_s, dtype=np.float32)
+        if (self.material_s.ndim != 1 or len(self.material_s) < 3 or self.material_s[0] != 0.
+                or not np.isfinite(self.material_s).all() or not (np.diff(self.material_s) > 0.).all()):
+            raise ValueError('material stations must increase from zero')
+        self.device = device
+
+    @classmethod
+    def from_checkpoint(cls, path, material_s, *, device='cpu'):
+        from dh116.rl.routing_mpc import load_routing_mpc
+
+        return cls(load_routing_mpc(path, device, variant='full').model, material_s, device=device)
+
+    def __call__(self, belief, transition):
+        import torch
+
+        proprio = transition.proprio
+        keys = proprio.keys()
+        known = self._required | self._optional
+        if self._required.keys() - keys or keys - known.keys():
+            raise ValueError('belief predictor only accepts the declared exogenous sensor channels')
+        state = {}
+        for k, value in proprio.items():
+            value = np.asarray(value)
+            if value.shape != known[k] or not np.isfinite(value).all():
+                raise ValueError(f'invalid exogenous field {k}')
+            state[k] = value
+        for field in ('per_finger_n', 'palm_n'):
+            mask = state.pop(field + '_mask', None)
+            if mask is not None:
+                if mask.dtype != np.dtype(bool):
+                    raise ValueError(f'{field} mask must be boolean')
+                state[field] = np.where(mask, state[field], 0.)
+        if len(belief.nodes_m) != len(self.material_s):
+            raise ValueError('belief and predictor material stations have different sizes')
+        state.update(nodes_xyz=belief.nodes_m, nodes_vel=belief.velocities_m_s, rest_material_s=self.material_s,
+                     anchor_s=np.asarray(-1.), anchor_xyz=np.zeros(3))
+        # A zero vector denotes no measured normal. It supplies no direction.
+        state.setdefault('contact_normal', np.zeros((2, 6, 3)))
+        state['applied_action'] = np.asarray(transition.action_24d)
+        values = tuple(state.values())
+        packed = np.concatenate([v.reshape(-1) for v in values], dtype=np.float32)
+        with torch.inference_mode():
+            device_values = torch.from_numpy(packed).to(self.device).split([v.size for v in values])
+            tensors = {k: part.reshape((1, *v.shape))
+                       for (k, v), part in zip(state.items(), device_values, strict=True)}
+            action = tensors.pop('applied_action')[:, None]
+            forecast = self.model(tensors, action)
+            position = forecast['positions'][0, :, 0].mean(dim=0)
+            sigma = forecast['position_std'][0, 0].amax(dim=-1, keepdim=True)
+            packed = torch.cat((position, sigma), dim=1).cpu().numpy()
+        return packed[:, :3], packed[:, 3]

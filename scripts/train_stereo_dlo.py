@@ -668,20 +668,25 @@ def import_native(args):
     target.write_text(json.dumps(manifest, indent=2, allow_nan=False) + '\n')
 
 
-def load_split(output, split, *, manifest=None):
+def load_split(output, split, *, manifest=None, include=None):
     base = output / 'dataset' / split
+    paths = sorted(base.glob('*.npy')) if include is None else [base / f'{name}.npy' for name in include]
     if manifest is not None:
-        for name, expected in manifest['splits'][split]['arrays'].items():
-            if sha(base / name) != expected:
-                raise ValueError(f'dataset SHA changed: {base / name}')
-    fields = {p.stem: np.load(p, mmap_mode='r') for p in sorted(base.glob('*.npy'))}
+        expected = manifest['splits'][split]['arrays']
+        verified = (base / name for name in expected) if include is None else paths
+        for path in verified:
+            if sha(path) != expected[path.name]:
+                raise ValueError(f'dataset SHA changed: {path}')
+    fields = {path.stem: np.load(path, mmap_mode='r') for path in paths}
     if manifest is not None:
         bounds = manifest['splits'][split]
-        if (any(len(array) != bounds['frames'] for array in fields.values())
-                or np.min(fields['scene_id']) != bounds['first_seed']
-                or np.max(fields['scene_id']) != bounds['last_seed']
-                or ('scene_ids' in bounds and list(np.unique(fields['scene_id'])) != bounds['scene_ids'])):
-            raise ValueError(f'dataset scene bounds disagree: {split}')
+        if any(len(array) != bounds['frames'] for array in fields.values()):
+            raise ValueError(f'dataset frame counts disagree: {split}')
+        if 'scene_id' in fields:
+            ids = fields['scene_id']
+            if (np.min(ids) != bounds['first_seed'] or np.max(ids) != bounds['last_seed']
+                    or ('scene_ids' in bounds and list(np.unique(ids)) != bounds['scene_ids'])):
+                raise ValueError(f'dataset scene bounds disagree: {split}')
     return fields
 
 
@@ -706,15 +711,18 @@ def _native_fit_scope(manifest):
     return sha256(payload.encode()).hexdigest()
 
 
-def balanced_appearance_order(profiles, rng):
-    """Cover every native frame and assign equal exposure to each captured domain."""
+def balanced_appearance_order(profiles, rng, *, multipliers=None):
+    """Cover every native frame, adding sampled exposures within each profile."""
     groups = [np.flatnonzero(profiles == i) for i in range(len(STAGES))]
     if not all(len(group) for group in groups):
         raise ValueError('balanced native fit requires training data for every appearance profile')
     count = max(map(len, groups))
+    counts = (count,) * len(groups) if multipliers is None else tuple(math.ceil(count * x) for x in multipliers)
+    if len(counts) != len(groups) or any(n < len(group) for n, group in zip(counts, groups, strict=True)):
+        raise ValueError('appearance exposure must retain every native training frame')
     balanced = [
-        np.concatenate((rng.permutation(group), rng.choice(group, count - len(group))))
-        for group in groups
+        np.concatenate((rng.permutation(group), rng.choice(group, n - len(group))))
+        for group, n in zip(groups, counts, strict=True)
     ]
     return rng.permutation(np.concatenate(balanced))
 
@@ -1032,7 +1040,7 @@ def _hd_validation_profiles(output, original):
     return profiles, dict(profile_counts=counts, extension_source_sha256=sha256(scope).hexdigest())
 
 
-def _v6_landmark_geometry(xy, targets, *, validation=False):
+def _v6_landmark_geometry(xy, targets, *, validation=False, emphasize_occlusion=False):
     """Measure calibrated Euclidean and native-pixel disparity error on visible pairs."""
     import torch
     import torch.nn.functional as F
@@ -1060,6 +1068,10 @@ def _v6_landmark_geometry(xy, targets, *, validation=False):
     if validation:
         disparity_loss = (disparity - true_disparity).abs()
     row_loss = F.smooth_l1_loss(v[:, 0], v[:, 1], reduction='none', beta=.20)
+    if emphasize_occlusion:
+        landmark_weight = xy.new_tensor([1.50, 1.45, 1.30, 1.0, .85])
+        known = known * landmark_weight
+        paired = paired * landmark_weight
     localization = (pixels * known).sum() / known.sum().clamp_min(1)
     spatial = .25 * distance / .020 + .30 * disparity_loss + .12 * row_loss
     return .40 * localization + (spatial * paired).sum() / paired.sum().clamp_min(1)
@@ -1074,16 +1086,20 @@ def _v6_loss(model, prediction, targets, *, validation=False):
               for key in ('wire', 'reliability', 'tangent', 'landmarks', 'landmark_xy')}
     base_targets = {key: value for key, value in targets.items() if key != 'disparity'}
     loss = stereo_dlo_loss(inputs, base_targets)
+    hd_hard_examples = model.version == 9
     if 'disparity' in prediction and 'disparity' in targets:
         wire_targets = {**targets, 'wire': targets['disparity_valid']}
-        loss = loss + .25 * metric_wire_depth_loss(prediction['disparity'], wire_targets, calibrate_pixels=True)
+        depth_weight = .38 if hd_hard_examples else .25
+        loss = loss + depth_weight * metric_wire_depth_loss(prediction['disparity'], wire_targets, calibrate_pixels=True)
     truth = targets['landmark_xy']
     coarse = inputs['landmark_xy'].detach()
     if not validation:
         # Use the measured coarse mode when local, and teach the refiner a
         # finite recovery neighborhood while global heatmaps are still learning.
-        on_target = ((coarse - truth).abs().amax(dim=(1, 3)) <= 2.6)[:, None, :, None]
-        jitter = (torch.rand_like(truth) * 2. - 1.) * 2.0
+        seed_limit = 6.0 if hd_hard_examples else 2.6
+        jitter_limit = 4.0 if hd_hard_examples else 2.0
+        on_target = ((coarse - truth).abs().amax(dim=(1, 3)) <= seed_limit)[:, None, :, None]
+        jitter = (torch.rand_like(truth) * 2. - 1.) * jitter_limit
         nearby = torch.where(on_target, coarse, truth + jitter)
     else:
         nearby = coarse
@@ -1102,8 +1118,9 @@ def _v6_loss(model, prediction, targets, *, validation=False):
         native_classification = .08 * (positive + negative)
     else:
         native_classification = .18 * (positive + negative)
-    return (loss + native_classification + .45 * native_wire_center_loss(inputs, targets)
-            + _v6_landmark_geometry(refined, targets, validation=validation))
+    center_weight = .58 if hd_hard_examples else .45
+    return (loss + native_classification + center_weight * native_wire_center_loss(inputs, targets)
+            + _v6_landmark_geometry(refined, targets, validation=validation, emphasize_occlusion=hd_hard_examples))
 
 
 def _native_size(value):
@@ -1152,13 +1169,13 @@ def fit(args):
     ds_manifest = validate_manifest(args.output)
     native = ds_manifest['schema'] == NATIVE_SCHEMA
     version = args.model_version or (2 if native else 1)
-    if native and version in (3, 4, 5, 6, 7, 8):
+    if native and version in (3, 4, 5, 6, 7, 8, 9):
         from dh116.physics.stereo_dlo_net import (
             DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
-            DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8,
+            DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8, DLO_CHECKPOINT_SCHEMA_V9,
         )
         model_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
-                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6, 7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8}[version]
+                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6, 7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8, 9: DLO_CHECKPOINT_SCHEMA_V9}[version]
         if not ds_manifest.get('require_native_resolution'):
             raise ValueError('high-resolution training requires an auditable native-resolution dataset import')
     elif native and version == 2:
@@ -1167,15 +1184,16 @@ def fit(args):
     elif not native and version == 1:
         model_schema = DLO_CHECKPOINT_SCHEMA
     else:
-        raise ValueError('native splits require V2–V8, and constructed splits require V1')
+        raise ValueError('native splits require V2–V8.1, and constructed splits require V1')
     shape = [ds_manifest['height'], ds_manifest['width']]
     train_data = load_split(args.output, 'train', manifest=ds_manifest)
     val_data = load_split(args.output, 'validation', manifest=ds_manifest)
-    balanced = version in (4, 5, 6, 7, 8)
-    v5_geometry = version in (5, 6, 7, 8)
-    v6_native = version in (6, 7, 8)
+    balanced = version in (4, 5, 6, 7, 8, 9)
+    v5_geometry = version in (5, 6, 7, 8, 9)
+    v6_native = version in (6, 7, 8, 9)
     v7 = version >= 7
-    hd_wide = version == 8
+    hd_hard_examples = (1., 1.16, 1., 1.23) if version == 9 else None
+    hd_wide = version in (8, 9)
     translation_limit = (56, 32) if hd_wide else (28, 18)
     validation_profiles = selection = None
     if hd_wide:
@@ -1250,7 +1268,8 @@ def fit(args):
         begin = perf_counter()
         for epoch in range(args.epochs):
             model.train()
-            order = balanced_appearance_order(appearance, rng) if balanced else rng.permutation(len(train_data['rgb']))
+            order = (balanced_appearance_order(appearance, rng, multipliers=hd_hard_examples)
+                     if balanced else rng.permutation(len(train_data['rgb'])))
             for j in range(0, len(order), args.batch):
                 rgb, targets = tensor_batch(batch_data, order[j:j + args.batch], args.device,
                                             fixture_disparity=args.fixture_disparity or native,
@@ -1351,7 +1370,7 @@ def fit(args):
                                 initialization=initialization)
                 if native:
                     metadata.update(input_height=shape[0], input_width=shape[1], fit_scope_sha256=_native_fit_scope(ds_manifest))
-                if version in (3, 4, 5, 6, 7, 8):
+                if version in (3, 4, 5, 6, 7, 8, 9):
                     metadata.update(inference_amp='bfloat16', best_epoch=epoch + 1,
                                     checkpoint_selection=('appearance-macro paired-visible metric validation' if balanced
                                                           else 'fixed paired-visible metric validation'))
@@ -1362,12 +1381,15 @@ def fit(args):
                                     training_epoch_exposures=len(order))
                 if v6_native:
                     metadata.update(training_recipe=(
+                                        'hard-appearance-hd-wide-calibrated-v8.1' if version == 9 else
                                         'balanced-native-hd-wide-calibrated-v8' if hd_wide else
                                         'balanced-native-calibrated-translation-and-metric-v7' if v7
                                         else 'balanced-native-wire-and-paired-landmark-v6'),
                                     validation_profiles=selection['profile_counts'],
                                     selection_validation_scope_sha256=selection['extension_source_sha256'],
                                     training_epochs_planned=args.epochs)
+                if hd_hard_examples is not None:
+                    metadata['appearance_exposure_multipliers'] = dict(zip(STAGES, hd_hard_examples, strict=True))
                 if v7:
                     metadata.update(native_translation_xy_px=list(translation_limit), dense_wire_metric_supervised=dense_wire,
                                     training_device_cache=args.cache_train_on_device)
@@ -1534,6 +1556,153 @@ def _gpu_processes():
 
 
 
+def _read_r36_lane_zero_trace(path):
+    # Load only actuation/proprio/tactile. Wire positions and velocities
+    # are labels outside this API.
+    fields = (
+        'time_s', 'applied_action_24d', 'wrist_poses_wxyz', 'measured_load_fields', 'measured_loads_n',
+        'right_pad_sites_m', 'right_mesh_names', 'right_mesh_poses_wxyz',
+        'right_active_joint_measured_rad', 'left_active_joint_measured_rad',
+    )
+    with np.load(path, allow_pickle=False) as source:
+        trace = {field: source[field] for field in fields}
+    total = len(trace['time_s'])
+    sizes = dict(applied_action_24d=(total, 24), wrist_poses_wxyz=(total, 2, 7),
+                 measured_loads_n=(total, 8), right_pad_sites_m=(total, 3, 3),
+                 right_mesh_poses_wxyz=(total, len(trace['right_mesh_names']), 7),
+                 right_active_joint_measured_rad=(total, 6), left_active_joint_measured_rad=(total, 6))
+    if total < 2 or not np.allclose(trace['time_s'], np.arange(total) / 60., atol=6.e-6, rtol=0.):
+        raise ValueError(f'archived wrist and action data lack a contiguous 60 Hz clock: {path}')
+    if any(trace[key].shape != size or not np.isfinite(trace[key]).all() for key, size in sizes.items()):
+        raise ValueError(f'archived telemetry shape or finite value mismatch: {path}')
+    if not np.allclose(np.linalg.norm(trace['wrist_poses_wxyz'][..., 3:], axis=-1), 1.0, atol=.002, rtol=0.):
+        raise ValueError(f'archived wrists do not carry normalized WXYZ rotations: {path}')
+
+    pad_labels = ('finger14_link', 'finger23_link', 'finger33_link', 'finger43_link', 'finger53_link', 'base_link')
+    order = [trace['right_mesh_names'].tolist().index('right.' + name) for name in pad_labels]
+    right = trace['right_mesh_poses_wxyz'][:, order]
+    pads = np.zeros((total, 2, 6, 7), dtype=np.float32)
+    pads[:, 0, 5] = trace['wrist_poses_wxyz'][:, 0]
+    pads[:, 1] = right
+    centers = pads[..., :3].copy()
+    centers[:, 1, :2] = trace['right_pad_sites_m'][:, :2]
+    measured_labels = trace['measured_load_fields'].tolist()
+
+    forces = np.zeros((total, 2, 5), dtype=np.float32)
+    palms = np.zeros((total, 2), dtype=np.float32)
+    forces[:, 1, 0] = trace['measured_loads_n'][:, measured_labels.index('right_thumb_n')]
+    forces[:, 1, 1] = trace['measured_loads_n'][:, measured_labels.index('right_index_n')]
+    palms[:, 0] = trace['measured_loads_n'][:, measured_labels.index('left_palm_n')]
+
+    return dict(total_ticks=total, applied_action_24d=trace['applied_action_24d'],
+                wrist=trace['wrist_poses_wxyz'],
+                active_q=np.stack((trace['left_active_joint_measured_rad'], trace['right_active_joint_measured_rad']), 1),
+                pad_poses=pads, pad_contact_xyz=centers, per_finger_n=forces, palm_n=palms)
+
+
+def _r36_telemetry_transition(archive, tick):
+    """Return inputs measured at tick and the action executed from tick to tick+1."""
+    from scipy.spatial.transform import Rotation
+
+    if not 0 <= tick < archive['total_ticks'] - 1:
+        raise IndexError('a transition requires a measured source and a following tick')
+    wrist = archive['wrist'][tick]
+    angular_velocity = np.zeros((2, 3), dtype=np.float32)
+    if tick > 0:
+        order = [4, 5, 6, 3]
+        now = Rotation.from_quat(wrist[:, order])
+        prior = Rotation.from_quat(archive['wrist'][tick - 1][:, order])
+        angular_velocity[:] = (now * prior.inv()).as_rotvec() * 60.
+    proprioception = {key: archive[key][tick].copy() for key in (
+        'active_q', 'pad_poses', 'pad_contact_xyz', 'per_finger_n', 'palm_n'
+    )}
+    proprioception.update(wrist_pos=wrist[:, :3].copy(), wrist_rot=wrist[:, 3:].copy(),
+                          wrist_angular_vel=angular_velocity, contact_normal=np.zeros((2, 6, 3), dtype=np.float32))
+    return archive['applied_action_24d'][tick].copy(), proprioception
+
+
+def _r36_replay_telemetry(output, manifest, retained):
+    """Bind the lane-zero applied actions and measurements to exact held-out RGB windows."""
+    by_scene, scene_ids, evidence, coverage = {}, {}, {}, {}
+    routing = 'src/dh116/rl/routing.py'
+    lifecycle = 'src/dh116/env/lifecycle.py'
+    # These archived implementations prove that lane zero originates at
+    # world zero, and the window-n camera capture precedes action n.
+    source_bindings = {
+        routing: '52de5d413a9a54b0792d84412c9a7ca33d0e333e33f5b260586d5904033a301c',
+        lifecycle: '1860cd9643d18a7479eb6e6e13776766a30f9a48a995c0a771d5952e23d5d81f',
+    }
+    for split, entry in manifest['splits'].items():
+        rows = []
+        for capture in entry['native_captures']:
+            run = Path(capture['path'])
+            directory = run / 'native/stereo_dataset'
+            journal = directory / 'frames.jsonl'
+            digest = sha(journal)
+            if digest != capture['journal_sha256']:
+                raise ValueError(f'camera journal hash mismatch: {run}')
+            scope = [json.loads(line) for line in journal.read_text().splitlines()]
+            for row in scope:
+                key = _native_trajectory_key(row, capture['metadata'], run)
+                scene = scene_ids.setdefault(key, len(scene_ids) + 1)
+                rows.append((scene, row['window']))
+            if split not in STAGES:
+                continue
+            attempt_path, native_path = run / 'attempt.json', run / 'native/result.json'
+            freeze_path = run / 'native/source_freeze_audit.json'
+            attempt_hash, native_hash, freeze_hash = sha(attempt_path), sha(native_path), sha(freeze_path)
+            attempt, native, freeze = (json.loads(path.read_text()) for path in (attempt_path, native_path, freeze_path))
+            camera_manifest = directory / 'manifest.json'
+            camera_hash = sha(camera_manifest)
+            camera = json.loads(camera_manifest.read_text())
+            if (camera_hash != capture['manifest_sha256'] or camera['frames_sha256'] != digest
+                    or camera['source_attempt_sha256'] != attempt_hash
+                    or freeze.get('admissible') is not True or freeze['attempt_sha256'] != attempt_hash
+                    or attempt['trials'] != 1 or attempt['num_envs'] != 2 or attempt['nodes'] != 81
+                    or any(attempt['source_sha256'].get(k) != v or freeze['source_sha256'].get(k) != v
+                           for k, v in source_bindings.items())):
+                raise ValueError(f'camera and telemetry archives do not share the certified native clock: {run}')
+            trace_path = run / 'trajectory_lane0.npz'
+            trace_hash = sha(trace_path)
+            if native['acquisition']['trajectory_lane0_sha256'] != trace_hash:
+                raise ValueError(f'native action-trace hash mismatch: {run}')
+            archive = _read_r36_lane_zero_trace(trace_path)
+            for row in scope:
+                tick = row['window']
+                if (row['trial'] != 0 or row['lane'] not in (0, 1) or tick < 0
+                        or tick >= archive['total_ticks'] or row['sdk_step'] != 2 + 8 * tick
+                        or not math.isclose(row['physical_time_s'], tick / 60., abs_tol=8.e-6)):
+                    raise ValueError(f'native camera SDK tick mismatch: {run}, row: {row["file"]}')
+                if row['lane'] == 0:
+                    key = _native_trajectory_key(row, capture['metadata'], run)
+                    by_scene[(split, scene_ids[key])] = archive
+            evidence[str(run)] = dict(trajectory_sha256=trace_hash, native_result_sha256=native_hash,
+                                      attempt_sha256=attempt_hash, source_freeze_sha256=freeze_hash,
+                                      camera_manifest_sha256=camera_hash, frame_journal_sha256=digest,
+                                      controls=archive['total_ticks'])
+        if split not in STAGES:
+            continue
+        rows.sort()
+        folder = output / 'dataset' / split
+        actual_scene = np.load(folder / 'scene_id.npy', allow_pickle=False)
+        actual_ticks = np.load(folder / 'frame.npy', allow_pickle=False)
+        if (not np.array_equal(actual_scene, [row[0] for row in rows])
+                or not np.array_equal(actual_ticks, [row[1] for row in rows])):
+            raise ValueError(f'telemetry order does not match the sealed dataset order: {split}')
+        usable = sum((split, rows[index][0]) in by_scene for index in retained[split])
+        coverage[split] = dict(frames=len(retained[split]), recorded_lane0=usable,
+                               unavailable_other_lanes=len(retained[split]) - usable)
+
+    return by_scene, dict(
+        source_bindings=source_bindings, recordings=evidence, frames=coverage, rate_hz=60,
+        clock='RGB window n is observed before its action; predict window n from executed actions [m, n)',
+        measured_tactile={'left': ['palm'], 'right': ['thumb', 'index']},
+        measured_tactile_mask=[[False] * 5 + [True], [True, True, False, False, False, False]],
+        measured_pad_pose_mask=[[False] * 5 + [True], [True] * 6],
+        unobserved='missing force/normal zero fill and missing left digits absent via zero quaternion; no label read',
+    )
+
+
 def _exact_state_holdout_scope(output, manifest, audit):
     """Rebuild hashed capture ordering and exclude exactly the source-bound train/val repeats."""
     receipt = json.loads(audit.read_text())
@@ -1578,12 +1747,205 @@ def _exact_state_holdout_scope(output, manifest, audit):
 
 
 def _deployed_forward(model, views):
-    if model.version not in (3, 4, 5, 6, 7, 8):
+    if model.version not in (3, 4, 5, 6, 7, 8, 9):
         return model(views)
     import torch
 
     with torch.autocast(device_type=views.device.type, dtype=torch.bfloat16, enabled=views.is_cuda):
-        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6, 7, 8)))
+        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6, 7, 8, 9)))
+
+
+def _verified_artifact(reference):
+    path = Path(reference['path'])
+    if sha(path) != reference['sha256']:
+        raise ValueError(f'archive digest changed: {path}')
+    return path
+
+
+def _r36_frozen_predictor(registry, device):
+    from dh116.physics.routing_perception import CosseratBeliefPredictor
+
+    release = json.loads(_verified_artifact(registry['routing_release_r31']['core_innovations']).read_text())
+    ref = release['innovation_1']['reference']
+    evidence = json.loads(_verified_artifact(ref).read_text())
+    row, = (row for row in evidence['architecture_comparison']['rows']
+            if row['method'] == 'v2_full_R19_same_R18_data')
+    tip = row['clean_tip_mae_mm'][0]
+    metrics_ref = row['checkpoint']['source']
+    metrics = _verified_artifact(metrics_ref)
+    if _verified_artifact(tip['source']) != metrics:
+        raise ValueError('frozen checkpoint and H1 metric have different provenance')
+    result = json.loads(metrics.read_text())['variants']['full']
+    if result['test']['geometry']['H1']['tip_mae_mm'] != tip['value']:
+        raise ValueError('registered H1 metric differs from the archived result')
+    checkpoint_ref = dict(path=str(metrics.with_name('full.pt')), sha256=row['checkpoint']['value'])
+    checkpoint = _verified_artifact(checkpoint_ref)
+    if result['checkpoint_sha256'] != checkpoint_ref['sha256']:
+        raise ValueError('registered and archived Cosserat-FGN checkpoints disagree')
+    material_path = Path('configs/tasks/routing.json')
+    rod = json.loads(material_path.read_text())['nominal_wire']
+    radius, ei, density = rod['radius_m'], rod['bend_stiffness_n_m2'], rod['linear_density_kg_m']
+    length = rod['length_m']
+    material = np.array([radius, (ei / (9.81 * density)) ** (1. / 3.), ei, 0., density], dtype=np.float32)
+    predictor = CosseratBeliefPredictor.from_checkpoint(checkpoint, np.linspace(0., length, 81), device=device)
+    return predictor, material, dict(checkpoint=checkpoint_ref, metric_source=ref, history_h1_tip_mae_mm=tip['value'],
+                                     nominal_material_config=dict(path=str(material_path), sha256=sha(material_path)))
+
+
+def _r36_visual_fixtures(observation):
+    fixtures = np.zeros((6, 13), dtype=np.float32)
+    fixtures[:, 6] = -1.
+    fixtures[0, 2] = .300
+    fixtures[0, 5:7] = (1., 0.)
+    peg = observation.peg
+    if peg is not None and peg.valid:
+        fixtures[1] = (*peg.center_m, *peg.axis_xyz, 1., 1., 0., .016, .5 * peg.length_m, 0., 0.)
+    bore = observation.bores[0] if observation.bores else None
+    if bore is not None and bore.valid:
+        axis = (0., 1., 0.) if bore.axis_xyz is None else bore.axis_xyz
+        fixtures[4] = (*bore.center_m, *axis, 2., 0., .008, .020,
+                       .5 * (bore.axial_thickness_m or .004), 0., 0.)
+    return fixtures
+
+
+class _R36BeliefReplay:
+    def __init__(self, predictor, material, telemetry, transition_type):
+        self.predictor = predictor
+        self.material = material
+        self.telemetry = telemetry
+        self.transition_type = transition_type
+        self.trackers = {}
+        self.initialization_ticks = {}
+        self.fixtures = {}
+        self.frame_ms, self.step_ms, self.final_step_ms, self.serial_ms = [], [], [], []
+        self.eligible_frames = 0
+
+    def forecast(self, estimate, transition):
+        start = perf_counter()
+        result = self.predictor(estimate, transition)
+        self.step_ms.append(1000 * (perf_counter() - start))
+        return result
+
+    def update(self, domain, scene_id, tick, observation, *, observation_ms=None):
+        from dh116.physics.routing_perception import RoutingWireBeliefFilter
+
+        key = (domain, scene_id)
+        archive = self.telemetry.get(key)
+        if archive is None:
+            return None
+        self.eligible_frames += 1
+        start = perf_counter()
+        if key not in self.trackers:
+            self.trackers[key] = RoutingWireBeliefFilter(
+                self.forecast, wire_length_m=float(self.predictor.material_s[-1]), node_count=81,
+                workspace_bounds_m=((.15, -.78, .24), (.96, .80, 1.05)))
+        tracker = self.trackers[key]
+        transitions = []
+        if tracker.belief is not None:
+            for previous in range(tracker.belief.tick, tick):
+                action, proprio = _r36_telemetry_transition(archive, previous)
+                proprio.update(fixtures=self.fixtures[key], material=self.material)
+                transitions.append(self.transition_type(previous + 1, action, proprio))
+        update_start = perf_counter()
+        step_count = len(self.step_ms)
+        posterior = tracker.update(observation.wire, tick=tick, transitions=tuple(transitions))
+        if posterior is not None:
+            self.initialization_ticks.setdefault(scene_id, tick)
+        update_ms = 1000. * (perf_counter() - update_start)
+        # Previous transitions would run as their commands arrive with a live 60 Hz telemetry stream.
+        earlier_steps_ms = sum(self.step_ms[step_count:-1])
+        last_update_ms = max(0., update_ms - earlier_steps_ms)
+        self.final_step_ms.append(last_update_ms)
+        if observation_ms is not None:
+            self.serial_ms.append(observation_ms + last_update_ms)
+        # The frame-n fixture estimate may condition only transitions starting at n.
+        self.fixtures[key] = _r36_visual_fixtures(observation)
+        self.frame_ms.append(1000 * (perf_counter() - start))
+        return posterior
+
+
+def _r36_score_visibility(truth, k, poses, disparity, baseline):
+    """Apply capture-generated occlusion labels exclusively in the scoring pass."""
+    h, w = disparity.shape[-2:]
+    visible = np.ones(len(truth), dtype=bool)
+    samples = np.stack(np.meshgrid(np.arange(-1, 2), np.arange(-1, 2)), axis=-1).reshape(-1, 2)
+    for eye in range(2):
+        uv, depth = _project_native(truth, k[eye], poses[eye])
+        xy = np.rint(uv).astype(int)
+        active = (depth > 0.) & (xy >= 0).all(axis=1) & (xy < [w, h]).all(axis=1)
+        d = xy[:, None] + samples
+        d = np.clip(d, [0, 0], [w - 1, h - 1])
+        raster = disparity[eye, d[..., 1], d[..., 0]]
+        fb = float(k[eye, 0, 0] * baseline)
+        z = np.divide(fb, raster, where=raster > 0., out=np.full(raster.shape, np.inf))
+        visible &= active & (np.abs(z - depth[:, None]) <= .012).any(axis=1)
+    return visible
+
+
+def _r36_belief_metrics(data, records, replay, frames):
+    values = {key: [] for key in ('visible_nodes', 'occluded_nodes', 'all_nodes', 'tip',
+                                  'visual_visible_paired', 'belief_visible_paired',
+                                  'visual_tip_paired', 'belief_tip_paired', 'estimated_length_m',
+                                  'visual_length_m', 'observed_coverage', 'supported_arclength_fraction')}
+    rejected, accepted, eligible = 0, 0, 0
+    for index, observation, posterior in records:
+        if posterior is None:
+            continue
+        truth = data['wire_truth'][index]
+        if posterior.nodes_m.shape != truth.shape:
+            raise ValueError('full-wire score requires identical material node stations')
+        error = 1000. * np.linalg.norm(posterior.nodes_m - truth, axis=1)
+        if data['depth_occlusion_labels'][index]:
+            visible = _r36_score_visibility(truth, data['k'][index], data['poses'][index],
+                                            data['disparity'][index], data['calibration_baseline_m'][index])
+            values['visible_nodes'].extend(error[visible].tolist())
+            values['occluded_nodes'].extend(error[~visible].tolist())
+            if observation.wire.valid and visible.any():
+                points = observation.wire.points_m
+                # Score both methods on the same native-visible material nodes.
+                # Breaks between stereo fragments never count as reconstructed wire.
+                joined = np.diff(observation.wire.segment_ids) == 0
+                if joined.any():
+                    vector = np.diff(points, axis=0)[joined]
+                    delta = truth[visible, None] - points[:-1][None, joined]
+                    squared = np.maximum(np.einsum('ij,ij->i', vector, vector), 1.e-12)
+                    along = np.clip(np.einsum('mni,ni->mn', delta, vector) / squared, 0., 1.)
+                    distance = np.linalg.norm(delta - along[..., None] * vector, axis=-1)
+                    values['visual_visible_paired'].extend((1000. * distance.min(axis=1)).tolist())
+                    values['belief_visible_paired'].extend(error[visible].tolist())
+            eligible += 1
+        values['all_nodes'].extend(error.tolist())
+        values['tip'].append(float(error[-1]))
+        values['estimated_length_m'].append(posterior.estimated_length_m)
+        values['visual_length_m'].append(observation.wire.visible_length_m if observation.wire.valid else 0.)
+        values['observed_coverage'].append(float(posterior.observed_mask.mean()))
+        supported = posterior.observed_mask[:-1] & posterior.observed_mask[1:]
+        values['supported_arclength_fraction'].append(float(supported.mean()))
+        if observation.wire.tip_valid:
+            values['visual_tip_paired'].append(float(1000 * np.linalg.norm(observation.wire.tip_m - truth[-1])))
+            values['belief_tip_paired'].append(float(error[-1]))
+        accepted += int(posterior.tip_accepted)
+        rejected += posterior.rejected_observations
+
+    mae = {f'{key}_mae_mm': float(np.mean(values[key])) if values[key] else None for key in (
+        'visible_nodes', 'occluded_nodes', 'all_nodes', 'tip', 'visual_tip_paired', 'belief_tip_paired',
+        'visual_visible_paired', 'belief_visible_paired')}
+    tip_gain = (mae['visual_tip_paired_mae_mm'] - mae['belief_tip_paired_mae_mm']
+                if values['visual_tip_paired'] else None)
+    return dict(**mae, frames=frames, telemetry_eligible_frames=replay.eligible_frames,
+                belief_valid_frames=len(values['tip']), visibility_scored_frames=eligible,
+                visual_initialization_ticks=replay.initialization_ticks,
+                visible_nodes=len(values['visible_nodes']), occluded_nodes=len(values['occluded_nodes']),
+                tip_paired_frames=len(values['visual_tip_paired']), tip_paired_mae_improvement_mm=tip_gain,
+                paired_visible_nodes=len(values['visual_visible_paired']), accepted_visual_tips=accepted,
+                rejected_observations=rejected,
+                **{key: float(np.mean(values[key])) if values[key] else None for key in (
+                    'estimated_length_m', 'visual_length_m', 'observed_coverage', 'supported_arclength_fraction')},
+                **{f'{key}_within_{mm}mm_frames': sum(value <= mm for value in values[key])
+                   for key in ('tip', 'visual_tip_paired', 'belief_tip_paired') for mm in (5, 10)},
+                fusion_sampled_frame_ms=_percentiles(replay.frame_ms), predict_control_step_ms=_percentiles(replay.step_ms),
+                final_predict_and_update_ms=_percentiles(replay.final_step_ms),
+                serial_rgb_and_final_update_ms=_percentiles(replay.serial_ms))
 
 
 def evaluate(args):
@@ -1595,7 +1957,7 @@ def evaluate(args):
     from dh116.physics.vision import StereoCalibration
 
     cv2.setNumThreads(1)
-    if args.model_version in (4, 5, 6, 7, 8):
+    if args.model_version in (4, 5, 6, 7, 8, 9):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     native = manifest['schema'] == NATIVE_SCHEMA
@@ -1604,23 +1966,34 @@ def evaluate(args):
     shape = [manifest['height'], manifest['width']]
     if not native and cal.to_dict() != manifest['calibration']:
         raise ValueError('evaluation calibration differs from generated scene calibration')
-    models, model_selection = {}, {}
-    for kind in ('single_view_heads', 'stereo'):
-        checkpoint = (args.checkpoint_dir or args.output) / f'{kind}.pt'
+    models, model_selection, checkpoint_paths = {}, {}, {}
+    model_specs = [(kind, (args.checkpoint_dir or args.output) / f'{kind}.pt', args.model_version, kind == 'stereo')
+                   for kind in ('single_view_heads', 'stereo')]
+    registry = None
+    if args.model_version == 9:
+        registry = json.loads(Path('configs/runtime/readiness.json').read_text())
+        baseline = registry['routing_r34_hd_wide_perception']['training_checkpoints']
+        model_specs = [
+            ('single_view_heads', _verified_artifact(baseline['single_view_heads']), 8, False),
+            ('stereo_v8', _verified_artifact(baseline['stereo']), 8, True),
+            model_specs[-1],
+        ]
+    for kind, checkpoint, model_version, fuse_epipolar in model_specs:
+        checkpoint_paths[kind] = checkpoint
         state = torch.load(checkpoint, weights_only=True, map_location='cpu')
         expected_schema = DLO_CHECKPOINT_SCHEMA_V2 if native else DLO_CHECKPOINT_SCHEMA
-        if native and args.model_version in (3, 4, 5, 6, 7, 8):
+        if native and model_version in (3, 4, 5, 6, 7, 8, 9):
             from dh116.physics.stereo_dlo_net import (
                 DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
-                DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8,
+                DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8, DLO_CHECKPOINT_SCHEMA_V9,
             )
             expected_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
                                5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6,
-                               7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8}[args.model_version]
+                               7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8, 9: DLO_CHECKPOINT_SCHEMA_V9}[model_version]
         fit_proof = (state.get('fit_scope_sha256') == _native_fit_scope(manifest) if native
                      else state.get('dataset_sha256') == ds_sha)
         if (state['schema'] != expected_schema or not fit_proof
-                or state['input_shape'] != shape or state['fuse_epipolar'] != (kind == 'stereo')):
+                or state['input_shape'] != shape or state['fuse_epipolar'] != fuse_epipolar):
             raise ValueError(f'incompatible {kind} training proof')
         models[kind] = load_stereo_dlo(checkpoint, device=args.device)
         model_selection[kind] = {field: state[field] for field in (
@@ -1631,27 +2004,35 @@ def evaluate(args):
     retained, holdout_scope = (None, None)
     if args.state_overlap_audit is not None:
         retained, holdout_scope = _exact_state_holdout_scope(args.output, manifest, args.state_overlap_audit)
-    if args.model_version in (6, 7, 8) and (retained is None or args.eval_frames is not None):
+    if args.model_version in (6, 7, 8, 9) and (retained is None or args.eval_frames is not None):
         raise ValueError('V6/V7 final evaluation requires the complete exact-state holdout with its audit')
     on_cuda = torch.device(args.device).type == 'cuda'
     inventory = _gpu_processes() if on_cuda else []
     results = {}
+    belief_results = {}
+    if args.with_belief:
+        from dh116.physics.routing_perception import RoutingWireBeliefStep
+
+        predictor, material, frozen_model = _r36_frozen_predictor(registry, args.device)
+        telemetry, telemetry_evidence = _r36_replay_telemetry(args.output, manifest, retained)
     calibrations = set()
     estimator_cache = {}
     prior = BoreFitPrior('bore_0', (0.514621, 0.480, .575), measure_thickness=True) if native else BoreFitPrior(
         'bore_0', (.195, -.030, .65), forward_hint_xyz=(0., 0., 1.), measure_thickness=True)
     priors = (prior,)
+    workspace_prior = (BoreFitPrior('bore_0', (.55, 0., .6), measure_thickness=True),) if native else priors
     lo, hi = ((.45, 1.8) if native else (.35, 1.1))
     workspace = ((.15, -.78, .24), (.96, .80, 1.05)) if native else None
     with torch.inference_mode():
         for split in STAGES:
-            data = load_split(args.output, split, manifest=manifest)
-            obs = {key: _empty_metrics(v7_native=args.model_version in (7, 8)) for key in ('color_markers', *models)}
+            input_fields = ('rgb', 'scene_id', 'frame', 'k', 'poses', 'calibration_baseline_m')
+            data = load_split(args.output, split, manifest=manifest, include=input_fields if native else None)
+            obs = {key: _empty_metrics(v7_native=args.model_version in (7, 8, 9)) for key in ('color_markers', *models)}
             timings = {key: [] for key in obs}
             ray_audit = {key: {field: [] for field in ('centerline', 'tip', 'peg', 'bore')} for key in obs}
             temporal = {
-                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6, 7, 8))
-                for kind in models if args.model_version in (5, 6, 7, 8) or kind == 'stereo'
+                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6, 7, 8, 9))
+                for kind in models if args.model_version in (5, 6, 7, 8, 9) or kind == 'stereo'
             }
             indices = range(len(data['rgb'])) if retained is None else retained[split]
             if args.eval_frames is not None:
@@ -1659,13 +2040,16 @@ def evaluate(args):
             n = len(indices)
             first = indices[0]
             warmup = torch.from_numpy(np.array(data['rgb'][first:first+1])).to(args.device)
-            if args.model_version not in (6, 7, 8):
+            if args.model_version not in (6, 7, 8, 9):
                 warmup = warmup.float().div_(255.)
             for model in models.values():
                 for _ in range(12):
                     _deployed_forward(model, warmup)
             if on_cuda:
                 torch.cuda.synchronize(args.device)
+            predictions = []
+            replay = (_R36BeliefReplay(predictor, material, telemetry, RoutingWireBeliefStep)
+                      if args.with_belief else None)
             for frame_index in indices:
                 # Calibration is a sensor/rig input; no fixture state is passed to any estimator.
                 if native:
@@ -1679,36 +2063,57 @@ def evaluate(args):
                 if calibration_key not in estimator_cache:
                     calibrations.add(cal.sha256)
                     estimator_cache[calibration_key] = {
-                        kind: RoutedStereoEstimator(cal, near_m=lo, far_m=hi, bore_priors=priors,
+                        kind: RoutedStereoEstimator(cal, near_m=lo, far_m=hi,
+                                                    bore_priors=workspace_prior if args.model_version == 9 and kind == 'stereo' else priors,
                                                     workspace_bounds_m=workspace, observe_compact_peg=True,
                                                     markerless_model=model)
                         for kind, model in (('color_markers', None), *models.items())
                     }
                 estimates = estimator_cache[calibration_key]
-                truth, xyz = data['wire_truth'][frame_index], data['fixture_truth'][frame_index]
+                rgb_outputs, posterior = {}, None
                 raw = np.array(data['rgb'][frame_index:frame_index + 1])
                 for kind, estimator in estimates.items():
                     begin = perf_counter()
                     rgb = torch.from_numpy(raw)
-                    if args.model_version not in (6, 7, 8):
+                    if args.model_version not in (6, 7, 8, 9):
                         rgb = rgb.float().div_(255.)
                     detected = estimator.estimate(rgb[:, 0], rgb[:, 1])[0]
                     if kind in temporal:
                         detected = temporal[kind].update(detected, timestamp_s=float(data['frame'][frame_index]) / 60.,
                                                    trial=int(data['scene_id'][frame_index]))
-                    timings[kind].append(1000 * (perf_counter() - begin))
+                    observation_ms = 1000 * (perf_counter() - begin)
+                    timings[kind].append(observation_ms)
+                    rgb_outputs[kind] = detected
+                    if kind == 'stereo' and replay is not None:
+                        posterior = replay.update(split, int(data['scene_id'][frame_index]),
+                                                  int(data['frame'][frame_index]), detected, observation_ms=observation_ms)
+                predictions.append((frame_index, rgb_outputs, posterior))
+            # Truth and visibility labels are first opened after the entire causal replay for this domain.
+            if native:
+                score_fields = ('wire_truth', 'fixture_truth')
+                if replay is not None:
+                    score_fields += ('disparity', 'depth_occlusion_labels')
+                data.update(load_split(args.output, split, manifest=manifest, include=score_fields))
+            for frame_index, rgb_outputs, _ in predictions:
+                truth, xyz = data['wire_truth'][frame_index], data['fixture_truth'][frame_index]
+                for kind, detected in rgb_outputs.items():
                     projection = _record_error(obs[kind], detected, truth, xyz)
-                    if args.model_version in (7, 8):
-                        _record_ray_decomposition(ray_audit[kind], detected, truth, xyz, poses[0, :3, 3], projection)
+                    if args.model_version in (7, 8, 9):
+                        origin = data['poses'][frame_index, 0, :3, 3]
+                        _record_ray_decomposition(ray_audit[kind], detected, truth, xyz, origin, projection)
+            if replay is not None:
+                scored = ((index, outputs['stereo'], posterior) for index, outputs, posterior in predictions)
+                belief_results[split] = _r36_belief_metrics(data, scored, replay, n)
+                print(split, 'belief', json.dumps(belief_results[split]), flush=True)
             results[split] = {key: dict(**_means(value, n), rgb_to_3d_ms=_percentiles(timings[key]))
                               for key, value in obs.items()}
-            if args.model_version in (7, 8):
+            if args.model_version in (7, 8, 9):
                 for key in obs:
                     results[split][key]['left_camera_ray_error'] = _ray_decomposition(ray_audit[key])
             print(split, json.dumps(results[split], ensure_ascii=False), flush=True)
-    if args.model_version in (6, 7, 8) and on_cuda:
+    if args.model_version in (6, 7, 8, 9) and on_cuda:
         gpu_forward = _gpu_forward_conditions(args, models, manifest, retained)
-        _write_forward_latency(args, torch, gpu_forward, holdout_scope, inventory)
+        _write_forward_latency(args, torch, gpu_forward, holdout_scope, inventory, checkpoint_paths)
         for split, latencies in gpu_forward.items():
             for method in results[split]:
                 results[split][method]['gpu_forward_ms'] = latencies.get(method, _percentiles([]))
@@ -1720,10 +2125,10 @@ def evaluate(args):
                   source_sha256=sha(Path(__file__)),
                   network_sha256=sha(Path('src/dh116/physics/stereo_dlo_net.py')),
                   perception_sha256=sha(Path('src/dh116/physics/routing_perception.py')),
-                  checkpoint_sha256={k: sha((args.checkpoint_dir or args.output) / f'{k}.pt') for k in models},
-                  checkpoint_bytes={k: ((args.checkpoint_dir or args.output) / f'{k}.pt').stat().st_size for k in models},
+                  checkpoint_sha256={k: sha(p) for k, p in checkpoint_paths.items()},
+                  checkpoint_bytes={k: p.stat().st_size for k, p in checkpoint_paths.items()},
                   evaluation_domain=manifest['simulator'], input_shape=shape,
-                  network_version=next(iter(models.values())).version, model_selection=model_selection,
+                  network_version=models['stereo'].version, model_selection=model_selection,
                   timing_gpu=torch.cuda.get_device_name() if on_cuda else None,
                   timing_gpu_uuid=os.environ.get('CUDA_VISIBLE_DEVICES') if on_cuda else None,
                   timing_host=_benchmark_cpu_settings(torch),
@@ -1731,17 +2136,27 @@ def evaluate(args):
                   gpu_processes_before=inventory, gpu_processes_after=after, benchmark_pid=os.getpid(),
                   modes=dict(color_markers='original RGB thresholds and marker pose fitting',
                              single_view_heads=(f'independent per-eye neural heads with common V{args.model_version} reconstruction and lock'
-                                                if args.model_version in (5, 6, 7, 8) else
+                                                if args.model_version in (5, 6, 7, 8, 9) else
                                                 'shared independent per-eye neural heads and stereo triangulation'),
                              stereo='two-scale epipolar fusion and calibrated reconstruction with temporal lock'),
                   conditions=results, holdout_scope=holdout_scope)
-    if args.model_version == 8:
+    if args.model_version == 9:
+        report['modes'].update(stereo_v8='frozen R34 stereo on the same holdout',
+                               single_view_heads='frozen R34 independent heads on the same holdout')
+    if args.with_belief:
+        report['physics_visual_belief'] = dict(
+            conditions=belief_results, frozen_model=frozen_model, telemetry=telemetry_evidence,
+            score_visibility='bilateral archived depth-tested wire label near GT node and within 12mm in depth; scoring only',
+            qualification='causal replay on recorded lanes; no actuation or full 859-frame fusion claim',
+            timing_scope=('sampled fusion includes all causal inter-frame steps; final_predict_and_update_ms isolates '
+                          'last 60Hz forecast plus assimilation without replaying earlier transitions'))
+    if args.model_version in (8, 9):
         report['stereo_baseline_m'] = manifest['stereo_baseline_m']
         report['native_resolution_wh'] = [manifest['width'], manifest['height']]
         for condition in results.values():
             for row in condition.values():
                 row['centerline_within_10mm_rate'] = row['centerline_within_10mm_frames'] / row['frames']
-    if args.model_version in (6, 7, 8) and on_cuda:
+    if args.model_version in (6, 7, 8, 9) and on_cuda:
         report['gpu_forward_scope'] = 'CUDA events on uploaded uint8 RGB, including GPU normalization and model forward_half'
     if native:
         report['capture_exit_codes'] = {split: [row['exit_code'] for row in entry['native_captures']]
@@ -1765,11 +2180,11 @@ def _gpu_forward_conditions(args, models, manifest, retained):
     record = {}
     with torch.inference_mode():
         for split in STAGES:
-            rgb = load_split(args.output, split, manifest=manifest)['rgb']
+            rgb = load_split(args.output, split, manifest=manifest, include=('rgb',))['rgb']
             rows = range(len(rgb)) if retained is None else retained[split]
-            rows = rows if args.model_version in (6, 7, 8) else rows[:120]
+            rows = rows if args.model_version in (6, 7, 8, 9) else rows[:120]
             views = torch.from_numpy(np.array(rgb[list(rows)], copy=True)).to(args.device)
-            if args.model_version not in (6, 7, 8):
+            if args.model_version not in (6, 7, 8, 9):
                 views = views.float().div_(255.)
             record[split] = {}
             for kind, model in models.items():
@@ -1788,16 +2203,18 @@ def _gpu_forward_conditions(args, models, manifest, retained):
     return record
 
 
-def _write_forward_latency(args, torch, record, holdout_scope, inventory_before):
+def _write_forward_latency(args, torch, record, holdout_scope, inventory_before, checkpoint_paths=None):
     inventory_after = _gpu_processes()
     admitted = bool(inventory_after) and all(
         row.split(',')[0].strip() == str(os.getpid()) for row in inventory_before + inventory_after)
-    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version in (6, 7, 8)
+    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version in (6, 7, 8, 9)
                    else 'prepared normalized/calibrated RGB; native model output')
+    if checkpoint_paths is None:
+        checkpoint_paths = {kind: (args.checkpoint_dir or args.output) / f'{kind}.pt'
+                            for kind in ('single_view_heads', 'stereo')}
     report = dict(schema='dh116-stereo-dlo-forward-latency-v1', isolated_gpu=admitted, device=torch.cuda.get_device_name(),
                   dataset_manifest_sha256=sha(args.output / 'dataset/manifest.json'),
-                  checkpoint_sha256={kind: sha((args.checkpoint_dir or args.output) / f'{kind}.pt')
-                                     for kind in ('single_view_heads','stereo')},
+                  checkpoint_sha256={kind: sha(path) for kind, path in checkpoint_paths.items()},
                   gpu_processes_before=inventory_before, gpu_processes_after=inventory_after, pid=os.getpid(),
                   timing_host=_benchmark_cpu_settings(torch), measurement=f'CUDA events on {description}',
                   per_condition_ms=record, holdout_scope=holdout_scope)
@@ -1810,7 +2227,7 @@ def benchmark(args):
 
     if torch.device(args.device).type != 'cuda':
         raise ValueError('forward latency benchmark requires a CUDA device')
-    if args.model_version in (4, 5, 6, 7, 8):
+    if args.model_version in (4, 5, 6, 7, 8, 9):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     retained, holdout_scope = (None, None)
@@ -1831,7 +2248,7 @@ def main():
     parser.add_argument('--native-size', type=_native_size, default=(NATIVE_WIDTH, NATIVE_HEIGHT))
     parser.add_argument('--stereo-baseline-m', type=float, help='Verify native capture baseline and calibration digest.')
     parser.add_argument('--require-native-resolution', action='store_true')
-    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6, 7, 8))
+    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6, 7, 8, 9))
     parser.add_argument('--cache-train-on-device', action='store_true',
                         help='Cache immutable V7 training arrays on the selected CUDA card.')
     parser.add_argument('--validation-extension', type=Path,
@@ -1840,6 +2257,8 @@ def main():
     parser.add_argument('--reuse-fitted-from', type=Path,
                         help='Reuse verified train and validation arrays during the full native import.')
     parser.add_argument('--checkpoint-dir', type=Path)
+    parser.add_argument('--with-belief', action='store_true',
+                        help='Replay the frozen Cosserat-FGN v2 on verified R34 telemetry after V8.1 inference.')
     parser.add_argument('--native-run', action='append', default=[])
     parser.add_argument('--seed', type=int, default=24)
     parser.add_argument('--workers', type=int, default=8)
@@ -1860,6 +2279,8 @@ def main():
                         help='For V3, initialize shape-compatible weights from a verified V2 fit.')
     parser.add_argument('--device', default='cuda:0')
     args = parser.parse_args()
+    if args.with_belief and (args.command != 'evaluate' or args.model_version != 9):
+        parser.error('--with-belief requires V8.1 evaluation (--model-version 9)')
     if args.stereo_baseline_m is not None and (args.command != 'import-native' or not args.require_native_resolution
                                                or not math.isfinite(args.stereo_baseline_m) or args.stereo_baseline_m <= 0):
         parser.error('--stereo-baseline-m requires native-resolution import and a positive finite baseline')
@@ -1870,7 +2291,7 @@ def main():
         parser.error('positive sizes and step budgets are required')
     if args.allow_v2_transfer and (args.command != 'fit' or args.model_version != 3 or args.warm_checkpoints is None):
         parser.error('--allow-v2-transfer requires V3 fit with --warm-checkpoints')
-    if args.cache_train_on_device and (args.command != 'fit' or args.model_version not in (7, 8)):
+    if args.cache_train_on_device and (args.command != 'fit' or args.model_version not in (7, 8, 9)):
         parser.error('--cache-train-on-device requires a V7 or V8 fit')
     if args.keep_validation_candidates and args.command != 'fit':
         parser.error('--keep-validation-candidates applies only to fit')

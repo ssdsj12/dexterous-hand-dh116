@@ -1941,3 +1941,365 @@ def test_v8_residual_matching_recovers_wide_fractional_prior_in_both_eyes():
     torch.testing.assert_close(disparity[0, 1, 0, :, 41], torch.full((2,), 24.), atol=.2, rtol=0.)
     # A left-edge ray cannot correspond to a pixel outside the right image.
     assert (disparity[0, 0, 0, :, 0] == 0.).all()
+
+
+def test_v81_native_outputs_keep_v8_dense_and_sparse_contracts():
+    from dh116.physics.stereo_dlo_net import DLO_V8_INPUT_SHAPE, StereoDLOFixtureNet
+
+    model = StereoDLOFixtureNet(version=9).eval()
+    assert model.input_shape == DLO_V8_INPUT_SHAPE
+    # A bounded crop exercises the same fully convolutional route as native HD.
+    pair = torch.randint(0, 256, (1, 2, 3, 48, 96), dtype=torch.uint8,
+                         generator=torch.Generator().manual_seed(92))
+    with torch.inference_mode():
+        pred = model.forward_half(pair)
+        refined, support = model.refine_landmarks(pred, pred['landmark_xy'], return_support=True)
+        assert torch.isfinite(model.native_tip_support(pred, refined)).all()
+    assert pred['wire'].shape == (1, 2, 48, 96)
+    assert pred['disparity'].shape == pred['wire'].shape
+    assert pred['landmarks'].shape == (1, 2, 5, 24, 48)
+    assert pred['native_landmarks'].shape == (1, 2, 5, 48, 96)
+    assert refined.shape == (1, 2, 5, 2)
+    assert support.shape == (1, 5, 3)
+    assert torch.isfinite(support).all()
+    assert torch.isfinite(pred['disparity']).all()
+
+
+def test_v81_landmark_refinement_recovers_eight_pixel_disparity_error():
+    from dh116.physics.stereo_dlo_net import StereoDLOFixtureNet
+
+    model = StereoDLOFixtureNet(version=9).eval()
+    left = torch.randn(5, 24, 128, generator=torch.Generator().manual_seed(38))
+    right = torch.roll(left, shifts=-32, dims=-1)
+    views = torch.cat((torch.stack((left, right))[None], torch.ones(1, 2, 1, 24, 128)), dim=2)
+    xy = torch.tensor([[[[76.5, 12.5]], [[52.5, 12.5]]]]).expand(1, 2, 5, 2)
+    pred = dict(native_landmarks=torch.zeros(1, 2, 5, 24, 128), native_features=views)
+    with torch.inference_mode():
+        refined, support = model.refine_landmarks(pred, xy, return_support=True)
+    # The two rays initially miss by eight full-resolution pixels. Their shared
+    # calibrated row should stay fixed while the disparity correction recovers.
+    disparity = refined[:, 0, :, 0] - refined[:, 1, :, 0]
+    torch.testing.assert_close(disparity, torch.full((1, 5), 32.), atol=.3, rtol=0.)
+    torch.testing.assert_close(refined[..., 1], xy[..., 1])
+    assert (support[..., 0] > .95).all()
+
+
+def test_v81_hard_appearance_sampling_covers_each_training_frame():
+    import numpy as np
+    from scripts.train_stereo_dlo import balanced_appearance_order
+
+    profiles = np.repeat(np.arange(4), [9, 8, 7, 9])
+    rng = np.random.default_rng(88)
+    order = balanced_appearance_order(profiles, rng, multipliers=(1., 1.20, 1., 1.25))
+    np.testing.assert_array_equal(np.unique(order), np.arange(len(profiles)))
+    np.testing.assert_array_equal(np.bincount(profiles[order]), [9, 11, 9, 12])
+
+
+def _belief_wire(points, tip, *, fragments=None):
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingWireEstimate
+
+    points = np.asarray(points, dtype=float)
+    ids = np.zeros(len(points), dtype=int) if fragments is None else np.asarray(fragments, dtype=int)
+    edges = np.diff(points, axis=0)
+    visible = np.linalg.norm(edges[np.diff(ids) == 0], axis=1).sum()
+    return RoutingWireEstimate(
+        points, ids, float(visible), None if tip is None else np.asarray(tip, dtype=float),
+        None if tip is None else np.array([0., 1., 0.]), bool(len(points)), tip is not None, .95,
+        fragments is not None, False, 'observed', .95, tip_confidence=.95,
+    )
+
+
+def test_routing_belief_filter_is_causal_and_keeps_occluded_material():
+    import numpy as np
+    import pytest
+    from dh116.physics.routing_perception import RoutingWireBeliefFilter, RoutingWireBeliefStep
+
+    nodes = np.stack((np.zeros(81), np.linspace(-.5, .5, 81), np.full(81, .34)), axis=-1)
+    shifts = [.00065, .00075]
+    calls = []
+
+    def predict(previous, step):
+        calls.append((previous.tick, step.tick))
+        coords = previous.nodes_m + [step.action_24d[0], 0., 0.]
+        return coords, np.full(81, .001)
+
+    tracker = RoutingWireBeliefFilter(predict, wire_length_m=1.)
+    assert tracker.update(_belief_wire(nodes, nodes[-1]), tick=0).tip_accepted
+    actions = [RoutingWireBeliefStep(i, np.r_[dx, np.zeros(23)], {}) for i, dx in enumerate(shifts, 1)]
+    actual = nodes + [sum(shifts), 0., 0.]
+    fragments = np.r_[actual[:21], actual[60:]]
+    ids = np.repeat([0, 1], [21, 21])
+    with pytest.raises(ValueError, match='consecutive'):
+        tracker.update(_belief_wire(fragments, actual[-1]), tick=2, transitions=actions[1:])
+    estimate = tracker.update(_belief_wire(fragments, actual[-1]), tick=2, transitions=actions)
+    assert calls == [(0, 1), (1, 2)]
+    assert not estimate.observed_mask[21:60].any()
+    assert estimate.observed_mask[:21].all() and estimate.observed_mask[60:].all()
+    np.testing.assert_allclose(estimate.nodes_m, actual, atol=.0002)
+    assert estimate.sigma_m[40] > estimate.sigma_m[0]
+
+
+def test_routing_belief_rejects_foreground_tip_without_losing_visible_updates():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingWireBeliefFilter, RoutingWireBeliefStep
+
+    nodes = np.stack((np.zeros(81), np.linspace(-.5, .5, 81), np.full(81, .34)), axis=-1)
+    tracker = RoutingWireBeliefFilter(lambda frame, step: (frame.nodes_m, np.full(81, .001)), 1.)
+    tracker.update(_belief_wire(nodes, nodes[-1]), tick=0)
+    preserved = nodes[60:] + [0., 0., .004]
+    spurious = nodes[-1] + [-.070, 0., 0.]
+    updated = tracker.update(
+        _belief_wire(preserved, spurious), tick=1, transitions=[RoutingWireBeliefStep(1, np.zeros(24), {})],
+    )
+    assert not updated.tip_accepted and updated.rejected_observations >= 1
+    assert updated.observed_mask[65]
+    assert 0. < updated.nodes_m[65, 2] - nodes[65, 2] <= .004
+    assert np.linalg.norm(updated.nodes_m[-1] - nodes[-1]) < .010
+
+
+def test_v81_peg_peaks_prefer_an_axis_consistent_bilateral_alternative():
+    import torch
+    from dh116.physics.routing_perception import _dlo_joint_epipolar_landmark_peaks
+
+    scores = torch.full((1, 2, 5, 32, 80), -8.)
+    scores[0, 0, 1, 10, 26] = 8.
+    scores[0, 1, 1, 10, 16] = 8.
+    scores[0, 0, 2, 11, 40] = 5.
+    scores[0, 1, 2, 11, 30] = 5.
+    scores[0, 0, 2, 24, 67] = 9.
+    scores[0, 1, 2, 24, 57] = 9.
+    geometry = (torch.tensor([100., 100., 20., 16., 20., 10.]), torch.eye(3), torch.tensor([1., 0., 0.]))
+    xy, confidence = _dlo_joint_epipolar_landmark_peaks(
+        scores, None, (6, 15), suppress=True, peg_geometry=geometry,
+    )
+    torch.testing.assert_close(xy[0, :, 2, 0], torch.tensor([40.5, 30.5]))
+    assert (confidence[0, :, 2] > .9).all()
+
+
+def test_v81_fixture_lock_revises_late_depth_evidence_and_ignores_occlusion():
+    from dataclasses import replace
+    import numpy as np
+    from dh116.physics.routing_perception import (
+        RoutingBoreEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter, RoutingWireEstimate,
+    )
+
+    tracker = RoutingStereoTemporalFilter(())
+    position = np.array([.35, .20, .80])
+    wire = RoutingWireEstimate(np.empty((0, 3)), np.empty(0, dtype=int), 0., None, None,
+                               False, False, 0., False, False, 'empty', 0.,
+                               source='bilateral_markerless_hd_wide_v81')
+    bore = RoutingBoreEstimate('bore_0', position, np.array([0., 1., 0.]), position,
+                               valid=True, confidence=.96, reprojection_rms_px=.25,
+                               stereo_support=.9, source='bilateral_markerless_v9_bore_center')
+
+    def update(tick, depth_bias, support=.9):
+        candidate = replace(bore, center_m=position + [0., 0., depth_bias], stereo_support=support)
+        obs = RoutingStereoEstimate(wire, (candidate,), 'cal', view_depth_axis_xyz=np.array([0., 0., 1.]))
+        return tracker.update(obs, timestamp_s=tick / 60., trial=0).bores[0]
+
+    for index in range(32):
+        old = update(index, .017)
+    assert old.valid
+    np.testing.assert_allclose(old.center_m, position + [0., 0., .017], atol=.001)
+    for index in range(32, 47):
+        current = update(index, .001 * (index % 3 - 1))
+    assert current.valid
+    np.testing.assert_allclose(current.center_m, position, atol=.002)
+    for index in range(47, 55):
+        hidden = update(index, -.040, support=.0)
+    assert hidden.valid
+    np.testing.assert_allclose(hidden.center_m, position, atol=.002)
+    np.testing.assert_allclose(old.center_m, position + [0., 0., .017], atol=.001)
+
+
+def test_cosserat_belief_predictor_uses_h1_actions_and_rejects_rod_labels():
+    import numpy as np
+    import pytest
+    import torch
+    from dh116.physics.routing_perception import CosseratBeliefPredictor, RoutingWireBelief, RoutingWireBeliefStep
+
+    class PoseProbe(torch.nn.Module):
+        architecture = 'v2'
+        action_chunk = True
+
+        def forward(self, state, action):
+            assert action.shape == (1, 1, 24)
+            assert action[0, 0, 12] == .25
+            assert not state['per_finger_n'][0, 0].any()
+            assert not state['contact_normal'].any()
+            shape = state['nodes_xyz']
+            return {
+                'positions': (shape + .005)[:, None, None].expand(1, 2, 1, 81, 3),
+                'position_std': torch.full((1, 1, 81, 3), .002),
+            }
+
+    stations = np.linspace(0., 1., 81)
+    nodes = np.stack((np.zeros_like(stations), stations, np.zeros_like(stations)), axis=-1)
+    previous = RoutingWireBelief(0, nodes, np.zeros_like(nodes), np.full(81, .005),
+                                 np.ones(81, dtype=bool), False, 0)
+    predictor = CosseratBeliefPredictor(PoseProbe(), stations)
+    proprio = {k: np.zeros(shape) for k, shape in predictor._required.items() if k != 'contact_normal'}
+    proprio['per_finger_n'][:] = 1.
+    proprio['per_finger_n_mask'] = np.broadcast_to(np.array([[False], [True]]), (2, 5))
+    action = np.r_[np.zeros(12), .25, np.zeros(11)]
+    with pytest.raises(ValueError, match='exogenous'):
+        predictor(previous, RoutingWireBeliefStep(1, action, dict(proprio, nodes_xyz=nodes)))
+    estimated, sigma = predictor(previous, RoutingWireBeliefStep(1, action, proprio))
+    np.testing.assert_allclose(estimated, nodes + .005, atol=1.e-7)
+    np.testing.assert_allclose(sigma, .002, atol=1.e-8)
+
+
+
+def test_r36_telemetry_reads_causal_actions_without_wire_labels(tmp_path):
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+    from scripts.train_stereo_dlo import _read_r36_lane_zero_trace, _r36_telemetry_transition
+
+    n = 4
+    angles = np.array([0., .01, .03, -.09])
+    rotation = Rotation.from_rotvec(np.stack((angles, np.zeros(n), np.zeros(n)), 1)).as_quat()
+    wrist = np.zeros((n, 2, 7), np.float32)
+    wrist[..., 3:] = rotation[:, None, [3, 0, 1, 2]]
+    wrist[:, :, 0] = np.arange(n)[:, None] * .01
+    actions = np.repeat((np.arange(n) / 10.)[:, None], 24, axis=1)
+    pads = np.zeros((n, 6, 7))
+    pads[..., 3] = 1
+    loads = np.repeat(np.arange(1., 9.)[None], n, axis=0)
+    path = tmp_path / 'trajectory_lane0.npz'
+    np.savez(
+        path, time_s=np.arange(n) / 60., wrist_poses_wxyz=wrist, applied_action_24d=actions,
+        # The label members would raise ValueError if inadvertently accessed with allow_pickle=False.
+        wire_nodes_m=np.array([object()], dtype=object),
+        pickup_sdk_start_vel_m_s=np.array([object()], dtype=object),
+        right_pad_sites_m=np.zeros((n, 3, 3)),
+        right_mesh_names=['right.' + link for link in
+                          ('finger14_link', 'finger23_link', 'finger33_link', 'finger43_link', 'finger53_link', 'base_link')],
+        right_mesh_poses_wxyz=pads, measured_loads_n=loads,
+        measured_load_fields=['left_total_n', 'right_thumb_n', 'right_index_n', 'right_other_n',
+                              'bore_0_n', 'table_n', 'left_palm_n', 'left_loaded_digits'],
+        right_active_joint_measured_rad=np.zeros((n, 6)), left_active_joint_measured_rad=np.zeros((n, 6)),
+    )
+    archive = _read_r36_lane_zero_trace(path)
+    action, proprio = _r36_telemetry_transition(archive, 1)
+    np.testing.assert_array_equal(action, actions[1])
+    np.testing.assert_allclose(proprio['wrist_pos'][:, 0], [.01, .01])
+    np.testing.assert_allclose(proprio['wrist_angular_vel'], [[.6, 0., 0.]] * 2, atol=1.e-6)
+    np.testing.assert_array_equal(proprio['per_finger_n'], [[0., 0., 0., 0., 0.], [2., 3., 0., 0., 0.]])
+    np.testing.assert_array_equal(proprio['palm_n'], [7., 0.])
+    np.testing.assert_array_equal(proprio['pad_poses'][0, :5], np.zeros((5, 7)))
+    archive['wrist'][2:] = 999.
+    archive['applied_action_24d'][2:] = 999.
+    later_action, later_proprio = _r36_telemetry_transition(archive, 1)
+    np.testing.assert_array_equal(later_action, action)
+    for name in proprio:
+        np.testing.assert_array_equal(later_proprio[name], proprio[name])
+    with pytest.raises(IndexError):
+        _r36_telemetry_transition(archive, n - 1)
+
+
+def test_r36_replay_conditions_gapped_forecasts_on_prior_image(monkeypatch):
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingPegEstimate, RoutingStereoEstimate, RoutingWireBeliefStep, RoutingWireEstimate,
+    )
+    from scripts import train_stereo_dlo
+
+    class Predictor:
+        material_s = np.linspace(0., 1., 81)
+
+        def __init__(self):
+            self.inputs = []
+
+        def __call__(self, prior, step):
+            self.inputs.append((step.tick, step.action_24d[0], step.proprio['fixtures'][1, 0]))
+            return prior.nodes_m.copy(), np.full(81, .002)
+
+    def exogenous(archive, tick):
+        return np.full(24, tick / 100.), {}
+
+    monkeypatch.setattr(train_stereo_dlo, '_r36_telemetry_transition', exogenous)
+    y = np.linspace(-.4, .4, 81)
+    points = np.stack((np.full_like(y, .4), y, np.full_like(y, .3)), axis=1)
+    wire = RoutingWireEstimate(points, np.zeros(81, dtype=int), .8, None, None,
+                               True, False, 1., False, False, 'visible', 1.)
+    peg = RoutingPegEstimate(np.array([[.4, .1, .5], [.5, .1, .5]]), np.array([1., 0., 0.]), True)
+    seen = RoutingStereoEstimate(wire, (), 'test', peg)
+    shifted = replace(seen, peg=replace(peg, endpoints_m=peg.endpoints_m + [.03, 0., 0.]))
+    predictor = Predictor()
+    replay = train_stereo_dlo._R36BeliefReplay(predictor, np.zeros(5), {('orange', 1): {}}, RoutingWireBeliefStep)
+    assert replay.update('orange', 1, 10, seen) is not None
+    assert replay.update('orange', 2, 10, seen) is None
+    assert replay.update('orange', 1, 13, shifted) is not None
+    np.testing.assert_allclose(predictor.inputs, [[11, .10, .45], [12, .11, .45], [13, .12, .45]])
+    replay.update('orange', 1, 14, shifted)
+    np.testing.assert_allclose(predictor.inputs[-1], [14, .13, .48])
+
+
+def test_v81_estimator_uses_calibrated_intrinsics_for_peg_search():
+    import numpy as np
+    import torch
+
+    from dh116.physics.routing_perception import RoutedStereoEstimator
+    from dh116.physics.stereo_dlo_net import DLO_V8_INPUT_SHAPE, StereoDLOFixtureNet
+    from dh116.physics.vision import StereoCalibration
+
+    height, width = DLO_V8_INPUT_SHAPE
+    matrix = np.array([[686., 0., width / 2.], [0., 686., height / 2.], [0., 0., 1.]])
+    left, right = np.eye(4), np.eye(4)
+    right[0, 3] = .16
+    calibration = StereoCalibration(matrix, matrix, left, right, width, height, .16)
+    model = StereoDLOFixtureNet(version=9, fuse_epipolar=True).eval()
+    estimator = RoutedStereoEstimator(calibration, markerless_model=model, observe_compact_peg=True)
+    rgb = torch.zeros(1, 3, height, width, dtype=torch.uint8)
+    result, = estimator.estimate(rgb, rgb)
+    assert result.calibration_sha256 == calibration.sha256
+    assert result.wire.source == 'bilateral_markerless_hd_wide_v81'
+    paired = torch.stack((rgb, rgb), dim=1)
+    packed_result, = estimator.estimate(paired[:, 0], paired[:, 1])
+    assert packed_result.as_dict() == result.as_dict()
+    intrinsics, _, _ = estimator._v81_peg_geometry
+    torch.testing.assert_close(intrinsics, torch.tensor([343., 343., 320., 180., 320., 54.88]))
+
+
+def test_r36_belief_recovers_from_persistent_forecast_bias_between_sparse_images():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingWireBeliefFilter, RoutingWireBeliefStep
+
+    nodes = np.stack((np.full(81, .50), np.linspace(-.5, .5, 81), np.full(81, .35)), axis=-1)
+    commands = np.zeros(24)
+
+    def biased_model(prior, _step):
+        return prior.nodes_m + prior.velocities_m_s / 60. + [0., 0., .003], np.full(81, .001)
+
+    tracker = RoutingWireBeliefFilter(biased_model, 1.)
+    tracker.update(_belief_wire(nodes, nodes[-1]), tick=0)
+    visible = _belief_wire(nodes, nodes[-1])
+    for tick in range(20, 161, 20):
+        steps = tuple(RoutingWireBeliefStep(i, commands, {}) for i in range(tick - 19, tick + 1))
+        posterior = tracker.update(visible, tick=tick, transitions=steps)
+    assert posterior.observed_mask.mean() >= .90
+    assert np.linalg.norm(posterior.nodes_m - nodes, axis=-1).max() < .016
+    assert posterior.tip_accepted
+
+
+def test_r36_belief_reassociates_repeated_visual_span_after_large_drift():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingWireBeliefFilter, RoutingWireBeliefStep
+
+    nodes = np.stack((np.full(81, .50), np.linspace(-.5, .5, 81), np.full(81, .35)), axis=-1)
+    tracker = RoutingWireBeliefFilter(lambda prior, step: (prior.nodes_m, np.full(81, .003)), 1.)
+    good = _belief_wire(nodes, nodes[-1])
+    initial = tracker.update(good, tick=0)
+    tracker.belief = replace(initial, nodes_m=initial.nodes_m + [.20, 0., 0.], sigma_m=np.full(81, .05))
+    posterior = tracker.update(good, tick=1, transitions=(RoutingWireBeliefStep(1, np.zeros(24), {}),))
+    assert posterior.tip_accepted
+    assert posterior.observed_mask.mean() > .95
+    assert np.linalg.norm(posterior.nodes_m - nodes, axis=1).mean() < .10

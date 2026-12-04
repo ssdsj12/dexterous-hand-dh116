@@ -16049,5 +16049,104 @@
         "sha256": "488a8cfcabc58224d4ce08e90e2c90c6019742c4ccdd281a08cc42bdf82d9b47"
       }
     }
+  },
+  "routing_r36_v81_physics_visual_belief": {
+    "benchmark": {
+      "path": "runs/routing-p4-perception/agy-r36/result.json",
+      "sha256": "c24c1d9a2c25de82e4fa63768db74a3e9665aac1eb95242d6ed011af335860e1"
+    },
+    "timing": {
+      "path": "runs/routing-p4-perception/agy-r36/latency.json",
+      "sha256": "4b03edca1c9a0f4065de13f1f06b229ccad490cb2449be67d7d27caf3b51cd3b"
+    },
+    "evaluation_exit": {
+      "path": "runs/routing-p4-perception/agy-r36/evaluate-gpu2-exit.json",
+      "sha256": "040af584ed75328b00db7cf8783a3726e2c88c118e2dd97e69a84fe4f153a353"
+    },
+    "dataset": {
+      "path": "runs/routing-p4-perception/agy-r36/dataset/manifest.json",
+      "sha256": "d98024bed5974811b1e8e50e5a0567226883c53b18f929bd041f6603b28c9719"
+    },
+    "same_state_audit": {
+      "path": "runs/routing-p4-perception/agy-r34/dataset_integrity.json",
+      "sha256": "9e03bba804acf1ede0a8657237eaeb4992f31b569f49956ee063d0a3d5f6ea99"
+    },
+    "training_plan": {
+      "path": "runs/routing-p4-perception/agy-r36/training-plan.json",
+      "sha256": "7d4ca447c8f23b1794cbffb3a4845d03b2daf7c588bc40623b22c02cede9da17"
+    },
+    "training": {
+      "path": "runs/routing-p4-perception/agy-r36/training/fit-stereo.json",
+      "sha256": "419043ad78f80adccd57b82c9eafcf1e64f8a9636a0f645d65174e58b9002cc7"
+    },
+    "training_exit": {
+      "path": "runs/routing-p4-perception/agy-r36/fit-stereo-exit.json",
+      "sha256": "7c4b96d21099b553c42f61b90c3cf8a7dea1b57e1ed18fc19ff278591f698667"
+    },
+    "checkpoint": {
+      "path": "runs/routing-p4-perception/agy-r36/training/stereo.pt",
+      "sha256": "49c6c856779fb5f09216ec84ba9a6000661a62cc4674102a6c664f39a88fbca1"
+    },
+    "frozen_world_model": {
+      "checkpoint": {
+        "path": "runs/routing-p5-learning/agy-r19/fgn-v2-r18-pretrain/full.pt",
+        "sha256": "4ffdbdb86cfc3d95d918e72957af9a58fd0e7850e3de79a41a35622e6933da79"
+      },
+      "metric_source": {
+        "path": "runs/routing-p5-learning/agy-r31/innovation-1-evidence.json",
+        "sha256": "cc27eb8a8cb54c7184d9c5bf230334aa1315596f188cdcf34ee415b44e82d210"
+      },
+      "history_h1_tip_mae_mm": 0.3186694229952991,
+      "nominal_material_config": {
+        "path": "configs/tasks/routing.json",
+        "sha256": "a296747bbc66620b0fb2075b269d0c8dd0c5e40fbc9b9013c3f0a6e3e40216b6"
+      }
+    },
+    "telemetry_eligible_frames": 421,
+    "holdout_frames": 859,
+    "full_wire_replay_frames": 421,
+    "measured_tactile": {
+      "left": [
+        "palm"
+      ],
+      "right": [
+        "thumb",
+        "index"
+      ]
+    },
+    "joint_detected_frames": 525,
+    "rgb_to_3d_p95_ms": {
+      "orange": 16.742660431191325,
+      "black_on_dark": 18.104161880910393,
+      "unseen_background": 17.117182281799614,
+      "compact_markerless": 18.06307202205062
+    },
+    "validation_scope": "causal replay on the archived R34 lane with measured actuation; routing controller unchanged",
+    "diagnostics": {
+      "unbounded_predictor": {
+        "path": "runs/routing-p4-perception/agy-r36/unbounded-belief-diagnostic/result.json",
+        "sha256": "70fc80d1b3f2bd594b412ea050127f3f4a3e08251201c587fe16aa3f5f9034db"
+      },
+      "bounded_without_visual_reacquisition": {
+        "path": "runs/routing-p4-perception/agy-r36/bounded-no-reacquisition-diagnostic/result.json",
+        "sha256": "44ecf1026d12bb8f7ea805b63399de9240da5a49795c8e02fb859f2963807f07"
+      }
+    },
+    "verification": {
+      "passed": 545,
+      "failed": 0,
+      "skipped": 0,
+      "scripts": 12,
+      "tests": 20,
+      "locked_diff": 0,
+      "log": {
+        "path": "runs/routing-p4-perception/agy-r36/pytest-full.log",
+        "sha256": "f9132bb938958f3484674e4dd30cd43e17056aaedccae2eba48375922c808cc1"
+      },
+      "process_exit": {
+        "path": "runs/routing-p4-perception/agy-r36/pytest-full-exit.json",
+        "sha256": "0b151f4d2156432dff929b1e7ab3f285db74401b82c2c8349b334fced8b2d618"
+      }
+    }
   }
 }

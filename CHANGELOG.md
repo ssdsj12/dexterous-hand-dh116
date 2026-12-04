@@ -1,5 +1,12 @@
 # Changelog
 
+## R36 wide-baseline V8.1 and causal physics–visual belief
+
+- Expand the HD stereo features, widen foreground epipolar refinement and re-evaluate the exact R34 holdout.
+- Update static fixture locks from confidence-weighted, geometrically supported views.
+- Replay the frozen Cosserat-FGN v2 with recorded actions and tactile channels, using stereo for initialization and correction.
+- Record 525/859 joint stereo detections, isolated RGB-to-3D P95 of 16.74–18.10 ms, and 421/421 full-wire replay posteriors. Pass 545 CPU and CUDA tests.
+
 ## R35 guarded routing across cable and board variants
 
 - Certify non-advancing escapes directly and compact the sag candidate set.
