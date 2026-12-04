@@ -101,7 +101,8 @@ def guided_shield_primitives(
     wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, bore_clearance_m=.003,
     dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
     right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None, left_follow_scale=1.0,
-    left_keepout=None, left_feed_direction=None,
+    left_keepout=None, left_feed_direction=None, adapt_tip_axis=False, advance_seated_sleeve=False,
+    left_peg_support=None,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -113,6 +114,11 @@ def guided_shield_primitives(
     if (np.isfinite(coast).all() and left_grasp_s is not None and right_grasp_s is not None
             and np.isfinite((left_grasp_s, right_grasp_s)).all() and right_grasp_s > left_grasp_s):
         right_weight = np.clip((material_s - left_grasp_s) / (right_grasp_s - left_grasp_s), 0., 1.)
+        if left_peg_support is not None and not compact_rescue_only:
+            action = hold.copy()
+            action[12:15] = left_peg_support
+            displacement = (1. - right_weight[:, None]) * wrist_step_m * action[12:15]
+            yield 'guided_shield_support_peg', action, coast[None] + np.array([.5, 1.])[:, None, None] * displacement
         offset = coast - bore_center
         axial = offset @ axis
         crossings = np.flatnonzero((axial[:-1] <= 0.) & (axial[1:] > 0.) & (material_s[1:] >= right_grasp_s))
@@ -145,6 +151,34 @@ def guided_shield_primitives(
         tip_centered = tip_radial < .002 or tip_beyond_exit
         near = -bore_half_thickness_m - .025 <= tip_axial < (
             bore_half_thickness_m + .030 + GUIDED_HANDOFF_RESERVE_M)
+        if (
+            adapt_tip_axis and not compact_rescue_only and bore_half_thickness_m > 0.
+            and -.046 <= tip_axial <= .002 and tip_radial <= .012
+            and right_wrist_pos is not None and right_wrist_rot is not None and right_anchor_rot is not None
+        ):
+            tip_tangent = coast[-1] - coast[-3]
+            turn = np.cross(tip_tangent, axis)
+            turn_norm = float(np.linalg.norm(turn))
+            if turn_norm > 1.e-8 and tip_tangent @ axis < .76 * np.linalg.norm(tip_tangent):
+                # Pivot the gripped segment toward the channel while holding the tip
+                # outside the lip. Certify the swept wire with the rotation included.
+                omega = (.75 * dt_s / turn_norm) * turn
+                rotation_step = np.cross(omega, coast - right_wrist_pos)
+                end_shift = rotation_step[-1]
+                # Progress toward the pre-insertion standoff while aligning.
+                # Holding that position closer to the lip avoids repeated backtracking.
+                advance = .20 * wrist_step_m if tip_axial < -.012 else 0.
+                compensation = recenter + advance * axis - end_shift
+                compensation *= min(1., wrist_step_m / max(np.linalg.norm(compensation), 1.e-12))
+                local_wrist = right_anchor_rot.T @ right_wrist_rot
+                aimed = right_anchor_rot.T @ Rotation.from_rotvec(omega).as_matrix() @ right_wrist_rot
+                angles = Rotation.from_matrix(aimed).as_euler('XYZ')
+                angles -= Rotation.from_matrix(local_wrist).as_euler('XYZ')
+                action = hold.copy()
+                action[15:18] = compensation / wrist_step_m
+                action[21:24] = ((angles + np.pi) % (2. * np.pi) - np.pi) / dt_s
+                displacement = right_weight[:, None] * (compensation + rotation_step)
+                yield 'guided_shield_align_tip_axis', action, coast[None] + np.array([.5, 1.])[:, None, None] * displacement
         if not compact_rescue_only and bore_half_thickness_m > 0. and near and tangent @ axis > 0.:
             up, sag_lift = _overhang_lift(
                 coast, material_s, right_grasp_s, axis, target_offset, bore_center, bore_clearance_m,
@@ -154,7 +188,10 @@ def guided_shield_primitives(
             centered_feed = tip_centered and length < .002 and tip_axial >= -bore_half_thickness_m
             # Once the sleeve section is clear, an emerging tip can hang
             # freely. Test forward-only motion before bending that section.
-            sleeve_progress = tip_beyond_exit and stalled_recenter and length < .55 * bore_clearance_m
+            sleeve_progress = tip_beyond_exit and (
+                (advance_seated_sleeve and length < .83 * bore_clearance_m)
+                or (stalled_recenter and length < .55 * bore_clearance_m)
+            )
             if sleeve_progress:
                 moves.append(('guided_shield_progress_sleeve', .22 * wrist_step_m, np.zeros(3)))
             if left_feed_direction is not None and not centered_feed and length <= bore_clearance_m + .002:

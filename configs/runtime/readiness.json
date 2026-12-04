@@ -16275,5 +16275,218 @@
         "sha256": "dc765ad4ee019c1b5967680c2e46a38d8473c68bdca8f3b8b2139677cef5c3c0"
       }
     }
+  },
+  "routing_r38_geometry_handoff_and_tabletop_capture": {
+    "benchmark": {
+      "path": "runs/routing-p5-learning/agy-r38/result.json",
+      "sha256": "78dd94f93fe4ff84cfd80c58446fe0d70bacbf725a140f71d63e9b32910b6852"
+    },
+    "diagnostic": {
+      "path": "runs/routing-p5-learning/agy-r38/r37-diagnostics.json",
+      "sha256": "5dfd7fdcdc22f026ee44d4944adb660d7d11232b9bdf36a1e34294afb8659ca1"
+    },
+    "frozen_matrix": {
+      "path": "runs/routing-p5-learning/agy-r38/formal-v3/frozen.json",
+      "sha256": "580aefb1c5dc2d30860ce8432c110e5c26cef55601862ebad4b1a4de558aac55"
+    },
+    "r37": {
+      "path": "runs/routing-p5-learning/agy-r37/result.json",
+      "sha256": "ff86e8438ed5dae6e1e04d802836fd3a1f2490d0235e6ce004d3964142f7e3cf"
+    },
+    "core": {
+      "trials": 10,
+      "practical_passes": 9,
+      "strict_passes": 8,
+      "practical_autonomous_passes": 9,
+      "expert_fallback_windows": 0,
+      "failures": {
+        "tabletop_right_pinch_lost_during_power_entry": 1
+      }
+    },
+    "ood": {
+      "trials": 20,
+      "practical_passes": 9,
+      "strict_passes": 3,
+      "practical_autonomous_passes": 9,
+      "expert_fallback_windows": 0,
+      "failures": {
+        "guided_skill_failed:thread_tip_not_ready_for_handoff": 8,
+        "peg_routing_failed:peg_0": 2,
+        "tabletop_right_pinch_lost_during_power_entry": 1
+      }
+    },
+    "formal_matrix": {
+      "path": "runs/routing-p5-learning/agy-r38/formal-v2/result.json",
+      "sha256": "49479379057ec6bb1e44d4b0e723852a455ff74889f2431272e826011f933ef5"
+    },
+    "targeted_retests": {
+      "path": "runs/routing-p5-learning/agy-r38/formal-v3/result.json",
+      "sha256": "94116e490f61e3afbbfad69e4621be5cf367afed29245f3e3c9a09e1a96cd2ac"
+    },
+    "source_scope": {
+      "path": "runs/routing-p5-learning/agy-r38/source-capture-scope.json",
+      "sha256": "b6eab1d45d609f5a4d12d2c4cc346ca1158ff18439565b6e6dc6bedd6d481ae2"
+    },
+    "multifixture": {
+      "trials": 4,
+      "practical_passes": 0,
+      "strict_passes": 0,
+      "practical_autonomous_passes": 0,
+      "expert_fallback_windows": 0,
+      "failures": {
+        "left_airborne_power_wrap_failed": 1,
+        "tabletop_right_pinch_lost_during_power_entry": 3
+      }
+    },
+    "multifixture_reached_peg_route": 0,
+    "maximum_completed_fixtures": 0,
+    "isolated_timing_gpu2": {
+      "long-clean": {
+        "replan": {
+          "p50": 10.840577306225896,
+          "p95": 14.815771556459367,
+          "samples": 150
+        },
+        "isolated": true,
+        "components": [
+          {
+            "before_shield_p95": 12.539655668660998,
+            "model_p95": 6.70745587348938,
+            "samples": 76,
+            "shield_p95": 3.3353320322930813,
+            "total_p95": 14.956787344999611
+          },
+          {
+            "before_shield_p95": 12.780700554139909,
+            "model_p95": 6.715483331680298,
+            "samples": 74,
+            "shield_p95": 3.1257186317816377,
+            "total_p95": 14.581928006373344
+          }
+        ]
+      },
+      "soft-noisy": {
+        "replan": {
+          "p50": 11.598421027883887,
+          "p95": 13.4542386047542,
+          "samples": 88
+        },
+        "isolated": true,
+        "components": [
+          {
+            "before_shield_p95": 11.047214502468705,
+            "model_p95": 6.70882728099823,
+            "samples": 88,
+            "shield_p95": 3.305623307824135,
+            "total_p95": 13.4542386047542
+          },
+          {}
+        ]
+      }
+    },
+    "supplemental_soft_calibration": {
+      "report": null,
+      "replan": []
+    },
+    "supplemental_multifixture": {
+      "report": {
+        "path": "runs/routing-p5-learning/agy-r38/supplemental-multi-121/result.json",
+        "sha256": "4a815c09d15124ca7ef5e37b80304eaa2a4b76add0177c6aa4687648a48eab6a"
+      },
+      "command": [
+        "bash",
+        "scripts/python.sh",
+        "-B",
+        "scripts/run_routing.py",
+        "--num-envs",
+        "2",
+        "--board",
+        "two_peg_two_bore",
+        "--start-mode",
+        "tabletop",
+        "--nodes",
+        "121",
+        "--trials",
+        "1",
+        "--seed",
+        "202622321",
+        "--jitter-mm",
+        "0.0",
+        "--wire-ei",
+        "0.009",
+        "--gpu",
+        "2",
+        "--gpu-min-free-mib",
+        "8192",
+        "--max-windows",
+        "4200",
+        "--outer-timeout-s",
+        "3600",
+        "--output",
+        "runs/routing-p5-learning/agy-r38/supplemental-multi-121/native-run",
+        "--routing-gate-mode",
+        "practical",
+        "--routing-policy",
+        "physics_guided_diffusion",
+        "--wire-length-m",
+        "1.2",
+        "--routing-checkpoint",
+        "runs/routing-p5-learning/agy-r23/fit-main-stage-small-a/diffusion.pt",
+        "--skill-fgn-checkpoint",
+        "runs/routing-p5-learning/agy-r19/fgn-v2-material-fit/full.pt",
+        "--skill-takeover",
+        "thread_send",
+        "--skill-perturbation",
+        "clean",
+        "--collect-routing-data"
+      ],
+      "gpu": 2,
+      "returncode": 0,
+      "receipt": {
+        "path": "runs/routing-p5-learning/agy-r38/supplemental-multi-121/native-run/routing_receipt.json",
+        "sha256": "1603b4e235761523bd0dee9f3f778b60b536a46540848765b038ee234c351735"
+      },
+      "lanes": [
+        {
+          "env_id": 0,
+          "events_s": {
+            "pickup_descend": 0.0,
+            "pickup_raise_for_power": 2.9
+          },
+          "final_stage": "pickup_raise_for_power",
+          "practical_pass": false,
+          "diagnostic_strict_pass": false,
+          "completed_bores": [],
+          "completed_pegs": [],
+          "failure_reason": "insufficient_wire_height_for_power",
+          "table_pickup_peak_lift_mm": 29.2976
+        },
+        {
+          "env_id": 1,
+          "events_s": {
+            "pickup_descend": 0.0,
+            "pickup_raise_for_power": 2.9
+          },
+          "final_stage": "pickup_raise_for_power",
+          "practical_pass": false,
+          "diagnostic_strict_pass": false,
+          "completed_bores": [],
+          "completed_pegs": [],
+          "failure_reason": "insufficient_wire_height_for_power",
+          "table_pickup_peak_lift_mm": 29.3944
+        }
+      ]
+    },
+    "verification": {
+      "passed": 556,
+      "failed": 0,
+      "skipped": 0,
+      "log": {
+        "path": "runs/routing-p5-learning/agy-r38/pytest-v3.log",
+        "sha256": "45a44cde4ae4592f0156123886e500af8397de488560d99df82d5d30df00f766"
+      },
+      "scripts": 12,
+      "tests": 20
+    }
   }
 }

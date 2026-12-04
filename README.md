@@ -108,29 +108,27 @@ V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融�
 
 ### 未见线材、随机板型与多夹具
 
-`--routing-gate-mode practical` 按逐柱保留、逐孔穿入并净拉穿至少 26 mm、持续 0.5 s 验收。线缆保守扫掠上限为 1.25 mm。
-左手沿实测材料方向送线，并在受力时微松指形成导向。右手推进并在出口抽线。回执分别记录同窗协同和实测进给距离。
-双孔接力设计在首孔后从出口双指接触复测抓点，接力期间逐件复核已完成的柱和孔。静态 DP 与枚举一致，1.20 m 线缆按桌面锚位规划余量 32.13 mm。
+`--routing-gate-mode practical` 按逐柱保留、逐孔净拉穿至少 26 mm 并持续 0.5 s 验收，线缆保守扫掠上限为 1.25 mm。原严格指标仍逐项记录。
+右手重抓站位由柱孔几何与下垂余量确定，斜孔入口支持经 FP64 检查的线尖对准。左手沿实测材料方向送线，并在右手从出口抽线时提供导向。
+两柱两孔规划顺序为 `peg_0 → bore_0 → peg_1 → bore_1`，接力后逐件复核前序治具。
 
-| 原生配对 | 实用通过 | 严格诊断 | 实用未通过原因 |
-|---|---:|---:|---|
-| 长板干净 | 2/2 | 2/2 | — |
-| 长板带噪 | 2/2 | 2/2 | — |
-| 短板干净 | 2/2 | 2/2 | — |
-| 短板带噪 | 2/2 | 2/2 | — |
-| 未见软线带噪 | 1/2 | 1/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
-| 未见宽板 | 2/2 | 1/2 | — |
-| 未见高板 | 0/2 | 0/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
-| 未见随机紧致板 | 1/2 | 1/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
-| 未见板面及软线 | 0/2 | 0/2 | guided_skill_failed:thread_tip_not_ready_for_handoff |
-| 紧致短板及软线 | 1/2 | 0/2 | tabletop_right_pinch_lost_during_power_entry |
-| 两柱两孔 | 0/2 | 0/2 | insufficient_wire_height_for_power, tabletop_right_pinch_lost_during_power_entry |
+| 原生工况 | R37 实用 / 严格 | R38 实用 / 严格 |
+|---|---:|---:|
+| 长板干净 | 2/2 / 2/2 | 2/2 / 1/2 |
+| 长板带噪 | 2/2 / 2/2 | 2/2 / 2/2 |
+| 紧致短板干净 | 2/2 / 2/2 | 2/2 / 2/2 |
+| 紧致短板带噪 | 2/2 / 2/2 | 2/2 / 2/2 |
+| 未见软线带噪 | 1/2 / 1/2 | 1/2 / 1/2 |
+| 未见宽板 | 2/2 / 1/2 | 4/4 / 1/4 |
+| 未见高板 | 0/2 / 0/2 | 0/4 / 0/4 |
+| 未见随机紧致板 | 1/2 / 1/2 | 2/4 / 2/4 |
+| 未见板面及软线 | 0/2 / 0/2 | 0/4 / 0/4 |
+| 紧致短板及软线 | 1/2 / 0/2 | 3/4 / 0/4 |
+| 两柱两孔 | 0/2 / 0/2 | 0/4 / 0/4 |
 
-核心组实用 / 严格为 **9/10 / 9/10**，五组 OOD 为 **4/10 / 2/10**。
-独占 GPU 2 重规划 P95 为长板干净 **14.55 ms**、未见软线 **17.62 ms**。两柱两孔实用结果为 **0/2**。
-长板达到 16.7 ms 预算，软线超出预算。两柱两孔的 81 和 121 节点桌面试次均卡在起抬交接。补充的空中起手在初始孔壁干涉时停止。
-未见宽板与短板软线各有一路完成拉穿，滑移分别为 13.20 与 9.33 mm，计入实用通过和严格未通过。
-矩阵回执保留逐路滑移、保守扫掠、工作段触桌载荷、专家回退及每件治具的终态证据。
+R38 核心组实用通过 **9/10**，五组泛化 **9/20**。泛化组在同一板面上增加了第二对初态。回执区分 34 次首轮矩阵与修正接取后 12 次定向复测。
+两柱两孔 **0/4**，四次均停在左掌接取，完成 0 柱、0 孔。121 节点补充试验也停在起抬阶段。
+独占 GPU 2 重规划 P95 为长板干净 **14.82 ms**、未见软线 **13.45 ms**，实时预算为 16.7 ms。回执记录送线接管、专家回退、交接门控与逐件治具证据。
 
 ## 物理验收
 
@@ -243,6 +241,7 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 |---|---|
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
+| R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
 | R37 实用 / 严格与两柱两孔 | `runs/routing-p5-learning/agy-r37/result.json` |
 | R35 五组与随机板配对 | `runs/routing-p5-learning/agy-r35/physical-result.json` |
 | R33 五组复验和新增 OOD 配对 | `runs/routing-p5-learning/agy-r33/result.json` |
@@ -255,4 +254,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
 R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **550 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **556 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

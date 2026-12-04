@@ -1,5 +1,12 @@
 # Changelog
 
+## R38 geometry-aware thread send and tabletop capture
+
+- Adapt terminal grasp reserve to the approach geometry and retain FP64 certification for tip alignment and short-peg support.
+- Shorten the initial lifting span for long multi-fixture cables and keep nominal palm capture for single-board cables.
+- Record 9/10 / 8/10 core, 9/20 / 3/20 unseen and 0/4 / 0/4 two-peg/two-bore practical and strict completions.
+- Verify 556 CPU and CUDA tests. Report isolated GPU 2 replanning P95 of 14.82 ms (long board) and 13.45 ms (soft cable).
+
 ## R37 practical routing and coordinated feed/draw
 
 - Add practical completion alongside the legacy slip, sweep, and working-span table diagnostics.

@@ -1255,3 +1255,109 @@ def test_multibore_relay_uses_latest_measured_grasp_and_preserves_previous_route
     assert controller.done
     assert controller.failure_reason == 'prior_fixture_lost_during_relay'
     assert controller.completed_bores == ['bore_0']
+
+
+
+def test_terminal_tail_reserve_tracks_fixture_geometry_without_moving_nominal_grips():
+    from dataclasses import replace
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import _terminal_tail_station
+
+    boards = preset_routing_boards()
+    for name in ('one_peg_one_bore', 'one_peg_one_bore_compact'):
+        board = boards[name]
+        bore, peg = board.bores[0].bore, board.pegs[0]
+        nominal = _terminal_tail_station(peg, bore, 1., .0125, 0.)
+        assert nominal == pytest.approx(.925)
+        turned = replace(bore, axis_xyz=(-.26, .92, .29))
+        raised = replace(turned, center_m=(*turned.center_m[:2], turned.center_m[2] + .07))
+        a = _terminal_tail_station(peg, turned, 1., .0125, 0.)
+        b = _terminal_tail_station(peg, raised, 1., .0125, 0.)
+        c = _terminal_tail_station(peg, raised, 1., .0125, .018)
+        assert .87 < c < b <= a < nominal
+
+
+def test_angled_bore_escape_rotates_free_tail_before_feeding_an_oblique_tip():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    station = np.linspace(0., 1., 81)
+    axis = np.array([-.3, .9, .2])
+    axis /= np.linalg.norm(axis)
+    direction = Rotation.from_rotvec([0., 0., .95]).apply(axis)
+    tip = -.006 * axis
+    nodes = tip + (station - 1.)[:, None] * direction
+    commands = list(guided_shield_primitives(
+        np.ones(12)*.25, nodes, np.zeros_like(nodes), station,
+        left_grasp_s=.45, right_grasp_s=.9, bore_center=np.zeros(3), bore_axis=axis,
+        bore_half_thickness_m=.002, wrist_step_m=.004, adapt_tip_axis=True,
+        right_wrist_pos=nodes[-10], right_anchor_rot=np.eye(3), right_wrist_rot=np.eye(3),
+    ))
+    reason, action, prediction = commands[0]
+    assert reason == 'guided_shield_align_tip_axis'
+    assert np.linalg.norm(action[21:24]) > 0
+    assert (prediction[-1, -1] - prediction[-1, -3]) @ axis > (nodes[-1] - nodes[-3]) @ axis
+    assert action[15:18] @ axis <= 1.e-10
+    np.testing.assert_array_equal(action[:12], np.full(12, .25))
+
+
+def test_tabletop_capture_shortens_the_long_wire_span_without_consuming_left_reserve():
+    from dh116.rl.routing import _tabletop_capture_targets
+
+    assert _tabletop_capture_targets(1., .0125) == pytest.approx((.1375, -.0625))
+    right, left = _tabletop_capture_targets(1.2, .015)
+    assert left == pytest.approx(-.0625)
+    assert .095 <= right <= .115
+    assert right - left > .150
+
+
+
+def test_short_peg_support_moves_left_grip_without_pulling_back_the_exposed_tip():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    station = np.linspace(0., 1., 81)
+    nodes = np.column_stack((np.zeros(81), .6 * station - .57, np.full(81, .004)))
+    cmds = list(guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), station, left_grasp_s=.3, right_grasp_s=.9,
+        bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]), bore_half_thickness_m=.002,
+        wrist_step_m=.004, left_peg_support=np.array([-.22, 0., .14]),
+    ))
+    reason, command, forecast = cmds[0]
+    assert reason == 'guided_shield_support_peg'
+    assert command[12] < 0. and command[14] > 0.
+    np.testing.assert_array_equal(command[15:18], np.zeros(3))
+    np.testing.assert_allclose(forecast[:, -1], np.broadcast_to(nodes[-1], (2, 3)))
+
+
+
+
+def test_long_wire_palm_seating_search_holds_when_second_digit_catches():
+    from dh116.rl.routing import _power_seat_phase_offset_m
+
+    spacing = .015
+    first = _power_seat_phase_offset_m(0., .40, spacing, .4, 1)
+    assert -spacing / 2. <= first < 0.
+    assert _power_seat_phase_offset_m(first, .74, spacing, .4, 2) == first
+    assert _power_seat_phase_offset_m(first, .74, spacing, 0., 1) == first
+    last = _power_seat_phase_offset_m(first, 1.10, spacing, .4, 1)
+    assert 0. < last <= spacing / 2.
+
+
+
+
+def test_oblique_tip_alignment_can_advance_at_standoff_without_crossing_the_lip():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    station = np.linspace(0., 1., 81)
+    axis = np.array([-.3, .93, .2])
+    axis /= np.linalg.norm(axis)
+    direction = Rotation.from_rotvec([0., 0., 1.]).apply(axis)
+    nodes = -.035 * axis + (station - 1.)[:, None] * direction
+    moves = list(guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), station, left_grasp_s=.4, right_grasp_s=.9,
+        bore_center=np.zeros(3), bore_axis=axis, bore_half_thickness_m=.002, wrist_step_m=.004,
+        adapt_tip_axis=True, right_wrist_pos=nodes[-10], right_wrist_rot=np.eye(3), right_anchor_rot=np.eye(3),
+    ))
+    tag, _, forecast = moves[0]
+    assert tag == 'guided_shield_align_tip_axis'
+    assert nodes[-1] @ axis < forecast[-1, -1] @ axis < -.002
