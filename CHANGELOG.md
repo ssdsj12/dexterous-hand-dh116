@@ -1,5 +1,11 @@
 # Changelog
 
+## R35 guarded routing across cable and board variants
+
+- Certify non-advancing escapes directly and compact the sag candidate set.
+- Plan from fixture geometry, limit upstream follow and audit table loads by native lane owner.
+- Archive the matched physical matrix. Track the isolated GPU 0 timing separately.
+
 ## R34 native HD wide-baseline perception
 
 - Capture calibrated 1280×720 stereo from a 0.16 m parallel rig.

@@ -736,3 +736,27 @@ def test_routing_realistic_clip_keeps_control_window_time_and_one_trial(tmp_path
     assert [i for i in range(60) if clip.wants_frame(0, i)] == [37, 39, 41, 43, 45]
     assert not any(clip.wants_frame(1, i) for i in range(60))
     assert clip.finish() == {'frames': 0, 'requested_frames': 5, 'fps': 30, 'complete': False}
+
+
+def test_single_peg_waypoints_preserve_clearance_when_layout_moves():
+    from dataclasses import replace
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl import routing
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    peg, bore = board.pegs[0], board.bores[0].bore
+    plan = routing._single_peg_waypoints(board, peg, bore, .005)
+    moved_peg = replace(peg, center_m=(peg.center_m[0], peg.center_m[1] + .03, peg.center_m[2] + .02))
+    moved_bore = replace(bore, center_m=(bore.center_m[0], bore.center_m[1] + .03, bore.center_m[2] + .02))
+    moved = routing._single_peg_waypoints(board, moved_peg, moved_bore, .005)
+    np.testing.assert_allclose(moved.terminal_lift - plan.terminal_lift, [0., .03, .02], atol=1e-12)
+    np.testing.assert_allclose(moved.outboard_lift - plan.outboard_lift, [[0., .03, .02]] * 2, atol=1e-12)
+    np.testing.assert_allclose(moved.peg_over - plan.peg_over, [[0., .03, .02]] * 2, atol=1e-12)
+    np.testing.assert_allclose(moved.left_seat - plan.left_seat, [0., .03, .02], atol=1e-12)
+    assert np.all(moved.outboard_lift[:, 0] >= moved_peg.center_m[0] + moved_peg.half_length_m + .04 - 1e-12)
+
+    tilted = replace(moved_bore, axis_xyz=(.2, np.sqrt(.96), 0.))
+    tilted_plan = routing._single_peg_waypoints(board, moved_peg, tilted, .005)
+    np.testing.assert_allclose(tilted_plan.peg_over[0], moved.peg_over[0], atol=1e-12)
+    assert tilted_plan.peg_over[1, 0] < moved.peg_over[1, 0] - .015

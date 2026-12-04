@@ -48,7 +48,7 @@ class GuidedRoutingHorizon:
             self.clear()
         return self._plan is not None
 
-    def take(self, window, stage_key, nominal, axis, nodes, guard, *, keep_left_lift=False):
+    def take(self, window, stage_key, nominal, axis, nodes, guard, *, keep_left_lift=False, keep_left_escape=False):
         if not self.ready(window, stage_key):
             raise ValueError('no consecutive guided action is available')
         _, _, commands, displacements = self._plan
@@ -57,7 +57,9 @@ class GuidedRoutingHorizon:
         action[18:21] = nominal[18:21]
         left_command = action[12:15].copy()
         action[12:15] = nominal[12:15] + axis * ((left_command - nominal[12:15]) @ axis)
-        if keep_left_lift:
+        if keep_left_escape:
+            action[12:15] = left_command
+        elif keep_left_lift:
             action[14] = left_command[2]
         np.clip(action, -1., 1., out=action)
         reason = guard(action, np.asarray(nodes, dtype=np.float64)[None] + displacements[0])
@@ -98,7 +100,8 @@ def guided_shield_primitives(
     grip, nodes, velocity, material_s, *, left_grasp_s, right_grasp_s, bore_center, bore_axis,
     wrist_step_m, bore_half_thickness_m=0., bore_lateral=None, bore_clearance_m=.003,
     dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
-    right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None,
+    right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None, left_follow_scale=1.0,
+    left_keepout=None,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -173,11 +176,7 @@ def guided_shield_primitives(
                     ('guided_shield_progress_sag_slow', .18 * wrist_step_m, .70 * correction),
                 ))
                 if stalled_recenter:
-                    moves.extend((
-                        ('guided_shield_progress_sag_small', .12 * wrist_step_m, .40 * correction),
-                        ('guided_shield_progress_sag_side_positive', .18 * wrist_step_m, .60 * correction + .35 * side_step),
-                        ('guided_shield_progress_sag_side_negative', .18 * wrist_step_m, .60 * correction - .35 * side_step),
-                    ))
+                    moves.append(('guided_shield_progress_sag_small', .12 * wrist_step_m, .40 * correction))
             if sag_lift > .00015 and not tip_beyond_exit and length <= reach:
                 recenter = recenter + .30 * sag_lift * up
         if length >= 1.e-6:
@@ -208,18 +207,40 @@ def guided_shield_primitives(
                     (f'guided_shield_retreat_compact_radial_{index}', 0., .004 * direction),
                     (f'guided_shield_retreat_compact_advance_{index}', .002, .003 * direction),
                 ))
-        for reason, feed, offset_m in moves:
-            right = offset_m + feed * axis
-            left = np.zeros(3) if compact_rescue_only else .65 * feed * axis
-            # The calibrated wrist-speed limit bounds every one-window command.
-            scale = min(1., wrist_step_m / max(np.linalg.norm(right), 1.e-12))
-            right *= scale
-            left *= scale
+        reasons, feed, offsets = zip(*moves, strict=True)
+        feed = np.asarray(feed, dtype=np.float64)
+        right_steps = np.stack(offsets) + feed[:, None] * axis
+        scale = np.minimum(1., wrist_step_m / np.maximum(np.linalg.norm(right_steps, axis=1), 1.e-12))
+        right_steps *= scale[:, None]
+        left_steps = (np.zeros_like(right_steps) if compact_rescue_only
+                      else (.65 * left_follow_scale * feed * scale)[:, None] * axis)
+        if left_keepout is not None and not compact_rescue_only:
+            speed = np.linalg.norm(left_keepout)
+            direction = np.asarray(left_keepout) / max(speed, 1.e-12)
+            projected = np.maximum(0., wrist_step_m * speed - left_steps @ direction)
+            left_steps += projected[:, None] * direction
+            np.clip(left_steps, -wrist_step_m, wrist_step_m, out=left_steps)
+        tilted_steps = (np.asarray(reasons) == 'guided_shield_progress_sag') & (right_wrist_pos is not None)
+
+        # Compare clamped translations before constructing the sweep forecasts.
+        # Keep pitch distinct and certify the exact hold separately.
+        steps = np.concatenate((left_steps, right_steps), axis=1)
+        delta = steps[:, None] - steps[None]
+        close = np.einsum('ijk,ijk->ij', delta, delta) <= (.000025 ** 2)
+        directions = np.sign(feed)
+        near = np.tril(close & (directions[:, None] == directions[None])
+                       & ~tilted_steps[:, None] & ~tilted_steps[None], k=-1)
+        keep = np.ones(len(moves), dtype=bool)
+        for index in np.flatnonzero(near.any(axis=1)):
+            keep[index] = not (near[index] & keep).any()
+
+        for index in np.flatnonzero(keep):
+            reason, left, right = reasons[index], left_steps[index], right_steps[index]
             action = hold.copy()
             action[12:15] = left / wrist_step_m
             action[15:18] = right / wrist_step_m
             displacement = left + right_weight[:, None] * (right - left)
-            if reason == 'guided_shield_progress_sag' and right_wrist_pos is not None:
+            if tilted_steps[index]:
                 action[21:24] = pitch_command
                 displacement += right_weight[:, None] * np.cross(pitch, coast - right_wrist_pos)
             forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
@@ -228,15 +249,18 @@ def guided_shield_primitives(
         yield 'guided_shield_hold', hold, coast[None]
 
 
-def resolve_guided_action(primitives, physical_guard, *, prefilter=None):
-    """Reject batched penetration witnesses, then fully certify the chosen move."""
+def resolve_guided_action(primitives, physical_guard, *, prefilter=None, progress_axis=None):
+    """Prefilter forward motion and exactly certify each surviving command."""
     candidates = tuple(primitives)
-    eligible = [True] * len(candidates)
+    eligible = np.ones(len(candidates), dtype=bool)
     if prefilter is not None and len(candidates) > 1:
-        forecasts = [forecast for _, _, forecast in candidates]
-        bounds = np.cumsum([len(forecast) for forecast in forecasts])
-        members = prefilter(np.concatenate(forecasts))
-        eligible = np.logical_and.reduceat(members, np.r_[0, bounds[:-1]])
+        forward = [i for i, (_, action, _) in enumerate(candidates)
+                   if progress_axis is None or float(action[15:18] @ progress_axis) > 1.e-10]
+        if forward:
+            forecasts = [candidates[i][2] for i in forward]
+            bounds = np.cumsum([len(forecast) for forecast in forecasts])
+            members = prefilter(np.concatenate(forecasts))
+            eligible[forward] = np.logical_and.reduceat(members, np.r_[0, bounds[:-1]])
     rejected = {}
     for may_clear, (reason, action, forecast) in zip(eligible, candidates, strict=True):
         if not may_clear:
@@ -693,6 +717,7 @@ def load_routing_skill(path, device, *, variant=None):
 DIFFUSION_SENSOR_FIELDS = frozenset((
     'nodes_xyz', 'nodes_vel', 'wrist_pos', 'wrist_rot', 'wrist_angular_vel', 'active_q',
     'rest_material_s', 'pad_poses', 'pad_contact_xyz', 'fixtures', 'material',
+    'left_follow_scale', 'left_keepout',
 ))
 
 
@@ -872,6 +897,10 @@ def _guided_approach_commands(chunks, state, bore_index):
     # explicit reverse commands and leaving FP64 continuous acceptance to the guard.
     advance_floor = .16 * torch.stack((.65 * gain, gain))
     limited = torch.where(near & (axial_motion > -.045), torch.maximum(limited, advance_floor), limited)
+    follow_scale = state.get('left_follow_scale')
+    if follow_scale is not None:
+        scale = follow_scale.reshape(-1)[0].clamp(0., 1.)
+        limited = torch.stack((limited[..., 0] * scale, limited[..., 1]), dim=-1)
     out = chunks.clone()
     out[..., 12:18] = (translation + (limited - axial_motion)[..., None] * axis).flatten(-2).clamp(-1., 1.)
     if 'wrist_pos' in state:
@@ -882,6 +911,13 @@ def _guided_approach_commands(chunks, state, bore_index):
         # Raise the supporting pocket over the short peg's envelope while feeding.
         lift = ((support_z - left_z) * 12.).clamp(0., .16)
         out[..., 14] = (out[..., 14] + torch.where(axial_tip >= -.026, lift, 0.)).clamp(-1., 1.)
+    keepout = state.get('left_keepout')
+    if keepout is not None:
+        keepout = keepout[0]
+        speed = torch.linalg.vector_norm(keepout)
+        direction = keepout / speed.clamp_min(1.e-8)
+        left = out[..., 12:15].clone()
+        out[..., 12:15] = (left + (speed - left @ direction).clamp_min(0.)[..., None] * direction).clamp(-1., 1.)
     return out
 
 

@@ -1014,6 +1014,38 @@ def test_guided_soft_overhang_centers_upward_while_advancing_before_the_inlet():
     assert action[16] == 0.
 
 
+def test_stalled_soft_overhang_bounds_the_sag_fan_without_losing_slow_feed():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    nodes = np.array([[0., -.13, 0.], [0., -.09, 0.], [0., -.04, -.001], [0., -.009, -.004]])
+    primitives = tuple(guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), np.linspace(0., .15, 4),
+        left_grasp_s=.02, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
+        bore_half_thickness_m=.002, wrist_step_m=.004, stalled_recenter=True,
+    ))
+    advancing = [action for _, action, _ in primitives if action[16] > 0.]
+    assert len(advancing) <= 3
+    assert any(0. < action[16] <= .13 and action[17] > 0. for action in advancing)
+    assert any(np.all(action[12:] == 0.) for _, action, _ in primitives)
+
+
+def test_compact_escape_fan_skips_near_duplicate_wrist_steps():
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    stations = np.linspace(0., 1., 81)
+    nodes = np.column_stack((np.full(81, -.0039875), stations - .9, np.zeros(81)))
+    wrist_step_m = .004
+    primitives = guided_shield_primitives(
+        np.zeros(12), nodes, np.zeros_like(nodes), stations,
+        left_grasp_s=.43, right_grasp_s=.85, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
+        bore_lateral=np.array([1., 0., 0.]), bore_half_thickness_m=.002,
+        wrist_step_m=wrist_step_m, compact_rescue_only=True,
+    )
+    steps = np.stack([action[15:18] * wrist_step_m for _, action, _ in primitives])
+    assert np.count_nonzero(np.linalg.norm(steps - [.004, 0., 0.], axis=1) < .000025) == 1
+    assert np.any(steps[:, 0] < -.0039)
+
+
 def test_guided_soft_overhang_can_use_slower_feed_when_first_sweep_is_rejected():
     from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
 
@@ -1034,3 +1066,101 @@ def test_guided_soft_overhang_can_use_slower_feed_when_first_sweep_is_rejected()
     )
     assert len(checked) >= 2 and 0. < action[16] <= .20
     assert action[17] > 0. and reason != 'guided_shield_stop'
+
+
+def test_nonprogress_escapes_require_exact_sweep_without_progress_prefilter():
+    from dh116.rl.routing_skills import resolve_guided_action
+
+    axis = np.array([0., 1., 0.])
+    nodes = np.array([[[0., .01, .1], [0., .02, .1]]])
+    progress, retreat, recenter = np.zeros((3, 24))
+    progress[16], retreat[16], recenter[15] = .3, -.4, .2
+    sampled = []
+    exact = []
+
+    def prefilter(forecasts):
+        sampled.extend(forecasts)
+        return np.zeros(len(forecasts), dtype=bool)
+
+    def guard(action, forecast):
+        exact.append(action)
+        return 'native_bore_sweep' if action is retreat else None
+
+    action, reason, rejected = resolve_guided_action(
+        (('advance', progress, nodes), ('retreat', retreat, nodes), ('recenter', recenter, nodes)),
+        guard, prefilter=prefilter, progress_axis=axis,
+    )
+
+    assert len(sampled) == 1
+    np.testing.assert_array_equal(exact, [retreat, recenter])
+    np.testing.assert_array_equal(action, recenter)
+    assert reason == 'recenter'
+    assert rejected == {'advance': 'native_bore_sweep_sample', 'retreat': 'native_bore_sweep'}
+
+
+def test_sdk_pull_table_contacts_use_lane_owner_not_solver_substep():
+    from dh116.rl.routing import _sdk_pull_table_loads
+
+    # Identical substep IDs in the two lanes must not transfer a loaded
+    # working-span node on lane 0 onto the free tail in lane 1.
+    capture = {
+        'env_ids': torch.tensor([0, 1, 1]),
+        'indices': torch.tensor([[1, 2, 4], [0, 0, 4], [2, 2, 5]]),
+        'normal_force': torch.tensor([.12, .24, .48]),
+    }
+    material = np.array([[0., .10, .23], [0., .11, .24]])
+    loads = _sdk_pull_table_loads(capture, 4, material, (0, 1))
+    np.testing.assert_allclose(loads[0], [(.23, .01)], atol=1.e-8)
+    np.testing.assert_allclose(loads[1], [(0., .02)], atol=1.e-8)
+
+
+def test_left_feed_follow_reduces_as_anchor_slips_or_fixture_gap_closes():
+    from dh116.rl.routing import _left_feed_follow_gain
+
+    assert _left_feed_follow_gain(.003, .30) == 1.
+    short = _left_feed_follow_gain(.003, .17)
+    loaded = _left_feed_follow_gain(.0065, .30)
+    assert 0. < loaded < short < 1.
+    assert _left_feed_follow_gain(.0075, .17) <= loaded
+
+
+def test_soft_pull_lift_is_bounded_and_targets_working_clearance_only():
+    from dh116.rl.routing import _soft_pull_lift_target
+
+    assert _soft_pull_lift_target(0., .002) == 0.
+    assert _soft_pull_lift_target(.018, .220) == 0.
+    assert .015 <= _soft_pull_lift_target(.018, .003) <= .025
+    assert _soft_pull_lift_target(.018, .019) < _soft_pull_lift_target(.018, .003)
+
+
+def test_left_fixture_keepout_follows_shifted_board_sdf():
+    from dh116.rl.routing import _left_fixture_keepout
+    from dh116.rl.routing_mpc import NativeRightWristGuard
+
+    hand = dict(spacing=.001, origin=np.zeros(3), values=np.zeros((1, 1, 1)))
+    fixture = dict(name='pegboard', spacing=.005, origin=np.full(3, -.010),
+                   values=np.zeros((3, 3, 3)), static_pose=([.4, 0., .6], [0., 0., 0., 1.]))
+
+    def board_sdf(points):
+        excess = np.abs(points) - [.010, .3, .2]
+        return np.linalg.norm(excess.clip(min=0.), axis=1) + np.minimum(excess.max(axis=1), 0.)
+
+    guard = NativeRightWristGuard([hand], [fixture], (), .005, refine_fixtures=True,
+                                  analytic_board_sdf=board_sdf)
+    pose = np.array([[.417, 0., .6, 1., 0., 0., 0.]])
+    speed = _left_fixture_keepout(guard, pose)
+    assert speed[0] > .1
+    np.testing.assert_allclose(speed[1:], 0.)
+    pose[0, 0] += .015
+    np.testing.assert_array_equal(_left_fixture_keepout(guard, pose), np.zeros(3))
+
+
+def test_material_span_reserve_can_preserve_upstream_grasp():
+    from dh116.rl.routing import _fit_routing_material_span
+
+    grips = np.array([[0., -.20, .55], [0., .23, .55]])
+    default = _fit_routing_material_span(grips, .45)
+    guarded = _fit_routing_material_span(grips, .45, move_right_first=True, reserve_m=.032)
+    np.testing.assert_array_equal(default, grips)
+    np.testing.assert_array_equal(guarded[0], grips[0])
+    assert np.linalg.norm(guarded[1] - guarded[0]) <= .418 + 1.e-12

@@ -232,6 +232,26 @@ class NativeRightWristGuard:
         self.wire_radius_m = float(wire_radius_m)
         self.table_top_m = float(table_top_m)
 
+    def fixture_translation_clearances(self, link_poses, translations, *, refine_below_m):
+        """Lower bounds for translated link envelopes against all fixture SDFs."""
+        poses = np.asarray(link_poses, dtype=np.float64)
+        shifts = np.asarray(translations, dtype=np.float64)
+        rot = Rotation.from_quat(poses[:, [4, 5, 6, 3]]).as_matrix()
+        centers = np.einsum('nij,nj->ni', rot, self.centers) + poses[:, :3]
+        posed = centers[None] + shifts[:, None]
+        result = np.full(len(shifts), np.inf)
+        for fixture in self.fixtures:
+            broad = _fixture_clearance_bound(posed.reshape(-1, 3), fixture).reshape(posed.shape[:2])
+            broad -= self.radii
+            if self.link_covers:
+                for link in np.flatnonzero(np.any(broad <= refine_below_m, axis=0)):
+                    subcenters, radii = self.link_covers[link]
+                    cloud = subcenters @ rot[link].T + poses[link, :3] + shifts[:, None]
+                    distances = _fixture_clearance_bound(cloud.reshape(-1, 3), fixture).reshape(cloud.shape[:2])
+                    broad[:, link] = (distances - radii).min(axis=1)
+            result = np.minimum(result, broad.min(axis=1))
+        return result
+
     def verify(
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,

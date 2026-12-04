@@ -97,20 +97,20 @@ V8 中心线四域全检出，黑线深灰桌为 215/215，颜色阈值为 0/215
 
 ### 未见线材与板型
 
-护盾使用右手夹点到线尖或过孔截面的实测垂度，并在孔局部坐标内尝试抬升定心、俯仰补偿和分档进给。候选仍须通过原生 FP64 扫掠与手部净空认证。
-R33 原五组复验严格通过 **6/10**，其中 **6/10** 满足自主资格，送线接管窗均零专家回退。
-各组物理通过数为 long-clean 1/2 / long-noisy 1/2 / compact 2/2 / soft-noisy 1/2 / stiff-noisy 1/2。R31 并发配对对照为 8/10。
+逃逸动作按实际推进方向选择预筛。非推进候选直接接受原生 FP64 认证。随机板路点由板面、导柱和孔轴几何生成，左腕根据夹具 SDF 避让。工作段桌面载荷按求解器环境所有者和材料坐标逐步核验。
 
-| 新增配对工况 | 板面宽 × 高（m） | EI（N·m²） | 引导扩散 | 专家 |
+核心五组严格自主通过 **7/10**，送线接管零专家回退。逐组为 long-clean 2/2 / long-noisy 2/2 / compact-clean 2/2 / compact-noisy 0/2 / soft-noisy 1/2。
+长板干净与长板软线的独占 GPU 0 时延待测。共享卡原生数据保留在物理回执中，60 Hz 时限为 16.7 ms。
+
+| 原生配对 | 板面宽 × 高（m） | EI（N·m²） | 引导扩散 | 专家 |
 |---|---:|---:|---:|---:|
 | 宽板与治具偏移 | 1.144 × 0.475 | 0.010 | 0/2 | 0/2 |
+| 高板 | 0.967 × 0.492 | 0.010 | 0/2 | 0/2 |
 | 随机紧致短板 | 0.944 × 0.447 | 0.010 | 0/2 | 0/2 |
-| 紧致短板与软线 | 1.080 × 0.460 | 0.005 | 0/2 | 0/2 |
-| 随机板面与软线 | 0.901 × 0.426 | 0.005 | 0/2 | 0/2 |
+| 随机板与软线 | 0.901 × 0.426 | 0.005 | 0/2 | 0/2 |
+| 紧致短板与软线补充组 | 1.080 × 0.460 | 0.005 | 0/2 | 0/2 |
 
-GPU 0 独占运行 `soft-noisy` 的重规划 P95 为 **24.89 ms**，超过 **16.7 ms**。
-独占长板干净组重规划 P95 为 **16.09 ms**，低于 **16.7 ms**。
-26 个试次的严格条件、留出板几何、逐路拉穿、滑移、扫掠、桌面载荷和失败原因均登记在 R33 回执。
+回执记录逐路拉穿、锚点滑移、保守扫掠、工作段桌面载荷及终止原因。
 
 ## 物理验收
 
@@ -220,6 +220,7 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
 |---|---|
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
+| R35 五组与随机板配对 | `runs/routing-p5-learning/agy-r35/physical-result.json` |
 | R33 五组复验和新增 OOD 配对 | `runs/routing-p5-learning/agy-r33/result.json` |
 | R33 总台账 | `runs/routing-p5-learning/agy-r33/core_innovations_ablation.json` |
 | 25 格原生配对矩阵 | `runs/routing-p5-learning/agy-r31/result.json` |
@@ -229,4 +230,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
 R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **523 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **532 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
