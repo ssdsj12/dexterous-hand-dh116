@@ -830,6 +830,7 @@ def test_routing_tip_filter_never_promotes_prediction_to_centerline_evidence():
     camera = object.__new__(_RoutingStereo)
     camera.calibration = SimpleNamespace(sha256='camera2')
     camera.args = SimpleNamespace(wire_length_m=0.2)
+    camera.rgb_control = False
     camera.active_sample_count = camera.valid_wire_count = camera.valid_tip_count = camera.valid_bore_count = 0
     camera.bore_frames = {'raw': 0, 'raw_usable': 0, 'usable': 0, 'latched': 0}
     camera.audit_metrics = {}
@@ -2303,3 +2304,48 @@ def test_r36_belief_reassociates_repeated_visual_span_after_large_drift():
     assert posterior.tip_accepted
     assert posterior.observed_mask.mean() > .95
     assert np.linalg.norm(posterior.nodes_m - nodes, axis=1).mean() < .10
+
+
+
+def test_online_routing_wire_reconstructs_causal_stations_and_uses_only_measured_grasps():
+    from dataclasses import replace
+
+    import numpy as np
+    import pytest
+    from dh116.physics.routing_perception import RoutingControlWire, RoutingWireEstimate
+
+    y = np.linspace(.05, .50, 28)
+    points = np.column_stack((np.full_like(y, .49), y, np.full_like(y, .305)))
+    obs = RoutingWireEstimate(points, np.zeros(len(y), dtype=int), .45, points[-1],
+                              np.array([0., 1., 0.]), True, True, .94, True, False, 'ok', .8)
+    fit = RoutingControlWire(1., 81)
+    a = fit.update(obs, tick=0, grasps={})
+    assert a.nodes_m.shape == (81, 3)
+    assert not a.observed_mask.all()
+    np.testing.assert_allclose(a.tip_m, points[-1], atol=.001)
+    hidden = replace(obs, valid=False, tip_valid=False, points_m=np.empty((0, 3)), segment_ids=np.empty(0))
+    grasp = a.nodes_m[35]
+    b = fit.update(hidden, tick=1, grasps={'left': grasp})
+    c = fit.update(hidden, tick=2, grasps={'left': grasp+[.004, 0., 0.]})
+    assert c.nodes_m[35, 0] > b.nodes_m[35, 0]+.001
+    assert not c.observed_mask.any()
+    with pytest.raises(ValueError, match='increasing'):
+        fit.update(obs, tick=2, grasps={})
+    assert fit.update(hidden, tick=50, grasps={}) is None
+
+
+def test_stereo_tabletop_pickup_uses_calibrated_plane_to_remove_depth_bias():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import stereo_tabletop_pickup
+
+    camera = np.array([1.2, -.45, 1.18])
+    height = .305
+    plane_points = np.column_stack((np.full(81, .59), np.linspace(-.5, .5, 81), np.full(81, height)))
+    depth_biased = camera + 1.014 * (plane_points - camera)
+    observation = _belief_wire(depth_biased, depth_biased[-1])
+    probes = stereo_tabletop_pickup(observation, camera, height)
+    np.testing.assert_allclose(probes, [[.59, .1375, height], [.59, -.0625, height]], atol=.00001)
+    assert stereo_tabletop_pickup(replace(observation, valid=False), camera, height) is None

@@ -1361,3 +1361,85 @@ def test_oblique_tip_alignment_can_advance_at_standoff_without_crossing_the_lip(
     tag, _, forecast = moves[0]
     assert tag == 'guided_shield_align_tip_axis'
     assert nodes[-1] @ axis < forecast[-1, -1] @ axis < -.002
+
+
+
+def test_rgb_routing_control_blocks_missing_geometry_and_never_substitutes_simulator_state():
+    from types import SimpleNamespace
+    from dh116.rl.routing import _rgb_routing_control
+
+    visible = np.ones((81, 3))
+    bore = object()
+    peg = object()
+    valid = SimpleNamespace(wire_nodes_m=visible, bores={'bore_0': bore}, tip_m=visible[-1],
+                            pegs={'peg_0': peg}, visual_partial=True)
+    result, status = _rgb_routing_control(valid, 81, requires_fixtures=True)
+    assert status == 'stereo_partial'
+    assert result.wire_nodes_m is visible
+    assert result.bores['bore_0'] is bore and result.pegs['peg_0'] is peg
+    invalid = SimpleNamespace(**(vars(valid) | {'bores': {}}))
+    assert _rgb_routing_control(invalid, 81, requires_fixtures=True) == (None, 'stereo_unavailable')
+    assert _rgb_routing_control(None, 81, requires_fixtures=False) == (None, 'stereo_unavailable')
+    assert _rgb_routing_control(invalid, 81, requires_fixtures=False)[0].wire_nodes_m is visible
+
+
+def test_wide_markerless_routing_configuration_accepts_both_boards():
+    from types import SimpleNamespace
+    from dh116.rl.routing import _wide_routing_control_options
+
+    for board, profile in [('one_peg_one_bore', 'orange'), ('one_peg_one_bore', 'black_on_dark'),
+                           ('one_peg_one_bore_compact', 'compact_markerless')]:
+        options = SimpleNamespace(board=board, perception_mode='stereo_closed_loop',
+                                  stereo_dlo_checkpoint='v81.pt', stereo_dlo_collect=None,
+                                  stereo_appearance=profile, stereo_dlo_size='1280x720',
+                                  stereo_baseline_m=.16)
+        assert _wide_routing_control_options(options) is None
+        options.stereo_baseline_m = .08
+        assert '0.16' in _wide_routing_control_options(options)
+
+
+def test_stereo_control_uses_visual_wire_stations_and_fixture_poses_in_the_guard():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import _rgb_material_contacts, _rgb_wrist_guard
+
+    station = np.linspace(0., 1., 81)
+    wire = np.column_stack((np.full(81, .54), station - .5, np.full(81, .56)))
+    pads = {'left': {'pocket': wire[30]}, 'right': {'thumb': wire[64], 'index': wire[65]}}
+    solver = dict(left_station_m=.18, right_thumb_station_m=.28, right_index_station_m=.29,
+                  left_total_n=1., right_thumb_n=1., right_index_n=1.)
+    observed = _rgb_material_contacts(solver, pads, wire, station)
+    assert observed['left_station_m'] == station[30]
+    assert observed['right_thumb_station_m'] == station[64]
+    assert observed['right_index_station_m'] == station[65]
+    assert solver['left_station_m'] == .18
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    bore, peg = board.bores[0].bore, board.pegs[0]
+    visual_bore = replace(bore, center_m=(.51, .49, .57))
+    visual_peg = replace(peg, center_m=(.42, .19, .59))
+    identity = np.array([0., 0., 0., 1.])
+    meshes = ({'name': 'bore_0', 'static_pose': (bore.center_m, identity)},
+              {'name': 'peg_0', 'static_pose': (peg.center_m, identity)})
+    native = SimpleNamespace(bores=(bore,), fixtures=((bore.center_m, np.eye(3), 'bore_sdf'),
+                                                      (peg.center_m, np.eye(3), 'peg_sdf')))
+    guard = _rgb_wrist_guard(native, meshes, {'bore_0': visual_bore}, {'peg_0': visual_peg}, [1., 0., 0.])
+    assert guard.bores == (visual_bore,)
+    np.testing.assert_allclose(guard.fixtures[0][0], visual_bore.center_m)
+    np.testing.assert_allclose(guard.fixtures[1][0], visual_peg.center_m)
+    assert native.bores == (bore,)
+
+
+def test_stereo_peg_seating_requires_measured_contact_and_an_inboard_crossing_on_the_observed_side():
+    from types import SimpleNamespace
+
+    from dh116.rl.routing import _rgb_peg_seat_contact
+
+    peg = SimpleNamespace(center_m=(.42, .18, .58), pass_side='above', radius_m=.019)
+    crossing = {'crossing_xyz_m': [.48, .18, .596], 'depth_margin_m': .045}
+    assert _rgb_peg_seat_contact(crossing, peg, .005, .3)
+    assert not _rgb_peg_seat_contact(crossing, peg, .005, 0.)
+    assert not _rgb_peg_seat_contact(crossing | {'depth_margin_m': .002}, peg, .005, .3)
+    assert not _rgb_peg_seat_contact(crossing | {'crossing_xyz_m': [.48, .18, .564]}, peg, .005, .3)

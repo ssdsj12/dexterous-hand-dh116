@@ -16488,5 +16488,810 @@
       "scripts": 12,
       "tests": 20
     }
+  },
+  "routing_r39_native_v81_stereo_closed_loop": {
+    "status": "vision_routing_diagnostic",
+    "result": {
+      "path": "runs/routing-p5-learning/agy-r39/result.json",
+      "sha256": "67a9a553bb7a0b0faa9b4ee5dae0a7db7c5ddef915656eb7f5a53d8adbb5e1f5"
+    },
+    "vision_checkpoint": {
+      "path": "runs/routing-p4-perception/agy-r36/training/stereo.pt",
+      "sha256": "49c6c856779fb5f09216ec84ba9a6000661a62cc4674102a6c664f39a88fbca1"
+    },
+    "rig": {
+      "size": [
+        1280,
+        720
+      ],
+      "baseline_m": 0.16
+    },
+    "fresh_rgb_schedule": "every 3 control windows (20 Hz of simulation time); intervening windows use a causal visual belief",
+    "control_observation_policy": "measurement hold then explicit stop, no geometric substitution",
+    "qualification_scope": "pre-close physical metrics are not a verified native receipt when the camera run exits nonzero",
+    "tabletop": {
+      "trials": 12,
+      "practical_pass": 0,
+      "strict_pass": 0,
+      "ground_truth_fallback_windows": 0,
+      "expert_fallback_windows": 0,
+      "learner_applied_windows": 0
+    },
+    "groups": {
+      "orange": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 2195,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 1.0,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.0
+        },
+        "failures": {
+          "right_terminal_regrasp_failed": 1,
+          "insufficient_wire_height_for_power": 1,
+          "left_airborne_power_wrap_failed": 1,
+          "tabletop_right_pinch_lost_during_power_entry": 1
+        },
+        "stage_windows": {
+          "pickup_descend": 719,
+          "pickup_raise_for_power": 580,
+          "airborne_power_wrap": 379,
+          "dual_handoff_lift": 72,
+          "terminal_regrasp": 445
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 6.752598529260261,
+            "frames": 733
+          },
+          "tip_mm": {
+            "mae_mm": 6.2774952852270784,
+            "frames": 723
+          },
+          "bore_mm": {
+            "mae_mm": 1.0913720547956662,
+            "frames": 729
+          },
+          "peg_mm": {
+            "mae_mm": 24.258653772799466,
+            "frames": 680
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "orange-a",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 247.007
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "e3984fcab9e1153eac39dd16d47254c4b4cb8ecc893e6d9ba35d8055ced73c99",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.20625200122595,
+                "p95": 28.038575500249863,
+                "samples": 315
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 68.51080013439059,
+                "p95": 77.90847299620509,
+                "samples": 315
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 76.35493716225028,
+                "p95": 150.70367865264416,
+                "samples": 945
+              },
+              "full_native_window": {
+                "p50": 223.4749528579414,
+                "p95": 305.60635263100266,
+                "samples": 945
+              }
+            }
+          },
+          {
+            "case": "orange-b",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 131.329
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "ed75dde12507f7f0bee1da05f01a9acb08093f46acc8139f6999c1d0816b76cd",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.681419763714075,
+                "p95": 28.95001780707389,
+                "samples": 164
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 69.76607209071517,
+                "p95": 82.66502590849996,
+                "samples": 164
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 12.043404625728726,
+                "p95": 90.2033330174163,
+                "samples": 492
+              },
+              "full_native_window": {
+                "p50": 157.49932173639536,
+                "p95": 236.11913721542805,
+                "samples": 492
+              }
+            }
+          }
+        ]
+      },
+      "black_on_dark": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 1631,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 3
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 0.9981640146878825,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.0018359853121175031
+        },
+        "failures": {
+          "tabletop_right_pinch_lost_during_power_entry": 1,
+          "insufficient_wire_height_for_power": 3
+        },
+        "stage_windows": {
+          "pickup_descend": 743,
+          "pickup_raise_for_power": 885,
+          "airborne_power_wrap": 6
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 13.37933269037087,
+            "frames": 547
+          },
+          "tip_mm": {
+            "mae_mm": 2.3270164247498513,
+            "frames": 539
+          },
+          "bore_mm": {
+            "mae_mm": 0.8178806938108394,
+            "frames": 543
+          },
+          "peg_mm": {
+            "mae_mm": 41.18186905675665,
+            "frames": 295
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "black-a",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 122.28
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "e3984fcab9e1153eac39dd16d47254c4b4cb8ecc893e6d9ba35d8055ced73c99",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.751151144504547,
+                "p95": 28.918502386659384,
+                "samples": 151
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 67.96465115621686,
+                "p95": 80.73208830319345,
+                "samples": 151
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 9.964155033230782,
+                "p95": 86.86657925136387,
+                "samples": 451
+              },
+              "full_native_window": {
+                "p50": 154.64136097580194,
+                "p95": 231.15486884489655,
+                "samples": 451
+              }
+            }
+          },
+          {
+            "case": "black-b",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 121.252
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "ed75dde12507f7f0bee1da05f01a9acb08093f46acc8139f6999c1d0816b76cd",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 26.10623650252819,
+                "p95": 28.874175762757655,
+                "samples": 150
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 68.7985927797854,
+                "p95": 79.74087647162378,
+                "samples": 150
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 12.365379370748997,
+                "p95": 88.00495602190492,
+                "samples": 449
+              },
+              "full_native_window": {
+                "p50": 154.3026901781559,
+                "p95": 231.29936549812555,
+                "samples": 449
+              }
+            }
+          }
+        ]
+      },
+      "compact_markerless": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 1744,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 15
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 0.9914724275156339,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.008527572484366117
+        },
+        "failures": {
+          "insufficient_wire_height_for_power": 4
+        },
+        "stage_windows": {
+          "pickup_descend": 715,
+          "pickup_raise_for_power": 1044
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 12.047313595186296,
+            "frames": 589
+          },
+          "tip_mm": {
+            "mae_mm": 2.3449988043085073,
+            "frames": 589
+          },
+          "peg_mm": {
+            "mae_mm": 3.022706213727872,
+            "frames": 585
+          },
+          "bore_mm": {
+            "mae_mm": 11.432955530612762,
+            "frames": 584
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "compact-a",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 125.408
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "dbed6d86ad3b310d926d8e8246f5c9aa8d21a49ec91ad7c73f53bacea6256d97",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 26.094287168234587,
+                "p95": 28.30889984034002,
+                "samples": 151
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 70.1229926198721,
+                "p95": 79.87139793112874,
+                "samples": 151
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 12.235994450747967,
+                "p95": 88.38077960535884,
+                "samples": 451
+              },
+              "full_native_window": {
+                "p50": 158.66779489442706,
+                "p95": 235.8252601698041,
+                "samples": 451
+              }
+            }
+          },
+          {
+            "case": "compact-b",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 121.356
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "05cbd9d6e904335539b4413becca9e88688924531ac4e1e9acd23aee294d61d1",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.946642039343715,
+                "p95": 28.822074877098203,
+                "samples": 146
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 70.79597096890211,
+                "p95": 79.88069579005241,
+                "samples": 146
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 12.052888050675392,
+                "p95": 88.74198014382273,
+                "samples": 436
+              },
+              "full_native_window": {
+                "p50": 158.92165969125926,
+                "p95": 236.84987577144057,
+                "samples": 436
+              }
+            }
+          }
+        ]
+      },
+      "ground_truth": {
+        "trials": 2,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 189,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 0,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0,
+          "ground_truth": 1541
+        },
+        "control_source_fractions": {
+          "ground_truth": 1.0
+        },
+        "failures": {
+          "guided_shield_uncertified:native_fixture_sdf": 2
+        },
+        "stage_windows": {},
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 6.5973217507613695,
+            "frames": 1028
+          },
+          "tip_mm": {
+            "mae_mm": 13.956735317844046,
+            "frames": 1025
+          },
+          "bore_mm": {
+            "mae_mm": 0.9607645794212566,
+            "frames": 1026
+          },
+          "peg_mm": {
+            "mae_mm": 14.653058583361366,
+            "frames": 977
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "geometry-a",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 371.896
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "e3984fcab9e1153eac39dd16d47254c4b4cb8ecc893e6d9ba35d8055ced73c99",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.696273893117905,
+                "p95": 28.617443912662566,
+                "samples": 514
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 66.47564610466361,
+                "p95": 75.26451789308338,
+                "samples": 514
+              },
+              "replan": {
+                "p50": 11.066797655075788,
+                "p95": 15.983507223427296,
+                "samples": 159
+              },
+              "observation_to_command": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "full_native_window": {
+                "p50": 203.22669111192226,
+                "p95": 355.18830781802535,
+                "samples": 1541
+              }
+            }
+          }
+        ]
+      },
+      "ground_truth_r38_regression": {
+        "trials": 2,
+        "practical_pass": 2,
+        "strict_pass": 2,
+        "pulled_through_mm": [
+          36.008,
+          34.575
+        ],
+        "learner_applied_windows": 146,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 0,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0,
+          "ground_truth": 1791
+        },
+        "control_source_fractions": {
+          "ground_truth": 1.0
+        },
+        "failures": {},
+        "stage_windows": {},
+        "stereo_3d_errors": {},
+        "isolated_cases": [
+          {
+            "case": "geometry-r38-regression",
+            "native_exit": {
+              "returncode": 0,
+              "wall_seconds": 352.886
+            },
+            "native_receipt_verified": true,
+            "calibration_sha256": null,
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": null,
+              "render_and_rgb_to_3d": null,
+              "replan": {
+                "p50": 10.841418989002705,
+                "p95": 14.705377677455544,
+                "samples": 163
+              },
+              "observation_to_command": null,
+              "full_native_window": {
+                "p50": 150.27641784399748,
+                "p95": 287.18530130572617,
+                "samples": 1791
+              }
+            }
+          }
+        ]
+      },
+      "airborne_diagnostic": {
+        "trials": 2,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 482,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 1.0,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.0
+        },
+        "failures": {
+          "peg_routing_failed:peg_0": 2
+        },
+        "stage_windows": {
+          "airborne_stabilize": 50,
+          "route_peg": 432
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 4.997740533424135,
+            "frames": 162
+          },
+          "tip_mm": {
+            "mae_mm": 37.06072336488712,
+            "frames": 159
+          },
+          "bore_mm": {
+            "mae_mm": 1.3818107014459895,
+            "frames": 160
+          },
+          "peg_mm": {
+            "mae_mm": 24.114301198711832,
+            "frames": 150
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "airborne-diagnostic",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 87.046
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "e3984fcab9e1153eac39dd16d47254c4b4cb8ecc893e6d9ba35d8055ced73c99",
+            "routing_source_sha256": "07d26d272b5dd41e074b39942419e0b8750426d28ed766f8b5a3c3908717c91f",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.51544876769185,
+                "p95": 28.779801912605762,
+                "samples": 81
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 70.25930983945727,
+                "p95": 81.2762570567429,
+                "samples": 81
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 12.966375332325697,
+                "p95": 90.39627993479371,
+                "samples": 241
+              },
+              "full_native_window": {
+                "p50": 163.17429672926664,
+                "p95": 240.83931045606732,
+                "samples": 241
+              }
+            }
+          }
+        ]
+      },
+      "airborne_tactile_diagnostic": {
+        "trials": 0,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 234,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 1.0,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.0
+        },
+        "failures": {},
+        "stage_windows": {
+          "airborne_stabilize": 50,
+          "route_peg": 184
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 4.974721288300658,
+            "frames": 80
+          },
+          "tip_mm": {
+            "mae_mm": 44.56778739566231,
+            "frames": 78
+          },
+          "bore_mm": {
+            "mae_mm": 1.8660729726890606,
+            "frames": 78
+          },
+          "peg_mm": {
+            "mae_mm": 31.103489642257873,
+            "frames": 68
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "airborne-tactile-diagnostic",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 65.587
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": null,
+            "routing_source_sha256": "d59e2adfb8c6c4211ccc5a2597d73d8840f5674da50dc4bb36b737f305151a86",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": null,
+              "render_and_rgb_to_3d": null,
+              "replan": null,
+              "observation_to_command": null,
+              "full_native_window": null
+            }
+          }
+        ]
+      },
+      "airborne_tactile_bore_diagnostic": {
+        "trials": 2,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "pulled_through_mm": [
+          0.0,
+          0.0
+        ],
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 678,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0
+        },
+        "control_source_fractions": {
+          "stereo": 0.0,
+          "stereo_partial": 1.0,
+          "ground_truth_fallback": 0.0,
+          "stereo_unavailable": 0.0
+        },
+        "failures": {
+          "recovery_regrasp_timeout": 2
+        },
+        "stage_windows": {
+          "airborne_stabilize": 50,
+          "route_peg": 184,
+          "thread_send": 108,
+          "regrasp_and_recover": 336
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 5.194102031564437,
+            "frames": 227
+          },
+          "tip_mm": {
+            "mae_mm": 49.63606237671115,
+            "frames": 182
+          },
+          "bore_mm": {
+            "mae_mm": 7.77897992935365,
+            "frames": 225
+          },
+          "peg_mm": {
+            "mae_mm": 30.981919579234177,
+            "frames": 215
+          }
+        },
+        "isolated_cases": [
+          {
+            "case": "airborne-tactile-bore-diagnostic",
+            "native_exit": {
+              "returncode": -11,
+              "wall_seconds": 108.641
+            },
+            "native_receipt_verified": false,
+            "calibration_sha256": "e3984fcab9e1153eac39dd16d47254c4b4cb8ecc893e6d9ba35d8055ced73c99",
+            "routing_source_sha256": "ce2b473d69334d915742065df6613bbf840c3e88f3ef5aac308c9f5cd387df6e",
+            "isolated_gpu2": true,
+            "latency_ms": {
+              "rgb_to_3d": {
+                "p50": 25.970985647290945,
+                "p95": 28.491007862612605,
+                "samples": 116
+              },
+              "render_and_rgb_to_3d": {
+                "p50": 71.2730223312974,
+                "p95": 80.80193912610412,
+                "samples": 116
+              },
+              "replan": {
+                "p50": null,
+                "p95": null,
+                "samples": 0
+              },
+              "observation_to_command": {
+                "p50": 13.03628203459084,
+                "p95": 90.20655846688896,
+                "samples": 346
+              },
+              "full_native_window": {
+                "p50": 163.88714057393372,
+                "p95": 243.90316696371883,
+                "samples": 346
+              }
+            }
+          }
+        ]
+      }
+    },
+    "verification": {
+      "passed": 562,
+      "failed": 0,
+      "skipped": 0,
+      "pytest_log_sha256": "e0eefb340faa49acdd9f36c65128ad348ea5aad69e64128a4e581c00debcd80c"
+    }
   }
 }

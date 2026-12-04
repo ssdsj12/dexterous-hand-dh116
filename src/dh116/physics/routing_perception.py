@@ -2828,17 +2828,18 @@ def audit_routing_stereo(
             raise ValueError('wire audit requires a nondegenerate truth tip segment')
         truth_length = float(lengths.sum())
         wire = estimate.wire
-        median = p95 = None
+        mean = median = p95 = None
         if wire.valid:
             displacement = wire.points_m[:, None] - truth[:-1][None, useful]
             fraction = (displacement * delta[useful]).sum(axis=2) / lengths[useful]**2
             nearest = displacement - np.clip(fraction, 0., 1.)[:, :, None] * delta[useful]
             error = np.min(np.linalg.norm(nearest, axis=2), axis=1)
+            mean = float(np.mean(error) * 1000.)
             median, p95 = float(np.median(error) * 1000), float(np.percentile(error, 95) * 1000)
         report['wire'] = dict(
             truth_length_m=truth_length,
             visible_length_error_mm=float(1000 * (wire.visible_length_m - truth_length)) if wire.valid else None,
-            centerline_median_error_mm=median, centerline_p95_error_mm=p95,
+            centerline_mean_error_mm=mean, centerline_median_error_mm=median, centerline_p95_error_mm=p95,
             tip_error_mm=float(1000 * np.linalg.norm(wire.tip_m - truth[-1])) if wire.tip_valid else None,
             tangent_error_deg=_angle_deg(wire.tip_tangent_xyz, delta[-1]) if wire.tip_valid else None,
         )
@@ -3689,6 +3690,116 @@ class RoutingWireBeliefFilter:
             predicted = self._predict(predicted, step)
         self.belief = self._assimilate(predicted, wire, elapsed)
         return self.belief
+
+
+def stereo_tabletop_pickup(wire, camera_center_m, height_m):
+    """Register initial probes on the known support plane from stereo wire pixels."""
+    if not wire.valid:
+        return None
+    points = np.asarray(wire.points_m)
+    points = points[np.abs(points[:, 2] - height_m) <= .024]
+    if len(points) < 12:
+        return None
+    rays = points - camera_center_m
+    points = camera_center_m + rays * ((height_m - camera_center_m[2]) / rays[:, 2])[:, None]
+    targets = []
+    for y in (.1375, -.0625):
+        near = points[np.abs(points[:, 1] - y) <= .10]
+        if len(near) < 4:
+            return None
+        targets.append((np.median(near[:, 0]), y, height_m))
+    return np.asarray(targets)
+
+
+class RoutingControlWire:
+    """Material-ordered, causal wire state from stereo fragments and wrist-pad motion."""
+
+    def __init__(self, length_m, node_count):
+        self.initializer = RoutingWireBeliefFilter(None, length_m, node_count)
+        self.station = np.arange(node_count)
+        self.state = None
+        self.tick = -1
+        self.last_visual_tick = -1
+        self.grasps = {}
+
+    def update(self, wire, *, tick, grasps):
+        if tick <= self.tick:
+            raise ValueError('routing RGB control requires strictly increasing ticks')
+        elapsed_ticks = tick - self.tick
+        self.tick = tick
+        cloud = ()
+        if wire is not None and wire.confidence >= .40:
+            cloud = _belief_fragments(wire)
+        if self.state is None:
+            if not cloud or wire.visible_length_m < .24:
+                return None
+            self.state = self.initializer._visual_anchor_fit(wire, tick)
+            if self.state is None:
+                return None
+            self.last_visual_tick = tick
+            return self.state
+
+        previous = self.state.nodes_m
+        predicted = previous.copy()
+        anchor_stations, anchor_motion = [], []
+        next_grasps = {}
+        for name, position in grasps.items():
+            position = np.asarray(position, dtype=float)
+            if position.shape != (3,) or not np.isfinite(position).all():
+                continue
+            if name in self.grasps:
+                index, last_position = self.grasps[name]
+                step = position - last_position
+                if np.linalg.norm(step) <= .025:
+                    anchor_stations.append(index)
+                    anchor_motion.append(step)
+                    next_grasps[name] = index, position
+            else:
+                index = int(np.linalg.norm(previous - position, axis=1).argmin())
+                if np.linalg.norm(previous[index] - position) <= .045:
+                    next_grasps[name] = index, position
+        self.grasps = next_grasps
+        if anchor_stations:
+            indexes = np.argsort(anchor_stations)
+            stations = np.asarray(anchor_stations)[indexes]
+            shifts = np.asarray(anchor_motion)[indexes]
+            predicted += np.stack([np.interp(self.station, stations, shifts[:, j]) for j in range(3)], axis=1)
+
+        support = np.zeros(len(predicted), bool)
+        corrections = np.zeros_like(predicted)
+        if cloud:
+            for fragment in cloud:
+                points = fragment[np.linspace(0, len(fragment)-1, min(48, len(fragment)), dtype=int)]
+                arclength, residual, distance = RoutingWireBeliefFilter._correspondences(predicted, points)
+                indices = np.rint(arclength[distance <= .055]).astype(int)
+                values = residual[distance <= .055]
+                for i in np.unique(indices):
+                    corrections[i] = np.median(values[indices == i], axis=0)
+                    support[i] = True
+        tip = None if wire is None or wire.tip_source == 'predicted' else _belief_tip_measurement(wire)
+        accepted_tip = tip is not None and np.linalg.norm(tip - predicted[-1]) <= .065
+        if accepted_tip:
+            support[-1] = True
+            corrections[-1] = tip - predicted[-1]
+        if support.any():
+            distance = abs(self.station[:, None] - self.station[support]).min(1)
+            for j in range(3):
+                propagated = np.interp(self.station, self.station[support], corrections[support, j])
+                predicted[:, j] += .65 * propagated * np.exp(-distance / 10.)
+            if accepted_tip:
+                predicted[-1] = .20 * predicted[-1] + .80 * tip
+            self.last_visual_tick = tick
+        if tick - self.last_visual_tick > 18:
+            self.state = None
+            self.grasps.clear()
+            return None
+        projected = _belief_project_lengths(predicted, support, self.initializer.step_m, iterations=2)
+        if accepted_tip:
+            projected[-1] = predicted[-1]
+        velocity = ((projected - previous) * (60. / elapsed_ticks)).clip(-.5, .5)
+        self.state = RoutingWireBelief(tick, projected, velocity, np.where(support, .006, .030),
+                                      support, bool(accepted_tip), 0)
+        return self.state
 
 
 class CosseratBeliefPredictor:

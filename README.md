@@ -5,7 +5,7 @@
 当前验证覆盖一柱一孔长板 `one_peg_one_bore` 和紧致短板 `one_peg_one_bore_compact`。
 
 R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专家回退为 **0**。
-控制评测使用仿真几何观测，V8.1 双目感知与物理视觉滤波使用封存的原生数据评测。
+几何状态控制是已认证基线。V8.1 双目同时提供封存数据评测和原生 RGB 控制实验。
 训练使用示教和在线重标数据，运行时使用冻结检查点。
 
 ## 目录
@@ -104,6 +104,9 @@ V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融�
 | 无标记紧致短板 | 114/114 | 109.22 / 136.77 / 113.08 | 53.82 → 138.68 | 1.02 | 13.53 |
 
 回放显示，稀疏图像间隔与不完整触觉下，物理先验仍会偏离实际材料站位。融合线尖误差高于纯视觉，完整视觉与滤波串行运行也超过 60 Hz 预算。
+
+**原生 RGB 控制实验。** GPU 2 上三域各 4 次，实用 0/12、严格 0/12、仿真几何回退 0 窗。桌面试次最远到空中重抓，尚未进入扩散接管。空中持线补测两路完成绕柱并进入送线，随后重抓超时。
+每 3 个 60 Hz 仿真控制窗取一对 1280×720、16 cm 图像。双目重建 P95 28.04–28.95 ms，含物理的完整控制窗 P95 231.15–305.61 ms。相机回合退出码为 `-11`，以退出前封存数据作诊断。
 当前原生控制继续读仿真几何，以上融合记录用于分析遮挡与回捕。
 
 ### 未见线材、随机板型与多夹具
@@ -214,8 +217,7 @@ guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
 ```
 
 原生结果见各目录的 `routing_receipt.json`。R31 配对矩阵保存了五个工况的种子、材料、扰动、检查点和逐单元回执。
-两组长板用种子 `202622321` 与 2 mm 初态抖动，短板同种子、零初态抖动。
-软、硬线分别用 `18301`、`18302`，EI 为 `0.005`、`0.015`，开启观测噪声。五组外加动作扰动均为 0 mm。
+原生 RGB 复现沿用上方权重与板型参数，追加 `--perception-mode stereo_closed_loop --stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 3 --skill-takeover all --routing-gate-mode practical` 和 `--stereo-appearance orange`、`black_on_dark` 或 `compact_markerless`。
 
 ### 复核 V8.1 双目与因果滤波
 
@@ -241,6 +243,7 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 |---|---|
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
+| R39 原生双目闭环诊断及分域时延 | `runs/routing-p5-learning/agy-r39/result.json` |
 | R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
 | R37 实用 / 严格与两柱两孔 | `runs/routing-p5-learning/agy-r37/result.json` |
 | R35 五组与随机板配对 | `runs/routing-p5-learning/agy-r35/physical-result.json` |
@@ -254,4 +257,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
 R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **556 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **562 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

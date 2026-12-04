@@ -1,5 +1,14 @@
 # Changelog
 
+## R39 native wide-baseline RGB routing experiment
+
+- Map partial V8.1 stereo observations into causal material-ordered wire geometry and pass detected fixtures to the native controller and FP64 guards. Record measured holds when the visual state is unavailable.
+- Record 0/12 practical and 0/12 strict tabletop trials, with 0 diffusion action windows, 0 truth fallback windows, and 0 expert fallback windows. Preserve camera exit status separately from pre-close observations.
+- Record GPU 2 RGB-to-3D P95 of 28.04–28.95 ms and wall-clock native window P95 of 231.15–305.61 ms. The physical loop remains above the 16.7 ms budget.
+- Record the airborne isolation trial after tactile corroboration of seating. Both lanes passed the peg stage and entered thread send, then timed out in regrasp before diffusion took authority.
+- Preserve R38 send-only geometry regression at 2/2 practical and 2/2 strict. The wider takeover reference is evaluated separately.
+- Verify 562 CPU and CUDA tests.
+
 ## R38 geometry-aware thread send and tabletop capture
 
 - Adapt terminal grasp reserve to the approach geometry and retain FP64 certification for tip alignment and short-peg support.
