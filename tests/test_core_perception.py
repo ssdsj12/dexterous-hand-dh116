@@ -2349,3 +2349,117 @@ def test_stereo_tabletop_pickup_uses_calibrated_plane_to_remove_depth_bias():
     probes = stereo_tabletop_pickup(observation, camera, height)
     np.testing.assert_allclose(probes, [[.59, .1375, height], [.59, -.0625, height]], atol=.00001)
     assert stereo_tabletop_pickup(replace(observation, valid=False), camera, height) is None
+
+
+def test_r41_paired_background_augmentation_protects_stereo_targets():
+    import importlib.util
+    from pathlib import Path
+
+    import torch
+
+    spec = importlib.util.spec_from_file_location("routing_dlo_r41_train", Path("scripts/train_stereo_dlo.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    torch.manual_seed(41)
+    rgb = torch.full((2, 2, 3, 64, 96), .5)
+    protected = torch.zeros((2, 2, 64, 96), dtype=torch.bool)
+    protected[..., 20:44, 28:68] = True
+    result = module.augment_paired_background(rgb, protected)
+    torch.testing.assert_close(result[:, 0], result[:, 1])
+    torch.testing.assert_close(result[..., 24:40, 35:61], rgb[..., 24:40, 35:61])
+    assert (result - rgb).abs().max() > .02
+
+
+def test_r41_multipeak_nms_pairs_distinct_2d_bilateral_instances():
+    import torch
+
+    from dh116.physics.routing_perception import _dlo_joint_epipolar_landmark_peaks
+
+    # Same-row instances, an adjacent duplicate and an unpaired distractor.
+    maps = torch.full((1, 2, 1, 20, 60), -3.)
+    for eye, xs in enumerate(((25, 45), (19, 39))):
+        for i, x in enumerate(xs):
+            maps[0, eye, 0, 9, x] = 8. - i
+            maps[0, eye, 0, 9, x + 1] = 6.9 - i
+    maps[0, 1, 0, 15, 6] = 11.
+    xy, confidence = _dlo_joint_epipolar_landmark_peaks(maps, None, (4., 8.), max_instances=2)
+    assert xy.shape == (1, 2, 1, 2, 2)
+    assert (confidence > .99).all()
+    torch.testing.assert_close(xy[0, 0, 0, :, 0], torch.tensor([25.9, 45.9]), atol=.2, rtol=0)
+    assert (xy[..., 1] == xy[:, :1, ..., 1]).all()
+
+
+def test_r41_fixture_occlusion_uses_measured_links_in_front_in_either_eye():
+    import numpy as np
+
+    from dh116.physics.routing_perception import stereo_landmarks_occluded
+
+    eyes = np.array([[0., 0., 0.], [.16, 0., 0.]])
+    bore = np.array([[0., 0., 1.]])
+    assert stereo_landmarks_occluded(bore, np.array([[.08, 0., .5]]), eyes)
+    assert not stereo_landmarks_occluded(bore, np.array([[.08, 0., 1.1]]), eyes)
+    assert not stereo_landmarks_occluded(bore, np.array([[.08, .06, .5]]), eyes)
+
+
+def test_r41_online_tip_guard_rejects_jump_to_grasp_after_wrist_motion():
+    from dataclasses import replace
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingControlWire
+
+    y = np.linspace(-.5, .5, 81)
+    nodes = np.column_stack((np.full_like(y, .50), y, np.full_like(y, .52)))
+    wire = _belief_wire(nodes, nodes[-1])
+    track = RoutingControlWire(1., 81)
+    initial = track.update(wire, tick=0, grasps={}, tip_guard=True)
+    grasp = initial.nodes_m[-6]
+    track.update(wire, tick=1, grasps={'right': grasp}, tip_guard=True)
+    changed_grasp = grasp + [.002, .003, 0.]
+    foreground = replace(wire, tip_m=changed_grasp.copy())
+    state = track.update(foreground, tick=2, grasps={'right': changed_grasp}, tip_guard=True)
+    assert not state.tip_accepted
+    assert track.tip_gate == 'foreground_grasp'
+    assert np.linalg.norm(state.tip_m - initial.tip_m) < .012
+    assert state.nodes_m.shape == (81, 3)
+
+
+def test_r41_online_fixture_lock_requires_unoccluded_bilateral_history():
+    from dataclasses import replace
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingPegEstimate, RoutingStereoEstimate, RoutingStereoTemporalFilter
+
+    y = np.linspace(-.5, .5, 81)
+    nodes = np.column_stack((np.full_like(y, .50), y, np.full_like(y, .52)))
+    wire = replace(_belief_wire(nodes, nodes[-1]), source='bilateral_markerless_hd_wide_v81')
+    endpoints = np.array([[.36, .17, .57], [.65, .17, .57]])
+    good = RoutingPegEstimate(endpoints, np.array([1., 0., 0.]), valid=True,
+                              confidence=.97, epipolar_error_px=.2, stereo_support=.8)
+    shifted = replace(good, endpoints_m=endpoints + [0., .03, -.02])
+    tracker = RoutingStereoTemporalFilter((), online_fixture_lock=True)
+    for tick in range(7):
+        estimate = RoutingStereoEstimate(wire, (), 'wide-calibration', shifted)
+        filtered = tracker.update(estimate, timestamp_s=tick / 20., trial=0, occluded_fixtures={None})
+        assert not filtered.peg.valid
+    for tick in range(7, 13):
+        estimate = RoutingStereoEstimate(wire, (), 'wide-calibration', good)
+        filtered = tracker.update(estimate, timestamp_s=tick / 20., trial=0)
+        assert (filtered.peg.reason == 'locked_markerless_v7') == (tick == 12)
+    np.testing.assert_allclose(filtered.peg.endpoints_m, endpoints)
+
+
+def test_r41_single_tactile_grasp_does_not_artificially_raise_the_unheld_span():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingControlWire
+
+    y = np.linspace(-.5, .5, 81)
+    nodes = np.column_stack((np.full_like(y, .50), y, np.full_like(y, .305)))
+    wire = _belief_wire(nodes, nodes[-1])
+    tracker = RoutingControlWire(1., 81)
+    base = tracker.update(wire, tick=0, grasps={})
+    right = base.nodes_m[51]
+    tracker.update(None, tick=1, grasps={'right': right})
+    raised = tracker.update(None, tick=2, grasps={'right': right + [0., 0., .020]})
+    assert raised.nodes_m[51, 2] - base.nodes_m[51, 2] > .017
+    assert abs(raised.nodes_m[35, 2] - base.nodes_m[35, 2]) < .006

@@ -1229,6 +1229,8 @@ class SingleLaneRoutingExpert:
         self.ledger = RoutingAnchorLedger(env_id=self.env_id)
         self.rgb_control = False
         self.rgb_table_pickup = None
+        self.rgb_pinch_correction = np.zeros(3)
+        self.rgb_pickup_pad_z = None
         self.rgb_audit_anchor = RoutingAnchorLedger(env_id=self.env_id)
         self.rgb_pull_reference = None
         self.rgb_pull_count = 0
@@ -1318,6 +1320,7 @@ class SingleLaneRoutingExpert:
         self.bypass_start_pocket: np.ndarray | None = None
         self.bypass_start_rot: np.ndarray | None = None
         self.bypass_release = BypassReleaseController()
+        self.bypass_guided_ready = False
         self.bypass_unclamped_s: float | None = None
         self.bypass_thumb_opening = False
         self.bypass_palm_relief_s: float | None = None
@@ -1401,7 +1404,10 @@ class SingleLaneRoutingExpert:
         self.dwell = 0
         self.pinch_lost_windows = 0
         self.frozen_pad_offset = None
+        if next_stage in ('pickup_descend', 'terminal_regrasp'):
+            self.rgb_pinch_correction = np.zeros(3)
         if next_stage == 'pickup_descend':
+            self.rgb_pickup_pad_z = None
             self.table_pickup_wire_point = None
             self.table_pickup_left_probe = None
             self.table_pickup_anchor = None
@@ -1452,6 +1458,7 @@ class SingleLaneRoutingExpert:
             self.send_l_trim_radial[:] = 0.0
         elif next_stage == 'thread_bypass':
             self.bypass_release.reset(exposed_m=self.ledger.pending_exposed_at_release_m)
+            self.bypass_guided_ready = False
             self.bypass_unclamped_s = None
             self.bypass_thumb_opening = False
             self.bypass_palm_relief_s = None
@@ -2300,9 +2307,16 @@ class SingleLaneRoutingExpert:
             else:
                 preload_n = 2.8 if coarse_nodes and contacts['table_n'] < 0.85 else 1.6
                 self._regulate_right_pinch(contacts, target_load_n=preload_n, tabletop=True, same_node=coarse_nodes)
+            if self.rgb_control and age >= 2.55:
+                self.rgb_pinch_correction = _rgb_pinch_local_correction(
+                    self.rgb_pinch_correction, pads_env['right'],
+                    [contacts['right_thumb_n'], contacts['right_index_n']], age - 2.55, tabletop=True)
+                self.cmd_pos[1] += self.rgb_pinch_correction
             pinched = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.55 and age >= 2.75
             self.dwell = self.dwell + 1 if pinched else 0
             if self.dwell >= 10:
+                if self.rgb_control:
+                    self.rgb_pickup_pad_z = float(.5 * (pads_env['right']['thumb'][2] + pads_env['right']['index'][2]))
                 self._enter('pickup_raise_for_power', sim_time_s, pads)
             elif age >= 4.2:
                 self.failure_reason = 'tabletop_right_pickup_failed'
@@ -2334,6 +2348,14 @@ class SingleLaneRoutingExpert:
             motion = polyline_material_xyz(nodes_local_env, station, self.wire_length_m) - initial_grasp_point
             self.table_pickup_peak_lift_m = max(self.table_pickup_peak_lift_m, float(motion[2]))
             retain = coarse_nodes or self.multibore_relay
+            if self.rgb_control and self.rgb_pickup_pad_z is not None:
+                thumb_n, index_n = contacts['right_thumb_n'], contacts['right_index_n']
+                pad_z = .5 * (pads_env['right']['thumb'][2] + pads_env['right']['index'][2])
+                if min(thumb_n, index_n) >= .12:
+                    self.table_pickup_peak_lift_m = max(
+                        self.table_pickup_peak_lift_m, float(pad_z - self.rgb_pickup_pad_z))
+                else:
+                    rise_m = min(rise_m, max(0., float(pads_env['right']['base_pos'][2] - r_start[2])) + .001)
             if coarse_nodes:
                 rise_m = min(rise_m, self.table_pickup_peak_lift_m + 0.0015)
             if age <= settle_s:
@@ -2373,6 +2395,10 @@ class SingleLaneRoutingExpert:
             entry_q = TABLETOP_POWER_ENTRY_RAD if coarse_nodes else TABLETOP_FINE_POWER_ENTRY_RAD
             self.cmd_q[0] = TABLETOP_PRE_POWER_RAD + thumb_ready * (entry_q - TABLETOP_PRE_POWER_RAD)
             capture_height = .331 if adaptive_pickup else .337
+            if self.rgb_control and not low_capture:
+                both_loaded = min(contacts['right_thumb_n'], contacts['right_index_n']) >= .18
+                if both_loaded and self.table_pickup_peak_lift_m >= .038:
+                    capture_height = self.table_top_z + self.wire_radius_m + .028
             if low_capture:
                 supported_height = self.table_top_z + self.wire_radius_m
                 # Align longitudinally and vertically first, with the open
@@ -2496,12 +2522,19 @@ class SingleLaneRoutingExpert:
             right_held = min(contacts['right_thumb_n'], contacts['right_index_n']) >= 0.10
             self.pinch_lost_windows = 0 if right_held else self.pinch_lost_windows + 1
             cable_clear = left_wire_pt[2] >= self.table_top_z + self.wire_radius_m + (.010 if low_capture else .015)
+            if self.rgb_control:
+                tactile_touch = (contacts['left_palm_n'] >= .05 or contacts['left_loaded_digits'] >= 2)
+                grasp_plane = pads_env['left']['pocket'][2]
+                cable_clear = cable_clear or (
+                    tactile_touch and grasp_plane >= self.table_top_z + self.wire_radius_m + .010)
             pocket_distance = np.linalg.norm(pads_env['left']['pocket'] - left_wire_pt)
             at_palm = pocket_distance <= 0.020
             close_start_s, close_distance_m, close_ramp_s = (
                 (0.20, 0.020, 0.50) if coarse_nodes else
                 (0.06, 0.030, 0.23) if adaptive_pickup else (0.08, 0.030, 0.32)
             )
+            if self.rgb_control and not coarse_nodes and contacts['left_palm_n'] >= .05:
+                close_start_s, close_ramp_s = .06, .24
             if age >= close_start_s and pocket_distance <= close_distance_m and cable_clear:
                 self.table_power_close_s += DT_CTRL
             u_sq = _smoothstep(self.table_power_close_s / close_ramp_s)
@@ -2735,6 +2768,15 @@ class SingleLaneRoutingExpert:
                     else:
                         ingress = _smoothstep((approach_age - 1.35) / (close_age - 1.35))
                         hover = waypoint + ingress * (wrist_goal - waypoint)
+                    if self.rgb_control and approach_age >= close_age:
+                        self.rgb_pinch_correction = _rgb_pinch_local_correction(
+                            self.rgb_pinch_correction, right,
+                            [contacts['right_thumb_n'], contacts['right_index_n']], approach_age - close_age,
+                            tabletop=False)
+                        # Preserve the clearance checked before the local contact stroke.
+                        correction = self.rgb_pinch_correction.copy()
+                        correction[2] = max(correction[2], .013 - candidate_clearance)
+                        hover += correction
                     self.cmd_pos[1] = hover
                 else:
                     clearance_m = 0.070 * (1.0 - _smoothstep((approach_age - 1.35) / 0.60))
@@ -4102,6 +4144,8 @@ class SingleLaneRoutingExpert:
                     r_pkt_now = retreat_pkt + u_fw * (goal_pkt - retreat_pkt)
                     r_rot_now = byp_r0 @ Rotation.from_rotvec(u_fw * rel_rv).as_matrix()
                 byp_done = dt_free >= arc_start + 1.04
+                if dt_free >= arc_start and np.linalg.norm(pads_env["right"]["pocket"] - retreat_pkt) <= .020:
+                    self.bypass_guided_ready = True
 
             self.cmd_rot[1] = r_rot_now
             self.cmd_pos[1] = r_pkt_now - (r_rot_now @ RIGHT_PINCH_POCKET_LOCAL_M)
@@ -4720,6 +4764,24 @@ def _rgb_peg_seat_contact(compliance, peg, wire_radius_m, peg_load_n):
             and abs(signed_height - contact_height) <= .012)
 
 
+def _rgb_pinch_local_correction(previous, pads, loads, elapsed_s, *, tabletop):
+    """Keep a bilateral capture and center a unilateral touch in the opposing jaws."""
+    thumb, index = np.asarray(loads)
+    if min(thumb, index) >= .12:
+        return previous
+    axis = np.asarray(pads['thumb']) - np.asarray(pads['index'])
+    if tabletop:
+        axis[2] = 0.
+    axis /= max(np.linalg.norm(axis), 1.e-8)
+    if max(thumb, index) >= .10:
+        change = .00055 * float(np.sign(thumb - index)) * axis
+    else:
+        scan = .008 * np.sin(2. * np.pi * min(max(elapsed_s, 0.), 2.) / .96)
+        change = np.clip(scan - previous @ axis, -.0007, .0007) * axis
+    correction = previous + change
+    return correction * min(1., .010 / max(np.linalg.norm(correction), 1.e-8))
+
+
 def _rgb_material_contacts(contacts, pads_env, nodes, rest_material_s):
     """Replace solver material IDs with visual stations at measured contact pads."""
     result = dict(contacts)
@@ -4858,6 +4920,7 @@ class _RoutingStereo:
         self.dataset_profile = getattr(args, 'stereo_dlo_collect', None)
         self.appearance = self.dataset_profile or getattr(args, 'stereo_appearance', None)
         self.rgb_control = args.perception_mode == 'stereo_closed_loop'
+        self.rgb_keyframes = {}
         self.rgb_to_3d_times = []
         self.capture_times = []
         self.command_times = []
@@ -4880,7 +4943,7 @@ class _RoutingStereo:
             markerless_model = load_stereo_dlo(checkpoint, device=sim.device)
             self.markerless_sha256 = file_sha256(checkpoint)
             if self.rgb_control and markerless_model.version != 9:
-                raise ValueError('wide online routing requires the calibrated V8.1 checkpoint')
+                raise ValueError('wide online routing requires a calibrated V8.1 or V8.2 checkpoint')
         self.tube_sides = 48 if self.hero else 12
         self.checkpoint_step = sim.current_time_step_index
         self.checkpoint_time = float(sim.current_time)
@@ -5058,6 +5121,7 @@ class _RoutingStereo:
             RoutingStereoTemporalFilter(
                 self.grid_priors, wire_length_m=args.wire_length_m,
                 markerless_fixture_consensus=getattr(markerless_model, 'version', 0) >= 4,
+                online_fixture_lock=self.rgb_control,
             )
             for _ in origins
         )
@@ -5074,10 +5138,11 @@ class _RoutingStereo:
             self.control_fixtures = [({}, {}, None) for _ in self.origins]
         bores, pegs, peg_axis = self.control_fixtures[lane]
         if sample is not None:
-            direct_bores = self._bore_geometry(sample, expert, markerless=True)
+            locked = tuple(bore for bore in sample.bores if bore.temporal_samples >= 6)
+            direct_bores = self._bore_geometry(replace(sample, bores=locked), expert, markerless=True)
             if direct_bores:
                 bores = direct_bores
-            if sample.peg is not None and sample.peg.valid:
+            if sample.peg is not None and sample.peg.valid and sample.peg.temporal_samples >= 6:
                 spec = expert.pegs_by_id['peg_0']
                 peg = replace(spec, center_m=tuple(sample.peg.center_m), half_length_m=.5 * sample.peg.length_m)
                 if .027 <= peg.half_length_m <= .180:
@@ -5096,12 +5161,15 @@ class _RoutingStereo:
                 history = self.pickup_samples[lane]
                 history.append(target)
                 expert.rgb_table_pickup = np.median(history, axis=0)
-        fit = self.control_wires[lane].update(None if sample is None else sample.wire, tick=window, grasps=grasps)
+        tracker = self.control_wires[lane]
+        guarded = expert.stage in ('route_peg', 'thread_send', 'thread_bypass', 'thread_receive', 'thread_pull',
+                                   'fixture_relay', 'regrasp_and_recover')
+        fit = tracker.update(None if sample is None else sample.wire, tick=window, grasps=grasps, tip_guard=guarded)
         if fit is None:
             return None
         return SimpleNamespace(wire_nodes_m=fit.nodes_m, wire_velocity_m_s=fit.velocities_m_s, bores=bores,
                                pegs=pegs, peg_axis=peg_axis, tip_m=fit.tip_m, fresh=sample is not None,
-                               visible_fraction=float(fit.observed_mask.mean()),
+                               visible_fraction=float(fit.observed_mask.mean()), tip_gate=tracker.tip_gate,
                                visual_partial=(not fit.observed_mask.all() or not fit.tip_accepted or not bores or not pegs))
 
     def capture(self, trial, window, runtime, nodes_world, link_poses_world, experts, grasps=None):
@@ -5179,18 +5247,45 @@ class _RoutingStereo:
         else:
             left, right = packet['left_rgb'], packet['right_rgb']
         raw_samples = self.estimator.estimate(left, right)
-        fused_samples = tuple(
-            temporal.update(raw, timestamp_s=physical_time, trial=trial) if not expert.done else raw
-            for temporal, raw, expert in zip(self.temporal, raw_samples, experts, strict=True)
-        )
+        from dh116.physics.routing_perception import stereo_landmarks_occluded
+
+        fused_samples = []
+        occlusions = []
+        eyes = np.stack([camera[:3, 3].numpy()
+                         for camera in (self.calibration.T_world_left, self.calibration.T_world_right)])
+        for lane, (temporal, raw, expert) in enumerate(zip(self.temporal, raw_samples, experts, strict=True)):
+            masked = set()
+            if self.rgb_control and not expert.done:
+                links = link_poses_world[lane, ..., :3].reshape(-1, 3) - np.asarray(self.origins[lane])
+                for b in raw.bores:
+                    if b.valid and stereo_landmarks_occluded(b.center_m, links, eyes):
+                        masked.add(b.slot)
+                if raw.peg is not None and raw.peg.valid and stereo_landmarks_occluded(
+                    np.vstack((raw.peg.endpoints_m, raw.peg.center_m)), links, eyes,
+                ):
+                    masked.add(None)
+            occlusions.append(masked)
+            fused_samples.append(temporal.update(raw, timestamp_s=physical_time, trial=trial, occluded_fixtures=masked)
+                                 if not expert.done else raw)
+        fused_samples = tuple(fused_samples)
         if self.args.routing_policy == 'stereo' or self.args.collect_stereo_skills:
             self.skill_frame = (packet['left_rgb'], packet['right_rgb'], fused_samples)
         self.rgb_to_3d_times.append((perf_counter() - fusion_started) * 1000.)
+        if self.rgb_control:
+            for lane, expert in enumerate(experts):
+                key = (trial, lane, expert.stage)
+                if (not expert.done and key not in self.rgb_keyframes and expert.stage in
+                        ('pickup_descend', 'airborne_power_wrap', 'terminal_regrasp', 'route_peg',
+                         'thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')):
+                    self.rgb_keyframes[key] = np.stack([
+                        eye[lane, :, ::2, ::2].permute(1, 2, 0).cpu().numpy() for eye in (left, right)
+                    ])
         samples = [None] * len(experts)
         for lane, (raw, sample, expert) in enumerate(zip(raw_samples, fused_samples, experts, strict=True)):
             if expert.done:
                 continue
             observation, record = self._observe(sample, raw, nodes_world[lane] - self.origins[lane], expert)
+            record['wrist_occluded_fixtures'] = sorted('peg_0' if slot is None else slot for slot in occlusions[lane])
             for bore in sample.bores:
                 if bore.validation == 'locked':
                     self.bore_lock_windows.setdefault(f'{trial}:{lane}:{bore.slot}', window)
@@ -5397,8 +5492,15 @@ class _RoutingStereo:
         }
         total = self.active_sample_count
         windows = sum(self.control_sources.values())
+        keyframe_path = self.output_dir / 'stereo_control_keyframes.npz'
         if self.rgb_control:
             self.control_journal.flush()
+            if self.rgb_keyframes and not keyframe_path.exists():
+                with keyframe_path.open('xb') as stream:
+                    np.savez_compressed(stream, **{
+                        f'trial{trial}_lane{lane}_{phase}': pair
+                        for (trial, lane, phase), pair in self.rgb_keyframes.items()
+                    })
         return {
             'mode': self.args.perception_mode,
             'fallback': 'hold_then_stop' if self.rgb_control else 'simulation_ground_truth',
@@ -5427,6 +5529,8 @@ class _RoutingStereo:
             'render_and_reconstruction_ms': RoutingPolicyMetrics._percentiles(self.capture_times),
             'observation_to_command_window_ms': RoutingPolicyMetrics._percentiles(self.command_times),
             'appearance': self.appearance,
+            'keyframes': ({'filename': keyframe_path.name, 'sha256': file_sha256(keyframe_path)}
+                          if keyframe_path.exists() else None),
             'stereo_checkpoint_sha256': getattr(self, 'markerless_sha256', None),
             **({'control_audit': 'stereo_control_windows.jsonl',
                 'control_audit_sha256': file_sha256(Path(self.control_journal.name)),
@@ -5544,9 +5648,11 @@ def _skill_contact_gate(stage, expert, contact):
 
 
 def _guided_wrist_authority(stage, expert, contact):
-    if stage != 'thread_send' or expert.guided_owned_stage == stage:
+    if expert.guided_owned_stage == stage:
         return True
-    return expert.send_staged and _skill_contact_gate(stage, expert, contact)
+    if stage == 'thread_bypass':
+        return expert.bypass_guided_ready and _skill_contact_gate(stage, expert, contact)
+    return stage != 'thread_send' or (expert.send_staged and _skill_contact_gate(stage, expert, contact))
 
 
 def _skill_stereo_observation(stereo, lane, stage, slot, wrist_pos, wrist_rot, active_q):
@@ -6228,7 +6334,11 @@ def _exercise_routing_native(
                         stereo.visual_signal_frames[key] += int(present)
                     online_record.update(decision='rgb_state_machine', fresh_rgb=optical.fresh,
                                          visible_station_fraction=optical.visible_fraction,
-                                         fixture_observed=bool(observed_bores and observed_pegs),
+                                         fixture_observed=bool(observed_bores and observed_pegs), tip_gate=optical.tip_gate,
+                                          right_pinch_load_n=[contacts_latest[i]['right_thumb_n'],
+                                                              contacts_latest[i]['right_index_n']],
+                                          left_palm_load_n=contacts_latest[i]['left_palm_n'],
+                                          left_loaded_digits=contacts_latest[i]['left_loaded_digits'],
                                          estimation_axes='bore_mount_prior_and_bilateral_peg_axis')
                 elif visual_samples is not None and not experts[i].done:
                     observed_nodes, observed_bores, observed_tip, observed_pegs = visual_samples[i]
@@ -6237,6 +6347,12 @@ def _exercise_routing_native(
                     observed_nodes=observed_nodes, observed_bores=observed_bores, observed_tip=observed_tip,
                     observed_pegs=observed_pegs,
                 )
+                if optical_policy:
+                    # Keep the simulator reference strictly on the data-logging side.
+                    reference_nodes = nodes_w_np[i] - env_origins_np[i]
+                    online_record['control_tip_error_mm'] = 1000. * float(np.linalg.norm(observed_tip - reference_nodes[-1]))
+                    online_record['control_material_node_mae_mm'] = 1000. * float(
+                        np.linalg.norm(observed_nodes - reference_nodes, axis=-1).mean())
                 if optical_policy and expert.done:
                     online_record['decision'] = 'terminated'
                     _hold_measured_wrists(cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
@@ -6556,6 +6672,8 @@ def _exercise_routing_native(
                                 peg_support = np.array([-.22, 0., .14])
                         if not optical_fixtures_ready and policy_mode != 'stereo':
                             reason = 'invalid_visual_fixture'
+                        elif guided_diffusion and data_stage == 'thread_bypass' and not authority:
+                            reason = 'native_bypass_release_preparation'
                         elif not preflight and not _skill_contact_gate(data_stage, expert, current):
                             pass
                         elif peg_support is not None:
@@ -7533,7 +7651,7 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument(
         '--perception-mode', choices=('ground_truth', 'stereo_audit', 'stereo_closed_loop'),
         default='ground_truth',
-        help='In stereo_closed_loop, simulation truth is the logged fallback for unusable RGB estimates.',
+        help='In stereo_closed_loop, missing visual geometry holds, then stops without simulator substitution.',
     )
     parser.add_argument('--stereo-dlo-collect',
                         choices=('orange', 'black_on_dark', 'unseen_background', 'compact_markerless'),

@@ -17732,5 +17732,211 @@
       "skipped": 0,
       "pytest_sha256": "e118d2c35f5c01c23824663be890f2a702e519c3b8fa34db9fea40a0771838f4"
     }
+  },
+  "routing_r41_balanced_stereo_rgb_control": {
+    "result": {
+      "path": "runs/routing-p5-learning/agy-r41/result.json",
+      "sha256": "29036c1cb86d79dbd5d9d8f1bcf5b5601865906afe33a262426557c333081ab8"
+    },
+    "training": {
+      "path": "runs/routing-p5-learning/agy-r41/fit-exit.json",
+      "sha256": "fe6b2e620d313b99814c5a838b30bfc267221e0f0f88235e673f8c04daedadd0"
+    },
+    "weights": {
+      "path": "runs/routing-p5-learning/agy-r41/offline/training/stereo.pt",
+      "sha256": "a935e638f872f261b03fa181493dade1c8bc3d97d6b215ded8907edd291326cc"
+    },
+    "offline": {
+      "path": "runs/routing-p5-learning/agy-r41/offline/result.json",
+      "sha256": "1b5d66b41a72bc3e4e8bd7b31c8e28d9f0995573face16d7ddd5a314c67502ca"
+    },
+    "offline_joint_detected_frames": 302,
+    "deployment_validation_selection": {
+      "path": "runs/routing-p5-learning/agy-r41/validation-selection.json",
+      "sha256": "89383c84133ce9062ba72fa06b27d635fecb52b787e6f8e4b9077d95904919c4"
+    },
+    "validation_scope": {
+      "train": 2041,
+      "validation": 560,
+      "test": 859,
+      "capture_reused_from": "R34"
+    },
+    "control_scopes": {
+      "orange": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 1779,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 3
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 7.558920140189814,
+            "frames": 596
+          },
+          "tip_mm": {
+            "mae_mm": 2.7532706718567685,
+            "frames": 596
+          },
+          "bore_mm": {
+            "mae_mm": 2.2569151719491467,
+            "frames": 592
+          },
+          "peg_mm": {
+            "mae_mm": 29.98070198550934,
+            "frames": 538
+          }
+        },
+        "tip_rejections": {},
+        "failures": {
+          "tabletop_right_pinch_lost_during_power_entry": 2,
+          "insufficient_wire_height_for_power": 1,
+          "terminal_airborne_clearance_unavailable": 1
+        }
+      },
+      "black_on_dark": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 1749,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 15
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 12.361432594118686,
+            "frames": 590
+          },
+          "tip_mm": {
+            "mae_mm": 2.457885734113995,
+            "frames": 585
+          },
+          "bore_mm": {
+            "mae_mm": 1.560424975147263,
+            "frames": 586
+          },
+          "peg_mm": {
+            "mae_mm": 42.25717786140567,
+            "frames": 294
+          }
+        },
+        "tip_rejections": {},
+        "failures": {
+          "insufficient_wire_height_for_power": 4
+        }
+      },
+      "compact_markerless": {
+        "trials": 4,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 1510,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 36
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 11.183130306636436,
+            "frames": 518
+          },
+          "tip_mm": {
+            "mae_mm": 2.3305213780644483,
+            "frames": 518
+          },
+          "peg_mm": {
+            "mae_mm": 2.4469445277456376,
+            "frames": 514
+          },
+          "bore_mm": {
+            "mae_mm": 5.307983300849308,
+            "frames": 503
+          }
+        },
+        "tip_rejections": {},
+        "failures": {
+          "insufficient_wire_height_for_power": 2,
+          "tabletop_right_pinch_lost_during_power_entry": 2
+        }
+      },
+      "ground_truth": {
+        "trials": 2,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "learner_applied_windows": 155,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 0,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 0,
+          "ground_truth": 1787
+        },
+        "stereo_3d_errors": {},
+        "tip_rejections": {},
+        "failures": {
+          "thread_receive_failed_while_threaded": 2
+        }
+      },
+      "airborne_orange": {
+        "trials": 2,
+        "practical_pass": 0,
+        "strict_pass": 0,
+        "learner_applied_windows": 0,
+        "expert_fallback_windows": 0,
+        "control_source_counts": {
+          "stereo": 0,
+          "stereo_partial": 935,
+          "ground_truth_fallback": 0,
+          "stereo_unavailable": 107
+        },
+        "stereo_3d_errors": {
+          "centerline_mm": {
+            "mae_mm": 4.908076929948081,
+            "frames": 348
+          },
+          "tip_mm": {
+            "mae_mm": 42.99259371664531,
+            "frames": 335
+          },
+          "bore_mm": {
+            "mae_mm": 37.006361679047686,
+            "frames": 346
+          },
+          "peg_mm": {
+            "mae_mm": 10.697108379032736,
+            "frames": 319
+          }
+        },
+        "tip_rejections": {
+          "tip_innovation": 276,
+          "foreground_grasp": 6
+        },
+        "failures": {
+          "stereo_required_geometry_unavailable": 1,
+          "recovery_regrasp_timeout": 1
+        }
+      }
+    },
+    "verification": {
+      "passed": 575,
+      "failed": 0,
+      "skipped": 0,
+      "log": {
+        "path": "runs/routing-p5-learning/agy-r41/pytest-full.log",
+        "sha256": "12f69a4a6b43bd09cb0562686efea155de435483546d669cb1c9be2d6a46ad06"
+      }
+    }
   }
 }

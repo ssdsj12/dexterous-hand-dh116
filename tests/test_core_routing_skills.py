@@ -1493,3 +1493,37 @@ def test_flexible_terminal_grasp_shortens_tail_without_retargeting_nominal_board
     bore = replace(board.bores[0].bore, axis_xyz=(-.26, .92, .29))
     compliant = _terminal_tail_station(board.pegs[0], bore, 1., .0125, .019, short_overhang=True)
     assert .055 <= 1. - compliant <= .075 + 1e-9
+
+
+def test_r41_tactile_pinching_moves_toward_loaded_pad_without_driving_into_table():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_pinch_local_correction
+
+    pad = {'thumb': np.array([.01, .02, .01]), 'index': np.array([-.01, .02, -.01])}
+    previous = np.zeros(3)
+    touching_thumb = _rgb_pinch_local_correction(previous, pad, [.42, .01], .1, tabletop=True)
+    assert .0001 < touching_thumb[0] <= .001
+    assert touching_thumb[2] == 0.
+    np.testing.assert_array_equal(
+        _rgb_pinch_local_correction(touching_thumb, pad, [.6, .8], .2, tabletop=True), touching_thumb)
+    touching_index = _rgb_pinch_local_correction(previous, pad, [.01, .42], .1, tabletop=False)
+    assert touching_index[0] < 0. and touching_index[2] < 0.
+
+
+def test_r41_bypass_authority_waits_for_release_and_certified_retreat():
+    from types import SimpleNamespace
+
+    from dh116.rl.routing import _guided_wrist_authority
+
+    stage = 'thread_bypass'
+    expert = SimpleNamespace(guided_owned_stage=None, done=False, peak_bore_conservative_upper_m=0.,
+                             bypass_guided_ready=False)
+    load = dict(left_total_n=.8, right_thumb_n=.3, right_index_n=.2, right_other_n=0.)
+    assert not _guided_wrist_authority(stage, expert, load)
+    clear = dict(load, right_thumb_n=0., right_index_n=0.)
+    assert not _guided_wrist_authority(stage, expert, clear)
+    expert.bypass_guided_ready = True
+    assert _guided_wrist_authority(stage, expert, clear)
+    expert.guided_owned_stage = stage
+    assert _guided_wrist_authority(stage, expert, load)

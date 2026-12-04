@@ -5,7 +5,7 @@
 当前验证覆盖一柱一孔长板 `one_peg_one_bore` 和紧致短板 `one_peg_one_bore_compact`。
 
 R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专家回退为 **0**。
-几何状态控制是已认证基线。V8.1 双目同时提供封存数据评测和原生 RGB 控制实验。
+几何状态控制是已认证基线。V8.2 双目候选同时提供封存数据评测和原生 RGB 控制实验。
 训练使用示教和在线重标数据，运行时使用冻结检查点。
 
 ## 目录
@@ -28,7 +28,7 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 | 层 | 输入 | 输出与职责 | 主要模块 |
 |---|---|---|---|
 | 1. 物理与六轴腕部伺服 | 场景、线材参数、双腕六轴位姿及手指目标 | 双手关节、线缆节点、接触载荷、执行净空 | [场景](src/dh116/env/routing.py)、[腕手机构](src/dh116/hand/articulation.py)、[求解器](src/dh116/physics/solver.py) |
-| 2. 无标记双目 V8.1 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
+| 2. 无标记双目 V8.2 候选 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
 | 3. Cosserat-FGN v2 世界模型 | 线缆材料坐标与状态、手和治具图、候选动作 | 未来线形、线尖运动、接触与失败风险、不确定度 | [世界模型](src/dh116/rl/cosserat_fgn.py)、[MPC](src/dh116/rl/routing_mpc.py) |
 | 4. Physics-Guided Diffusion | 孔局部坐标、当前观测、送线子目标、物理代价 | 6D 腕部增量与进给动作块 | [分技能与扩散控制](src/dh116/rl/routing_skills.py) |
 | 5. FP64 保守安全护盾 | 候选动作、线缆及治具几何、关节限位 | 认证动作、几何避让或停止，以及阻断原因 | [保守扫掠](src/dh116/physics/bore.py)、[原生调度](src/dh116/rl/routing.py) |
@@ -76,22 +76,22 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 R27 独占卡重规划 P95 为 **13.99–15.81 ms**，低于 60 Hz 的 **16.67 ms** 预算。
 R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的总体通过数均为 8/10，软硬线分布各见回执。
 
-### 3. 无标记低对比双目 3D 感知 V8.1
+### 3. 无标记低对比双目 3D 感知 V8.2 候选
 
-V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融合，扩充窄线与手指的外观特征。
-关键点使用 ±10 px 前景窗口精化，柱端结合轴向几何筛选。静态治具锁只接纳双目相关可信的观测，并随新证据更新。
+V8.2 沿用原生 **1280×720、16 cm** 平行校正与粗到精极线融合，以四域等量曝光和成对背景扰动微调。
+多实例 2D NMS 可按类别保留多个双目峰值。在线治具锁存要求极线一致、相关可信及无遮挡的因果历史。
 见[相机配置](configs/cameras/routing_wide_stereo.json)。
 
-| 原生留出域 | V8 → V8.1 中心线 MAE（mm） | V8.1 中心线 ≤10 mm | 线尖 MAE（mm） | 柱心 / 孔心 MAE（mm） | 四目标联合检出 | RGB→3D P95（ms） |
+| 原生留出域 | 中心线 MAE（mm） | 中心线 ≤10 mm | 线尖 MAE（mm） | 柱心 / 孔心 MAE（mm） | 四目标联合检出 | RGB→3D P95（ms） |
 |---|---:|---:|---:|---:|---:|---:|
-| 橙线 | 6.38 → 7.77 | 205/215 | 12.11 | 2.45 / 1.28 | 197/215 | 16.74 |
-| 黑线深灰桌 | 9.27 → 10.16 | 134/215 | 20.38 | 12.76 / 1.22 | 182/215 | 18.10 |
-| 未见杂乱背景 | 6.72 → 13.68 | 60/202 | 15.22 | 7.58 / 1.31 | 20/202 | 17.12 |
-| 无标记紧致短板 | 13.59 → 11.97 | 93/227 | 58.88 | 6.26 / 5.64 | 126/227 | 18.06 |
+| 橙线 | 6.29 | 212/215 | 11.59 | 43.19 / 1.35 | 100/215 | 18.93 |
+| 黑线深灰桌 | 9.66 | 145/215 | 24.19 | 13.06 / 0.64 | 174/215 | 20.18 |
+| 未见杂乱背景 | 12.85 | 56/202 | 11.95 | — / 1.92 | 0/202 | 20.24 |
+| 无标记紧致短板 | 12.99 | 110/227 | 56.08 | 25.86 / 9.28 | 28/227 | 18.27 |
 
-继续使用 R34 的 2041 对训练帧、560 对验证帧与 859 对独立留出帧。V8.1 四目标联合检出为 **525/859（61.1%）**，同口径 V8 为 517/859。
-完整回执包含颜色阈值、R34 单目头、V8 双目与 V8.1 双目的配对数据，时延在独占 GPU 2 上测得。
-原采集回执保留相机关闭返回码 `-11`。R36 复用归档图像。
+沿用 R34 的 2041 对训练帧、560 对验证帧与 859 对独立留出帧。V8.2 联合检出 **302/859**，V8.1 同次复测为 **525/859**。
+R41 台账列出五种方法。V8.2 的检出率与时延仍未达标，离线时延在共用 GPU 0 上测得。
+原始采集记录保留相机关闭返回码 `-11`。R41 复用归档数据。
 
 **物理视觉因果回放。** 冻结的 Cosserat-FGN v2 按真实 60 Hz 动作递推 81 节点，采用当前双目更新可见段并门控异常线尖。
 线缆真值与深度遮挡标签只用于离线评分。留出集 421 帧具备执行遥测，使用左掌、右拇指和右食指三个实测触觉通道。
@@ -105,9 +105,9 @@ V8.1 沿用原生 **1280×720、16 cm** 平行校正双目和粗到精极线融�
 
 回放显示，稀疏图像间隔与不完整触觉下，物理先验仍会偏离实际材料站位。融合线尖误差高于纯视觉，完整视觉与滤波串行运行也超过 60 Hz 预算。
 
-**原生 RGB 控制实验。** GPU 2 上三域各 4 次，实用 0/12、严格 0/12、仿真几何回退 0 窗。桌面试次最远到空中重抓，尚未进入扩散接管。空中持线补测两路完成绕柱并进入送线，随后重抓超时。
-每 3 个 60 Hz 仿真控制窗取一对 1280×720、16 cm 图像。双目重建 P95 28.04–28.95 ms，含物理的完整控制窗 P95 231.15–305.61 ms。相机回合退出码为 `-11`，以退出前封存数据作诊断。
-当前原生控制继续读仿真几何，以上融合记录用于分析遮挡与回捕。
+**原生 RGB 控制实验。** R41 桌面实用 **0/12**、严格 **0/12**，扩散接管窗 0，真值回退 0 窗、接管期间专家回退 0 窗。空中双目对照实用 0/2，仿真几何对照实用 0/2。
+每 3 个 60 Hz 仿真控制窗取一次原生 RGB。落盘回执分列 RGB→3D、重规划、含渲染控制时延与退出前数据。
+控制字段包含因果视觉重建和实测触觉。仿真几何用于独立验收与安全审计，几何对照单列。
 
 ### 未见线材、随机板型与多夹具
 
@@ -188,7 +188,7 @@ bash scripts/python.sh -B -m pytest -q tests
 | [`scripts/train_cosserat_fgn.py`](scripts/train_cosserat_fgn.py) | 世界模型训练和预测评测 |
 | [`scripts/train_routing_skills.py`](scripts/train_routing_skills.py) | 训练局部动作与扩散策略 |
 | [`scripts/evaluate_routing.py`](scripts/evaluate_routing.py) | 按计划运行配对评测并汇总回执 |
-| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入原生双目帧、训练及评估 V8.1，并回放物理视觉滤波 |
+| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入原生双目帧、训练或评估 V8.2，并支持 V8.1 历史因果回放 |
 
 ### 复跑原生长板和短板
 
@@ -217,32 +217,32 @@ guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
 ```
 
 原生结果见各目录的 `routing_receipt.json`。R31 配对矩阵保存了五个工况的种子、材料、扰动、检查点和逐单元回执。
-原生 RGB 复现沿用上方权重与板型参数，追加 `--perception-mode stereo_closed_loop --stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 3 --skill-takeover all --routing-gate-mode practical` 和 `--stereo-appearance orange`、`black_on_dark` 或 `compact_markerless`。
+原生 RGB 复现沿用上方权重与板型参数，追加 `--perception-mode stereo_closed_loop --stereo-dlo-checkpoint runs/routing-p5-learning/agy-r41/offline/training/stereo.pt --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 3 --skill-takeover all --routing-gate-mode practical` 和 `--stereo-appearance orange`、`black_on_dark` 或 `compact_markerless`。
 
-### 复核 V8.1 双目与因果滤波
+### 复核 V8.2 双目
 
-将原生测试集和权重保留在归档目录，使用新的评测输出。该命令在独占卡上复核四种纯视觉方法及有执行遥测的融合子集。
+将原生测试集和权重保留在归档目录，使用新的评测输出。该命令在同一原生留出集复核五种纯视觉方法。
 
 ```bash
 archive=runs/routing-p4-perception/agy-r34
-weights=runs/routing-p4-perception/agy-r36/training
+weights=runs/routing-p5-learning/agy-r41/offline/training
 vision_out="runs/stereo-repro-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$vision_out"
 ln -s "$(realpath "$archive/dataset")" "$vision_out/dataset"
 CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)" \
   bash scripts/python.sh -B scripts/train_stereo_dlo.py evaluate \
-  --output "$vision_out" --checkpoint-dir "$weights" --model-version 9 --with-belief \
+  --output "$vision_out" --checkpoint-dir "$weights" --model-version 9 --v82 \
   --state-overlap-audit "$archive/dataset_integrity.json"
 ```
 
 ## 回执与复核
 
-以下路径相对于项目根目录，指向已封存的本地证据。GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记文件及 SHA-256。
-
+GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封存回执与 SHA-256。
 | 证据 | 回执路径 |
 |---|---|
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
+| R41 双目基准、原生闭环与几何对照 | `runs/routing-p5-learning/agy-r41/result.json` |
 | R39 原生双目闭环诊断及分域时延 | `runs/routing-p5-learning/agy-r39/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
 | R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
@@ -257,4 +257,4 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **567 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **575 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

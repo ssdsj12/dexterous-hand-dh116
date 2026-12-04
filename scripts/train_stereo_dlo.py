@@ -771,9 +771,22 @@ def _pair_translation(rgb, targets, offset):
     return shift(rgb), result
 
 
+def augment_paired_background(rgb, protected):
+    """Blend shared low-frequency colour and illumination outside the annotated foreground."""
+    import torch
+    from torch.nn import functional as F
+
+    batch, _, _, height, width = rgb.shape
+    pattern = torch.rand((batch, 4, 9, 16), device=rgb.device, dtype=rgb.dtype)
+    field = F.interpolate(pattern, size=(height, width), mode='bilinear', align_corners=False)
+    strength = .52 * (field[:, None, 3:4] - .26).clamp_min(0.)
+    return torch.where(protected[:, :, None], rgb, rgb.lerp(field[:, None, :3], strength))
+
+
 def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, augment=False,
                  strong_appearance=False, v5_geometry=False, v6_native=False,
-                 translate_native=False, translate_native_limit=(28, 18), include_wire_disparity=False):
+                 translate_native=False, translate_native_limit=(28, 18), include_wire_disparity=False,
+                 background_clutter=False):
     import torch
 
     indices = None
@@ -849,6 +862,17 @@ def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, au
         exposure = .85 + .30 * strength
         bias = .025 * torch.randn((len(rgb), 1, 1, 1, 1), device=device)
         rgb.mul_(color_gain * exposure).add_(bias).add_(.008 * strength * torch.randn_like(rgb)).clamp_(0., 1.)
+    if augment and background_clutter:
+        from torch.nn.functional import max_pool2d
+
+        protected = max_pool2d(wire, 15, stride=1, padding=7).bool()
+        xx = torch.arange(w, device=device)
+        yy = torch.arange(h, device=device)
+        for landmark, visible in zip(coords.unbind(2), landmark_valid.unbind(2), strict=True):
+            near_x = (xx - landmark[..., 0, None]).abs() <= 22
+            near_y = (yy - landmark[..., 1, None]).abs() <= 22
+            protected |= (near_x[..., None, :] & near_y[..., :, None] & visible[..., None, None])
+        rgb = augment_paired_background(rgb, protected)
     targets = dict(wire=wire, reliability=take('reliability').float(),
                    tangent=take('tangent').float().div_(127.), landmarks=landmarks,
                    landmark_valid=landmark_valid, landmark_xy=coords + .5)
@@ -1192,7 +1216,8 @@ def fit(args):
     v5_geometry = version in (5, 6, 7, 8, 9)
     v6_native = version in (6, 7, 8, 9)
     v7 = version >= 7
-    hd_hard_examples = (1., 1.16, 1., 1.23) if version == 9 else None
+    v82 = getattr(args, 'v82', False)
+    hd_hard_examples = (1., 1.16, 1., 1.23) if version == 9 and not v82 else None
     hd_wide = version in (8, 9)
     translation_limit = (56, 32) if hd_wide else (28, 18)
     validation_profiles = selection = None
@@ -1270,13 +1295,15 @@ def fit(args):
             model.train()
             order = (balanced_appearance_order(appearance, rng, multipliers=hd_hard_examples)
                      if balanced else rng.permutation(len(train_data['rgb'])))
+            accumulation = args.batch * getattr(args, 'accumulation_steps', 1)
+            optim.zero_grad(set_to_none=True)
             for j in range(0, len(order), args.batch):
                 rgb, targets = tensor_batch(batch_data, order[j:j + args.batch], args.device,
                                             fixture_disparity=args.fixture_disparity or native,
                                             native=native, augment=native, strong_appearance=balanced,
                                             v5_geometry=v5_geometry, v6_native=v6_native,
                                             translate_native=v7, translate_native_limit=translation_limit,
-                                             include_wire_disparity=dense_wire)
+                                             include_wire_disparity=dense_wire, background_clutter=v82)
                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and native and args.amp):
                     prediction = model(rgb)
                 if v6_native:
@@ -1303,10 +1330,13 @@ def fit(args):
                     paired = torch.nn.functional.smooth_l1_loss(
                         epipolar_error, torch.zeros_like(epipolar_error), reduction='none', beta=.25).sum(-1)
                     loss = loss + .15 * (paired * usable).sum() / usable.sum().clamp_min(1)
-                optim.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
-                optim.step()
+                group_start = j - j % accumulation
+                group_length = min(accumulation, len(order) - group_start)
+                (loss * (len(rgb) / group_length)).backward()
+                if min(j + args.batch, len(order)) == group_start + group_length:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
+                    optim.step()
+                    optim.zero_grad(set_to_none=True)
             schedule.step()
             model.eval()
             if v6_native:
@@ -1381,7 +1411,8 @@ def fit(args):
                                     training_epoch_exposures=len(order))
                 if v6_native:
                     metadata.update(training_recipe=(
-                                        'hard-appearance-hd-wide-calibrated-v8.1' if version == 9 else
+                                        'balanced-background-hd-wide-calibrated-v8.2' if v82 else
+                                         'hard-appearance-hd-wide-calibrated-v8.1' if version == 9 else
                                         'balanced-native-hd-wide-calibrated-v8' if hd_wide else
                                         'balanced-native-calibrated-translation-and-metric-v7' if v7
                                         else 'balanced-native-wire-and-paired-landmark-v6'),
@@ -1390,6 +1421,9 @@ def fit(args):
                                     training_epochs_planned=args.epochs)
                 if hd_hard_examples is not None:
                     metadata['appearance_exposure_multipliers'] = dict(zip(STAGES, hd_hard_examples, strict=True))
+                if v82:
+                    metadata.update(appearance_exposure_multipliers=dict.fromkeys(STAGES, 1.),
+                                    paired_background_clutter=True)
                 if v7:
                     metadata.update(native_translation_xy_px=list(translation_limit), dense_wire_metric_supervised=dense_wire,
                                     training_device_cache=args.cache_train_on_device)
@@ -1978,6 +2012,9 @@ def evaluate(args):
             ('stereo_v8', _verified_artifact(baseline['stereo']), 8, True),
             model_specs[-1],
         ]
+        if getattr(args, 'v82', False):
+            r36 = registry['routing_r36_v81_physics_visual_belief']
+            model_specs.insert(-1, ('stereo_v81', _verified_artifact(r36['checkpoint']), 9, True))
     for kind, checkpoint, model_version, fuse_epipolar in model_specs:
         checkpoint_paths[kind] = checkpoint
         state = torch.load(checkpoint, weights_only=True, map_location='cpu')
@@ -2064,7 +2101,7 @@ def evaluate(args):
                     calibrations.add(cal.sha256)
                     estimator_cache[calibration_key] = {
                         kind: RoutedStereoEstimator(cal, near_m=lo, far_m=hi,
-                                                    bore_priors=workspace_prior if args.model_version == 9 and kind == 'stereo' else priors,
+                                                    bore_priors=workspace_prior if args.model_version == 9 and kind in ('stereo', 'stereo_v81') else priors,
                                                     workspace_bounds_m=workspace, observe_compact_peg=True,
                                                     markerless_model=model)
                         for kind, model in (('color_markers', None), *models.items())
@@ -2131,6 +2168,7 @@ def evaluate(args):
                   network_version=models['stereo'].version, model_selection=model_selection,
                   timing_gpu=torch.cuda.get_device_name() if on_cuda else None,
                   timing_gpu_uuid=os.environ.get('CUDA_VISIBLE_DEVICES') if on_cuda else None,
+                  allocator_peak_reserved_mib=(torch.cuda.max_memory_reserved(args.device) // 2**20 if on_cuda else None),
                   timing_host=_benchmark_cpu_settings(torch),
                   isolated_gpu=isolated, rgb_to_3d_scope='uint8 RGB pair to returned calibrated observation, includes temporal update',
                   gpu_processes_before=inventory, gpu_processes_after=after, benchmark_pid=os.getpid(),
@@ -2268,6 +2306,7 @@ def main():
     parser.add_argument('--epochs', type=int, default=14)
     parser.add_argument('--keep-validation-candidates', action='store_true')
     parser.add_argument('--batch', type=int, default=24)
+    parser.add_argument('--accumulation-steps', type=int, default=1)
     parser.add_argument('--lr', type=float, default=.0012)
     parser.add_argument('--eval-frames', type=int)
     parser.add_argument('--state-overlap-audit', type=Path)
@@ -2278,7 +2317,21 @@ def main():
     parser.add_argument('--allow-v2-transfer', action='store_true',
                         help='For V3, initialize shape-compatible weights from a verified V2 fit.')
     parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--v82', action='store_true',
+                        help='Equal four-profile exposure and paired background perturbations for V8.2.')
+    parser.add_argument('--cuda-memory-limit-mib', type=int,
+                        help='Optional PyTorch caching allocator ceiling for a shared CUDA card.')
     args = parser.parse_args()
+    if args.v82 and (args.model_version != 9 or args.command not in ('fit', 'evaluate')):
+        parser.error('--v82 requires the V8.1-compatible architecture with fit or evaluate')
+    if args.cuda_memory_limit_mib is not None:
+        import torch
+
+        device = torch.device(args.device)
+        if device.type != 'cuda' or args.cuda_memory_limit_mib <= 0:
+            parser.error('--cuda-memory-limit-mib requires a positive CUDA ceiling')
+        total = torch.cuda.get_device_properties(device).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(1., args.cuda_memory_limit_mib * 2**20 / total), device)
     if args.with_belief and (args.command != 'evaluate' or args.model_version != 9):
         parser.error('--with-belief requires V8.1 evaluation (--model-version 9)')
     if args.stereo_baseline_m is not None and (args.command != 'import-native' or not args.require_native_resolution
@@ -2287,7 +2340,7 @@ def main():
     if args.reuse_fitted_from is not None and (args.command != 'import-native' or args.training_only
                                                or not args.require_native_resolution):
         parser.error('--reuse-fitted-from requires full native-resolution import')
-    if min(args.workers, args.train_frames, args.validation_frames, args.test_sequences, args.epochs, args.batch) < 1:
+    if min(args.workers, args.train_frames, args.validation_frames, args.test_sequences, args.epochs, args.batch, args.accumulation_steps) < 1:
         parser.error('positive sizes and step budgets are required')
     if args.allow_v2_transfer and (args.command != 'fit' or args.model_version != 3 or args.warm_checkpoints is None):
         parser.error('--allow-v2-transfer requires V3 fit with --warm-checkpoints')

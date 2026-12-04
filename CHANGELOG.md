@@ -1,5 +1,13 @@
 # Changelog
 
+## R41 balanced wide stereo and causal RGB routing
+
+- Fine-tune the compatible wide stereo network on all four R34 appearance profiles with equal exposure and paired background perturbations. Add opt-in multi-peak 2D stereo association.
+- Filter static fixture observations using measured hand occlusion and defer committed geometry until bilateral temporal consensus. Gate tip innovations and localize wrist-driven wire motion to the grasp neighborhood.
+- Use tactile pickup and regrasp corrections and keep the certified bypass release approach until wrist takeover prerequisites are met.
+- Archive 859 held-out pairs and 16 Isaac Sim trials. Tabletop RGB practical/strict: 0/12 and 0/12. Preserve the native exit and per-window observation-source audits.
+- Verify 575 CPU and CUDA tests.
+
 ## R40 low tabletop capture and monotone fixture escape
 
 - Coordinate low tabletop entry with measured opposing contact, then require both hands to carry the cable during the first lift.
