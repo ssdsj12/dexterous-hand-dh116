@@ -4071,7 +4071,7 @@ class _RoutingStereo:
 
     def __init__(self, sim, origins, args, board, run_uuid, output, cleanup, *, env_prefixes):
         from pxr import Gf, Sdf, UsdGeom, UsdShade
-        from dh116.env.cameras import TiledStereoCapture, look_at_optical
+        from dh116.env.cameras import TiledStereoCapture, parallel_stereo_rig
         from dh116.physics.routing_perception import (
             BORE_EXIT_MARKER_COLOR, BORE_MARKER_COLORS, PEG_MARKER_COLOR, BoreFitPrior, RoutedStereoEstimator,
             RoutingStereoTemporalFilter, bore_exit_marker_center, bore_marker_centers, peg_marker_centers,
@@ -4198,11 +4198,16 @@ class _RoutingStereo:
             eye, target = (1.27, -0.46, 1.20), (0.51, 0.04, 0.48)
             horizontal_fov = 86.0
             width, height = 960, 720
-        mid = look_at_optical(eye, target, (0., 0., 1.))
-        left, right = mid.copy(), mid.copy()
-        left[:3, 3] -= mid[:3, 0] * base.baseline_m / 2
-        right[:3, 3] += mid[:3, 0] * base.baseline_m / 2
-        cal = replace(base, T_world_left=left, T_world_right=right)
+        baseline_m = getattr(args, 'stereo_baseline_m', None)
+        self.dataset_rig_profile = None
+        if baseline_m == .16:
+            wide_path = PROJECT_ROOT / 'configs/cameras/routing_wide_stereo.json'
+            profile = json.loads(wide_path.read_text(encoding='utf-8'))
+            if (width, height, baseline_m) != (profile['width'], profile['height'], profile['baseline_m']):
+                raise ValueError('capture options do not match the wide stereo camera profile')
+            horizontal_fov = profile['horizontal_fov_degrees']
+            self.dataset_rig_profile = dict(profile, profile_sha256=file_sha256(wide_path))
+        cal = parallel_stereo_rig(base, eye, target, baseline_m=base.baseline_m if baseline_m is None else baseline_m)
         self.capture_pair = TiledStereoCapture.from_native(
             sim, origins, cal, lambda: self.rows,
             width=width, height=height, horizontal_fov_degrees=horizontal_fov,
@@ -4235,6 +4240,7 @@ class _RoutingStereo:
                 'source_attempt_sha256': file_sha256(output.parent / 'attempt.json'),
                 'calibration': self.calibration.to_dict(),
                 'calibration_sha256': self.calibration.sha256,
+                **({'rig_profile': self.dataset_rig_profile} if self.dataset_rig_profile else {}),
                 'landmarks': ['wire_tip', 'peg_base', 'peg_tip', 'bore_entry', 'bore_exit'],
                 'frame_coordinates': 'lane-local world; native pinhole optical x-right y-down z-forward',
                 'pixel_coordinates': 'continuous image coordinates; pixel centers at (col+.5,row+.5)',
@@ -4472,6 +4478,8 @@ class _RoutingStereo:
         }
 
     def _record_dataset(self, packet, trial, window, nodes_world, experts):
+        from dh116.env.cameras import measure_rectified_framing
+
         rgb = np.stack([packet[f'{side}_rgb'].mul(255).round().byte().permute(0, 2, 3, 1).cpu().numpy()
                         for side in ('left', 'right')], axis=1)
         intrinsics = np.stack([np.asarray(packet[f'K_{side}'].cpu()) for side in ('left', 'right')], axis=1)
@@ -4504,6 +4512,14 @@ class _RoutingStereo:
                 'state_sha256': identity['state_sha256'], 'sdk_step': identity['sdk_step'],
                 'render_frame': timing['capture_id'], 'physical_time_s': timing['physical_timestamp_s'],
             }
+            if self.dataset_rig_profile is not None:
+                row['framing'] = {
+                    name: measure_rectified_framing(
+                        points, intrinsics[lane], transforms[lane],
+                        width=self.calibration.width, height=self.calibration.height,
+                    )
+                    for name, points in (('wire', wire), ('fixtures', landmarks[1:]))
+                }
             self.dataset_journal.write(json.dumps(row, allow_nan=False, sort_keys=True) + '\n')
             self.dataset_journal.flush()
             self.dataset_size += 1
@@ -6408,8 +6424,10 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--stereo-dlo-collect',
                         choices=('orange', 'black_on_dark', 'unseen_background', 'compact_markerless'),
                         help='Collect calibrated markerless RGB and measured 3D labels from native routing.')
-    parser.add_argument('--stereo-dlo-size', choices=('320x240', '384x288', '480x360'), default='320x240',
-                        help='Native RGB and optional depth sensor size for markerless capture.')
+    parser.add_argument('--stereo-dlo-size', choices=('320x240', '384x288', '480x360', '1280x720'),
+                        default='320x240', help='Native RGB and optional depth sensor size for markerless capture.')
+    parser.add_argument('--stereo-baseline-m', type=float, choices=(.08, .16),
+                        help='Physical baseline for markerless native collection. HD uses .16 m.')
     parser.add_argument('--stereo-dlo-depth', action='store_true',
                         help='Save depth to the image plane in the same native RGB render.')
     parser.add_argument('--stereo-dlo-split', choices=('train', 'val', 'test'), default='train')
@@ -6438,6 +6456,10 @@ def run_routing_main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.stereo_dlo_size != '320x240' and not args.stereo_dlo_collect:
         parser.error('--stereo-dlo-size requires --stereo-dlo-collect')
+    if args.stereo_baseline_m is not None and not args.stereo_dlo_collect:
+        parser.error('--stereo-baseline-m requires --stereo-dlo-collect')
+    if (args.stereo_dlo_size == '1280x720') != (args.stereo_baseline_m == .16):
+        parser.error('wide native capture requires --stereo-dlo-size 1280x720 and --stereo-baseline-m 0.16')
     if args.stereo_dlo_depth and not args.stereo_dlo_collect:
         parser.error('--stereo-dlo-depth requires --stereo-dlo-collect')
     stereo_compact_micro = (
@@ -6590,7 +6612,8 @@ def run_routing_main(argv=None) -> int:
         'collect_stereo_skills': args.collect_stereo_skills,
         **({'stereo_dlo_collect': args.stereo_dlo_collect, 'stereo_dlo_split': args.stereo_dlo_split,
             'stereo_dlo_stride': args.stereo_dlo_stride, 'stereo_dlo_depth': args.stereo_dlo_depth,
-            'stereo_dlo_size': args.stereo_dlo_size}
+            'stereo_dlo_size': args.stereo_dlo_size,
+            **({'stereo_baseline_m': args.stereo_baseline_m} if args.stereo_baseline_m is not None else {})}
            if args.stereo_dlo_collect else {}),
         'skill_takeover': args.skill_takeover,
         'skill_perturbation': args.skill_perturbation,

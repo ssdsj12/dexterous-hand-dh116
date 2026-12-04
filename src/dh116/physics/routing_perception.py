@@ -1326,7 +1326,7 @@ def _dlo_v6_ridges(wire, reliability, supported):
     return torch.stack((row + .5 + offset, torch.where(valid, peak.sigmoid(), 0.)), dim=-1)
 
 
-def _dlo_v6_texture_matches(images, ridges, disparity_band):
+def _dlo_v6_texture_matches(images, ridges, disparity_band, *, packed_correlation=False):
     """Native resolution reciprocal horizontal matching, transferred as one x per left column."""
     import torch
     from torch.nn.functional import grid_sample, normalize
@@ -1353,7 +1353,14 @@ def _dlo_v6_texture_matches(images, ridges, disparity_band):
     row_l, row_r = ridges[..., 0].unbind(1)
     ok_l, ok_r = (ridges[..., 1] >= .5).unbind(1)
     row_gap = (row_l[..., None] - row_r[:, right]).abs()
-    corr = (features[:, 0, :, None] * features[:, 1, right]).sum(-1)
+    if packed_correlation:
+        # At HD, a dense tensor-core dot product moves far less intermediate
+        # data than gathering every color patch for each candidate disparity.
+        vectors = features.to(torch.bfloat16) if features.is_cuda else features
+        similarities = torch.bmm(vectors[:, 0], vectors[:, 1].transpose(1, 2))
+        corr = similarities[:, x_index[:, None], right].float()
+    else:
+        corr = (features[:, 0, :, None] * features[:, 1, right]).sum(-1)
     allowed = valid_shift & ok_l[..., None] & ok_r[:, right] & (row_gap <= .90)
     allowed &= (energy[:, 0, :, None] > .012) & (energy[:, 1, right] > .012)
     cost = (corr - .18 * row_gap).masked_fill(~allowed, -torch.inf)
@@ -1376,6 +1383,9 @@ def _dlo_v6_texture_matches(images, ridges, disparity_band):
 
 
 _MARKERLESS_V7_WIRE = 'bilateral_markerless_full_resolution_v7'
+_MARKERLESS_V8_WIRE = 'bilateral_markerless_hd_wide_v8'
+_TEMPORAL_DEPTH_WIRE_SOURCES = (_MARKERLESS_V7_WIRE, _MARKERLESS_V8_WIRE)
+_TEMPORAL_BORE_SOURCES = ('bilateral_markerless_v7_bore_center', 'bilateral_markerless_v8_bore_center')
 
 
 def _dlo_v7_ridge_depth(disparity, ridges, bounds):
@@ -1448,14 +1458,14 @@ def _dlo_v7_blend_disparity(columns, slopes, geometric, learned, quality, textur
     return np.divide(result, total, out=np.full_like(result, np.nan), where=total > 0.)
 
 
-def _dlo_v7_matched_fragments(traces, pair, bounds, texture, learned):
+def _dlo_v7_matched_fragments(traces, pair, bounds, texture, learned, *, column_step=3):
     """Batch both epipolar row searches and triangulate the fused sparse observations."""
     pixels = []
     slopes = []
     source = []
     for index, trace in enumerate(traces[0]):
         coords = trace.points_px
-        subset = slice(2, len(coords) - 2, 3)
+        subset = slice(2, len(coords) - 2, column_step)
         sampled = coords[subset]
         if len(sampled):
             pixels.append(sampled)
@@ -1576,7 +1586,9 @@ def _dlo_v6_wire(pair, bounds, columns, texture, height, tip, tip_xy, tip_suppor
         if learned is None:
             fragments, samples = _matched_wire_fragments(traces, pair, bounds, texture=texture)
         else:
-            fragments, samples = _dlo_v7_matched_fragments(traces, pair, bounds, texture, learned)
+            fragments, samples = _dlo_v7_matched_fragments(
+                traces, pair, bounds, texture, learned, column_step=5 if source_version == 8 else 3,
+            )
     lines = [points for _, points in fragments]
     points = np.concatenate(lines) if lines else np.empty((0, 3))
     ids = np.repeat(np.arange(len(lines)), [len(line) for line in lines]).astype(int)
@@ -1599,7 +1611,7 @@ def _dlo_v6_wire(pair, bounds, columns, texture, height, tip, tip_xy, tip_suppor
         occluded or len(lines) > 1, clipped,
         'observed' if terminal is not None else 'no_supported_bilateral_tip' if lines else 'no_bilateral_geometry_match',
         fraction, tip_source=source, tip_confidence=confidence,
-        source=_MARKERLESS_V7_WIRE if source_version == 7 else _MARKERLESS_V6_WIRE,
+        source={7: _MARKERLESS_V7_WIRE, 8: _MARKERLESS_V8_WIRE}.get(source_version, _MARKERLESS_V6_WIRE),
     )
 
 
@@ -1756,6 +1768,8 @@ def load_stereo_dlo(path, *, device='cpu'):
         DLO_CHECKPOINT_SCHEMA_V5,
         DLO_CHECKPOINT_SCHEMA_V6,
         DLO_CHECKPOINT_SCHEMA_V7,
+        DLO_CHECKPOINT_SCHEMA_V8,
+        DLO_V8_INPUT_SHAPE,
         StereoDLOFixtureNet,
     )
 
@@ -1763,17 +1777,22 @@ def load_stereo_dlo(path, *, device='cpu'):
     versions = {
         DLO_CHECKPOINT_SCHEMA: 1, DLO_CHECKPOINT_SCHEMA_V2: 2,
         DLO_CHECKPOINT_SCHEMA_V3: 3, DLO_CHECKPOINT_SCHEMA_V4: 4, DLO_CHECKPOINT_SCHEMA_V5: 5, DLO_CHECKPOINT_SCHEMA_V6: 6,
-        DLO_CHECKPOINT_SCHEMA_V7: 7,
+        DLO_CHECKPOINT_SCHEMA_V7: 7, DLO_CHECKPOINT_SCHEMA_V8: 8,
     }
     if (not isinstance(state, dict) or state.get('schema') not in versions
             or type(state.get('fuse_epipolar')) is not bool
             or not isinstance(state.get('model'), dict)):
         raise ValueError('invalid markerless stereo checkpoint schema')
     shape = state.get('input_shape')
-    if (not isinstance(shape, (list, tuple)) or len(shape) != 2
-            or any(type(v) is not int or not 16 <= v <= 512 or v % 8 for v in shape)):
+    version = versions[state['schema']]
+    if not isinstance(shape, (list, tuple)) or len(shape) != 2 or any(type(v) is not int for v in shape):
         raise ValueError('invalid markerless stereo checkpoint resolution')
-    model = StereoDLOFixtureNet(fuse_epipolar=state['fuse_epipolar'], version=versions[state['schema']])
+    if version == 8:
+        if tuple(shape) != DLO_V8_INPUT_SHAPE:
+            raise ValueError('V8 markerless checkpoints require 1280x720 resolution')
+    elif any(not 16 <= v <= 512 or v % 8 for v in shape):
+        raise ValueError('invalid markerless stereo checkpoint resolution')
+    model = StereoDLOFixtureNet(fuse_epipolar=state['fuse_epipolar'], version=version)
     model.load_state_dict(state['model'], strict=True)
     model.input_shape = tuple(shape)
     model.inference_amp = state.get('inference_amp', 'bfloat16' if model.version >= 3 else None)
@@ -1823,7 +1842,7 @@ class RoutedStereoEstimator:
         """Return independent measurements for each BCHW frame pair."""
         import torch
 
-        native_model = getattr(self.markerless_model, 'version', 1) in (6, 7)
+        native_model = getattr(self.markerless_model, 'version', 1) in (6, 7, 8)
         if native_model and self.calibration.rectified:
             return self._estimate_markerless_v6(left_rgb, right_rgb, self.calibration)
         left_is_byte = isinstance(left_rgb, torch.Tensor) and left_rgb.dtype == torch.uint8
@@ -2025,11 +2044,14 @@ class RoutedStereoEstimator:
                 or (left.dtype != torch.uint8 and not left.is_floating_point())):
             raise ValueError('RGB stereo requires matching uint8 or float [B,3,H,W] tensors')
         model = self.markerless_model
-        fused_depth = model.version == 7 and model.fuse_epipolar
-        v7 = model.version == 7
+        fused_depth = model.version >= 7 and model.fuse_epipolar
+        v7 = model.version >= 7
+        hd_wide = model.version == 8
         device = next(model.parameters()).device
         shape = tuple(getattr(model, 'input_shape', (calibration.height, calibration.width)))
         height, width = shape
+        if hd_wide and ((calibration.height, calibration.width) != shape or abs(calibration.baseline_m - .16) > 1.e-9):
+            raise ValueError('V8 markerless inference requires the native 1280x720, 0.16 m rectified pair')
         cache_key = (calibration.sha256, shape, device)
         if getattr(self, '_v6_cache_key', None) != cache_key:
             reduced = (calibration if shape == (calibration.height, calibration.width)
@@ -2052,7 +2074,8 @@ class RoutedStereoEstimator:
         byte_rgb = left.dtype == torch.uint8
         with torch.inference_mode():
             left_device, right_device = (image.to(device, non_blocking=v7) for image in (left, right))
-            images = torch.stack((left_device, right_device), dim=1).float()
+            dtype = torch.bfloat16 if hd_wide and byte_rgb and device.type == 'cuda' else torch.float32
+            images = torch.stack((left_device, right_device), dim=1).to(dtype=dtype)
             if byte_rgb:
                 images.mul_(1. / 255.)
                 image_bounds = None
@@ -2066,7 +2089,8 @@ class RoutedStereoEstimator:
                 support = support & (F.interpolate(validity, size=shape, mode='area') > .999)
             coarse_support = (self._v6_coarse_support if left_valid is None
                               else F.max_pool2d((~support).float(), 2, 2) == 0.)
-            gray = images[:, :, 0].mul(.299).add_(images[:, :, 1], alpha=.587).add_(images[:, :, 2], alpha=.114)
+            gray = images[:, :, 0].float().mul(.299)
+            gray.add_(images[:, :, 1], alpha=.587).add_(images[:, :, 2], alpha=.114)
             amp = getattr(model, 'inference_amp', None)
             with torch.autocast(device_type='cuda', dtype=getattr(torch, amp or 'bfloat16'),
                                 enabled=device.type == 'cuda' and amp is not None):
@@ -2090,8 +2114,8 @@ class RoutedStereoEstimator:
             refined_xy, confidence = _dlo_v6_checked_peaks(coarse_xy, refined_xy.float(), confidence, support,
                                                            bounds)
             ridges = _dlo_v6_ridges(prediction['wire'], prediction['reliability'], support)
-            texture = (_dlo_v6_texture_matches(gray, ridges, self._v6_band) if self._v6_band[0].shape[1] >= 3
-                       else torch.full_like(ridges[:, 0, :, 0], -1.))
+            texture = (_dlo_v6_texture_matches(gray, ridges, self._v6_band, packed_correlation=hd_wide)
+                       if self._v6_band[0].shape[1] >= 3 else torch.full_like(ridges[:, 0, :, 0], -1.))
             tip = model.native_tip_support(prediction, refined_xy).float()
             channels = [ridges.flatten(1), texture, refined_xy.flatten(1), confidence.flatten(1), tip.flatten(1)]
             if v7:
@@ -2132,14 +2156,15 @@ class RoutedStereoEstimator:
             wire = _dlo_v6_wire(pair, bounds, ridge_data.reshape(2, width, 2), horizontal, height, points[0],
                                 xy[:, 0], tip_supported, tip_data[0, 1:], source_version=model.version,
                                 learned=depth)
-            bore_source = 'bilateral_markerless_v7_bore_center' if v7 else 'bilateral_markerless_v6_bore_center'
+            bore_source = (f'bilateral_markerless_v{model.version}_bore_center'
+                           if v7 else 'bilateral_markerless_v6_bore_center')
             bore = replace(_dlo_v5_bore_center(points[3], prior), source=bore_source)
             peg = None
             if self.observe_compact_peg:
                 peg = _dlo_v5_peg_from_pair(None, None, pair, bounds, prior, landmarks=points)
                 if peg.valid:
                     if v7:
-                        peg = replace(peg, reason='observed_markerless_v7', confidence=min(points[1][1], points[2][1]),
+                        peg = replace(peg, reason=f'observed_markerless_v{model.version}', confidence=min(points[1][1], points[2][1]),
                                       epipolar_error_px=float(2. * max(row_error[1], row_error[2])))
                     else:
                         peg = replace(peg, reason='observed_markerless_v6')
@@ -2236,7 +2261,7 @@ class RoutingStereoTemporalFilter:
             self.v5_frame_interval_s = delta_s if previous is None else .8 * previous + .2 * delta_s
         self.time_s = timestamp_s
         self.view_depth_axis = observation.view_depth_axis_xyz
-        self.v7_active = observation.wire.source == _MARKERLESS_V7_WIRE
+        self.v7_active = observation.wire.source in _TEMPORAL_DEPTH_WIRE_SOURCES
         if self.v7_active:
             self.v7_windows += 1
             self.v7_view_origin = getattr(observation, 'view_origin_xyz', None)
@@ -2497,7 +2522,7 @@ class RoutingStereoTemporalFilter:
         return lock
 
     def _bore(self, estimate):
-        if estimate.source == 'bilateral_markerless_v7_bore_center':
+        if estimate.source in _TEMPORAL_BORE_SOURCES:
             return self._v7_static_bore(estimate)
         if estimate.source == 'bilateral_markerless_v6_bore_center':
             return self._v6_static_bore(estimate)
@@ -2610,7 +2635,7 @@ class RoutingStereoTemporalFilter:
         return wire
 
     def _wire(self, wire):
-        if wire.source == _MARKERLESS_V7_WIRE:
+        if wire.source in _TEMPORAL_DEPTH_WIRE_SOURCES:
             return self._v7_wire(wire)
         wire = self._ridge(wire)
         plausible_arc = self.wire_length_m is not None and (

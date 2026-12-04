@@ -1636,6 +1636,46 @@ def test_v7_dense_disparity_requires_fused_stereo():
     torch.testing.assert_close(independent["wire"][:, 0], changed["wire"][:, 0], atol=0., rtol=0.)
 
 
+def test_hd_import_reuse_requires_exact_capture_inventory(tmp_path):
+    import json
+    import pytest
+
+    from scripts.train_stereo_dlo import _verified_reusable_split
+
+    split = tmp_path / 'dataset' / 'train'
+    split.mkdir(parents=True)
+    capture = dict(frames=2, native_captures=[dict(seed=11, journal_sha256='first')])
+    (split / 'rgb.npy').touch()
+    (split.parent / 'manifest.json').write_text(json.dumps(
+        {'splits': {'train': dict(capture, arrays={'rgb.npy': 'digest'})}}))
+    folder, entry = _verified_reusable_split(tmp_path, 'train', capture)
+    assert folder == split and entry['frames'] == 2
+    changed = dict(capture, native_captures=[dict(seed=11, journal_sha256='different')])
+    with pytest.raises(ValueError, match='current native capture inventory'):
+        _verified_reusable_split(tmp_path, 'train', changed)
+
+
+def test_hd_native_import_rejects_legacy_calibration_and_stale_digest():
+    import numpy as np
+    import pytest
+
+    from dh116.physics.vision import StereoCalibration
+    from scripts.train_stereo_dlo import _verify_native_camera
+
+    focal = 686.3
+    matrix = [[focal, 0., 640.], [0., focal, 360.], [0., 0., 1.]]
+    left = np.eye(4)
+    right = np.eye(4)
+    right[0, 3] = .16
+    calibration = StereoCalibration(matrix, matrix, left, right, 1280, 720, .16)
+    raw = dict(calibration=calibration.to_dict(), calibration_sha256=calibration.sha256)
+    assert _verify_native_camera(raw, (1280, 720), .16) == calibration.sha256
+    with pytest.raises(ValueError, match='baseline'):
+        _verify_native_camera(raw, (1280, 720), .08)
+    with pytest.raises(ValueError, match='digest'):
+        _verify_native_camera(dict(raw, calibration_sha256='0' * 64), (1280, 720), .16)
+
+
 def test_v7_calibrated_translation_preserves_rectified_disparity_and_ignores_padding():
     import torch
     from scripts.train_stereo_dlo import _pair_translation
@@ -1860,3 +1900,44 @@ def test_v7_sparse_grid_sampler_matches_calibrated_pixel_gather():
     expected = _sample_native(views, pixels)
     actual = _sample_native(views, pixels, use_grid=True)
     torch.testing.assert_close(actual, expected, atol=5.e-5, rtol=1.e-5)
+
+
+
+def test_v8_hd_inference_keeps_native_raster_and_sparse_landmark_contract():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import DLO_V8_INPUT_SHAPE, StereoDLOFixtureNet
+
+    height, width = DLO_V8_INPUT_SHAPE
+    rgb = torch.zeros(1, 2, 3, height, width, dtype=torch.uint8)
+    model = StereoDLOFixtureNet(version=8, fuse_epipolar=False).eval()
+    with torch.no_grad():
+        pred = model.forward_half(rgb)
+        xy, support = model.refine_landmarks(pred, pred['landmark_xy'], return_support=True)
+        tip = model.native_tip_support(pred, xy)
+    assert pred['wire'].shape == (1, 2, 720, 1280)
+    assert pred['native_landmarks'].shape == (1, 2, 5, height, width)
+    assert pred['landmarks'].shape == (1, 2, 5, height // 2, width // 2)
+    assert xy.shape == (1, 2, 5, 2)
+    assert support.shape == (1, 5, 3)
+    assert torch.isfinite(tip).all()
+    assert 'disparity' not in pred
+
+
+def test_v8_residual_matching_recovers_wide_fractional_prior_in_both_eyes():
+    import torch
+
+    from dh116.physics.stereo_dlo_net import _WideResidualFusion
+
+    fusion = _WideResidualFusion(4).eval()
+    with torch.no_grad():
+        fusion.embed.weight.copy_(torch.eye(4)[:, :, None, None])
+        pair = torch.zeros((1, 2, 4, 2, 96))
+        pair[0, 0, 0, :, 65] = 1.
+        pair[0, 1, 0, :, 41] = 1.
+        prior = torch.full((1, 2, 1, 2, 96), 21.5)
+        _, disparity = fusion(pair, prior)
+    torch.testing.assert_close(disparity[0, 0, 0, :, 65], torch.full((2,), 24.), atol=.2, rtol=0.)
+    torch.testing.assert_close(disparity[0, 1, 0, :, 41], torch.full((2,), 24.), atol=.2, rtol=0.)
+    # A left-edge ray cannot correspond to a pixel outside the right image.
+    assert (disparity[0, 0, 0, :, 0] == 0.).all()

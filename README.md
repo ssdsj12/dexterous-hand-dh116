@@ -5,7 +5,7 @@
 当前验证覆盖一柱一孔长板 `one_peg_one_bore` 和紧致短板 `one_peg_one_bore_compact`。
 
 R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专家回退为 **0**。
-控制评测使用仿真几何观测，V7 双目感知在独立的原生 RGB 留出集上评测。
+控制评测使用仿真几何观测，V8 双目感知在独立的原生 RGB 留出集上评测。
 训练使用示教和在线重标数据，运行时使用冻结检查点。
 
 ## 目录
@@ -28,7 +28,7 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 | 层 | 输入 | 输出与职责 | 主要模块 |
 |---|---|---|---|
 | 1. 物理与六轴腕部伺服 | 场景、线材参数、双腕六轴位姿及手指目标 | 双手关节、线缆节点、接触载荷、执行净空 | [场景](src/dh116/env/routing.py)、[腕手机构](src/dh116/hand/articulation.py)、[求解器](src/dh116/physics/solver.py) |
-| 2. 无标记双目 V7 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
+| 2. 无标记双目 V8 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
 | 3. Cosserat-FGN v2 世界模型 | 线缆材料坐标与状态、手和治具图、候选动作 | 未来线形、线尖运动、接触与失败风险、不确定度 | [世界模型](src/dh116/rl/cosserat_fgn.py)、[MPC](src/dh116/rl/routing_mpc.py) |
 | 4. Physics-Guided Diffusion | 孔局部坐标、当前观测、送线子目标、物理代价 | 6D 腕部增量与进给动作块 | [分技能与扩散控制](src/dh116/rl/routing_skills.py) |
 | 5. FP64 保守安全护盾 | 候选动作、线缆及治具几何、关节限位 | 认证动作、几何避让或停止，以及阻断原因 | [保守扫掠](src/dh116/physics/bore.py)、[原生调度](src/dh116/rl/routing.py) |
@@ -76,29 +76,24 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 R27 独占卡重规划 P95 为 **13.99–15.81 ms**，低于 60 Hz 的 **16.67 ms** 预算。
 R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的总体通过数均为 8/10，软硬线分布各见回执。
 
-### 3. 无标记低对比双目 3D 感知 V7
+### 3. 无标记低对比双目 3D 感知 V8
 
-V7 用双目极线特征提取线缆脊线与治具关键点，融合标定几何和网络视差后做三角化。
-线尖跟踪和治具锁存仅使用当前及历史帧。孔轴在此配方中继续使用朝向先验。
+V8 采用原生 **1280×720、16 cm** 平行校正双目。1/8 尺度覆盖最大 256 px 视差，1/4 尺度围绕粗视差做局部精化。全分辨率脊线与关键点在 GPU 上提取，CPU 做标定三角化与因果跟踪。见[相机配置](configs/cameras/routing_wide_stereo.json)。
 
-在 **876 对原生留出帧**上，V7 中心线检出 **876/876**，其中黑线配深灰桌 **237/237**，颜色基线为 **0/237**。
-中心线、线尖、柱心与孔心联合检出 **742/876（84.7%）**。四域依次为橙线、黑线深灰桌、杂乱背景、紧致短板。
+| 原生留出域 | V7 中心线 MAE | V8 中心线 MAE | V8 ≤10 mm | V8 柱心 / 孔心 MAE | V8 联合检出 | V8 RGB→3D P95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 橙线 | 10.22 mm | 6.38 mm | 207/215 | — / 0.81 mm | 0/215 | 15.13 ms |
+| 黑线深灰桌 | 17.29 mm | 9.27 mm | 153/215 | 10.02 / 0.20 mm | 138/215 | 15.22 ms |
+| 未见杂乱背景 | 14.56 mm | 6.72 mm | 191/202 | 3.44 / 1.36 mm | 186/202 | 15.42 ms |
+| 无标记紧致短板 | 19.90 mm | 13.59 mm | 74/227 | 19.04 / 11.34 mm | 193/227 | 15.36 ms |
 
-| 方法 | 四域中心线 MAE（mm） | 中心线检出 | 联合检出 |
-|---|---|---:|---:|
-| 颜色阈值与色标 | 8.98 / — / — / — | 216/876 | 0/876 |
-| 独立单目头 | 12.64 / 18.79 / 16.93 / 20.54 | 876/876 | 721/876 |
-| **V7 双目融合** | **10.22 / 17.29 / 14.56 / 19.90** | **876/876** | **742/876** |
+V8 使用 2041 对训练帧、560 对验证帧与 859 对正式留出帧。V7 使用 480×360、8 cm 双目。表中 V7 与 V8 各自使用原生留出集。V8 的颜色基线、独立单目头和双目融合共享同一批留出帧。
+独占 GPU 0 的完整管线四域均达到 16.7 ms 预算。回执包含全部三法的检出、线尖、柱心、孔心、GPU 前向和端到端时延。
+V8 中心线四域全检出，黑线深灰桌为 215/215，颜色阈值为 0/215。四目标联合检出为 517/859（60.2%）。橙线域无有效柱心观测，黑线与短板的线尖 MAE 分别为 36.79 和 47.09 mm。
+采集进程在数据与标定封存后退出 `-11`。正式感知评测和回归均自然退出 `0`。
+当前控制评测继续使用仿真几何读数。视觉闭环仍需在同一原生流程中核验相机采集、感知、控制总时延与严格通过率。
 
-| V7 留出场景 | 线尖 MAE | 柱心 MAE | 孔心 MAE | RGB→3D P95 |
-|---|---:|---:|---:|---:|
-| 橙线 | 33.12 mm | 9.05 mm | 19.94 mm | 15.86 ms |
-| 黑线配深灰桌 | 34.86 mm | 8.49 mm | 22.77 mm | 11.74 ms |
-| 未见杂乱背景 | 33.06 mm | 12.11 mm | 12.35 mm | 11.16 ms |
-| 无标记紧致短板 | 66.75 mm | **4.01 mm** | 40.32 mm | 11.38 ms |
-
-独占 RTX 4090 上，四域完整 RGB→3D 管线的 P95 均低于感知的 60 Hz 预算，计时包含重建和时序更新。
-视觉闭环下一步是接入置信度门控，用双目观测替换仿真几何读数，再计量相机采集、感知和控制的总时延与严格通过率。
+公开入口为 `scripts/run_routing.py --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16`，与 `scripts/train_stereo_dlo.py --model-version 8`。采集时按外观域设置 `--stereo-dlo-collect`。
 
 ### 未见线材与板型
 
@@ -170,7 +165,7 @@ bash scripts/python.sh -B -m pytest -q tests
 | [`scripts/train_cosserat_fgn.py`](scripts/train_cosserat_fgn.py) | 世界模型训练和预测评测 |
 | [`scripts/train_routing_skills.py`](scripts/train_routing_skills.py) | 训练局部动作与扩散策略 |
 | [`scripts/evaluate_routing.py`](scripts/evaluate_routing.py) | 按计划运行配对评测并汇总回执 |
-| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入原生双目帧、训练及评估 V7 |
+| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入原生双目帧、训练及评估 V8（兼容 V7） |
 
 ### 复跑原生长板和短板
 
@@ -202,18 +197,18 @@ guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
 两组长板用种子 `202622321` 与 2 mm 初态抖动，短板同种子、零初态抖动。
 软、硬线分别用 `18301`、`18302`，EI 为 `0.005`、`0.015`，开启观测噪声。五组外加动作扰动均为 0 mm。
 
-### 复核 V7 双目留出集
+### 复核 V8 宽基线双目留出集
 
 将原生测试集和权重保留在归档目录，使用新的评测输出。该命令在独占卡上复核三种感知方法。
 
 ```bash
-archive=runs/routing-p4-perception/agy-r30
+archive=runs/routing-p4-perception/agy-r34
 vision_out="runs/stereo-repro-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$vision_out"
 ln -s "$(realpath "$archive/dataset")" "$vision_out/dataset"
 CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)" \
   bash scripts/python.sh -B scripts/train_stereo_dlo.py evaluate \
-  --output "$vision_out" --checkpoint-dir "$archive" --model-version 7 \
+  --output "$vision_out" --checkpoint-dir "$archive/training" --model-version 8 \
   --state-overlap-audit "$archive/dataset_integrity.json"
 ```
 
@@ -229,8 +224,9 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 0 --query-gpu=uuid --format=csv,noheader)"
 | R33 总台账 | `runs/routing-p5-learning/agy-r33/core_innovations_ablation.json` |
 | 25 格原生配对矩阵 | `runs/routing-p5-learning/agy-r31/result.json` |
 | R27 独占控制对照 | `runs/routing-p5-learning/agy-r31/r27-control-reference-evidence.json` |
+| V8 1280×720 宽基线三法对照 | `runs/routing-p4-perception/agy-r34/result.json` |
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
 R31 总台账 SHA-256 为 `a1df353713328862be6954a13703000c9de02a7a904c691af656893016e034fb`。
-全量 CPU 与 CUDA 回归记录为 **518 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **523 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

@@ -15991,5 +15991,42 @@
         "sha256": "11d6cc0ec4290223f5b991398a41b54d56be26348891fb8709b56272c20f92f4"
       }
     }
+  },
+  "routing_r34_hd_wide_perception": {
+    "benchmark": {
+      "path": "runs/routing-p4-perception/agy-r34/result.json",
+      "sha256": "e40e067157da21f680fbf2fc0a6ff2b9f5fcfc301fe14e84ee328936b2148fcc"
+    },
+    "legacy_v7": {
+      "path": "runs/routing-p4-perception/agy-r30/result.json",
+      "sha256": "ea813e8154b09ab668973c68fb2b96e64a0cf2112a5aedc6accf9ee689ff1c59"
+    },
+    "native_integrity": {
+      "path": "runs/routing-p4-perception/agy-r34/dataset_integrity.json",
+      "sha256": "9e03bba804acf1ede0a8657237eaeb4992f31b569f49956ee063d0a3d5f6ea99"
+    },
+    "calibration_probe": {
+      "path": "runs/routing-p4-perception/agy-r34/camera-hd-probe-qualification.json",
+      "sha256": "e73df7dd7b4c309c84e89f6d350f78e78652b0195f01f153762621a73998175b"
+    },
+    "training_checkpoints": {
+      "stereo": {
+        "path": "runs/routing-p4-perception/agy-r34/training/stereo.pt",
+        "sha256": "640e88aaad0f39a9af3c867111d6f972850522a044bde3b65b8c896c53d139bf"
+      },
+      "single_view_heads": {
+        "path": "runs/routing-p4-perception/agy-r34/training/single_view_heads.pt",
+        "sha256": "165a17257eec281331f56c9a36eabd51666c051bd8054f7edce193e7fc08d334"
+      }
+    },
+    "verification": {
+      "passed": 523,
+      "failed": 0,
+      "skipped": 0,
+      "log": {
+        "path": "runs/routing-p4-perception/agy-r34/pytest-full.log",
+        "sha256": "d3d054bec5e0b41500ce495a68a28d3d8c106704115a30ff02b1c0227be3d3f8"
+      }
+    }
   }
 }

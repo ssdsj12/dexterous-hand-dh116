@@ -286,3 +286,26 @@ def test_preview_peak_lift_excludes_extra_link_contact_and_clamped_reaction():
     qualified = train_teacher.replay_detached_lift(reward, values, raw_lift)
     torch.testing.assert_close(qualified, torch.tensor([0.02, 0.0, 0.0]))
     torch.testing.assert_close(raw_lift, torch.tensor([0.02, 0.03, 0.04]))
+
+
+def test_wide_routing_calibration_keeps_parallel_views_and_correct_native_disparity():
+    import numpy as np
+
+    from dh116.env.cameras import measure_rectified_framing, parallel_stereo_rig
+    from dh116.env.contracts import PROJECT_ROOT
+    from dh116.physics.vision import stere_calib__rerender_calibration
+
+    legacy = StereoCalibration.from_json(PROJECT_ROOT / 'configs/cameras/student_stereo.json')
+    rig = parallel_stereo_rig(legacy, (0., 0., 0.), (0., 1., 0.), baseline_m=.16)
+    native = stere_calib__rerender_calibration(rig, 1280, 720, horizontal_fov_degrees=86.)
+    assert legacy.baseline_m == .08 and native.baseline_m == .16
+    assert native.sha256 != legacy.sha256
+    assert StereoCalibration.from_dict(native.to_dict()).sha256 == native.sha256
+
+    intrinsics = torch.stack((native.K_left, native.K_right)).numpy()
+    transforms = torch.stack((native.T_world_left, native.T_world_right)).numpy()
+    framing = measure_rectified_framing(np.array([[0., 1.25, 0.], [0., .50, 2.]]),
+                                        intrinsics, transforms, width=1280, height=720)
+    assert framing['points'] == 2 and framing['inside_both'] == 1
+    assert framing['maximum_vertical_residual_px'] == pytest.approx(0., abs=1.e-11)
+    assert framing['disparity_px'] == pytest.approx([87.84844472522, 219.62111181305])

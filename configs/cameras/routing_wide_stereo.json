@@ -1,0 +1,10 @@
+{
+  "profile": "routing_hd_wide_v1",
+  "width": 1280,
+  "height": 720,
+  "baseline_m": 0.16,
+  "horizontal_fov_degrees": 86.0,
+  "placement": "routing dataset look-at with scene seed offset",
+  "rectified": true,
+  "resolution_mode": "native_camera_rerender_not_image_resize"
+}

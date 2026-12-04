@@ -292,6 +292,8 @@ def generate(args):
 
 NATIVE_SCHEMA = 'dh116-native-calibrated-dlo-v1'
 NATIVE_HEIGHT, NATIVE_WIDTH = 240, 320
+HD_NATIVE_SHAPE = (720, 1280)
+HD_NATIVE_BASELINE_M = .16
 
 
 def _project_native(points, k, pose):
@@ -502,6 +504,30 @@ def _native_trajectory_key(row, receipt, run_dir):
     return json.dumps(scene, sort_keys=True)
 
 
+def _verify_native_camera(receipt, size, baseline_m):
+    from dh116.physics.vision import StereoCalibration
+
+    calibration = StereoCalibration.from_dict(receipt['calibration'])
+    if (calibration.width, calibration.height) != tuple(size):
+        raise ValueError('native camera resolution is different from the requested raster')
+    if not calibration.rectified or not math.isclose(calibration.baseline_m, baseline_m, abs_tol=1.e-9):
+        raise ValueError('native rectified camera baseline is different from the requested baseline')
+    if receipt.get('calibration_sha256') != calibration.sha256:
+        raise ValueError('native calibration digest mismatch')
+    return calibration.sha256
+
+
+def _verified_reusable_split(source, split, expected):
+    """Require the exact fitted capture inventory before reusing immutable arrays."""
+    entry = json.loads((source / 'dataset/manifest.json').read_text())['splits'][split]
+    if any(entry.get(key) != value for key, value in expected.items()):
+        raise ValueError(f'reusable {split} differs from the current native capture inventory')
+    folder = source / 'dataset' / split
+    if {path.name for path in folder.glob('*.npy')} != set(entry['arrays']):
+        raise ValueError(f'reusable {split} array inventory differs from its manifest')
+    return folder, entry
+
+
 def import_native(args):
     """Convert hash-bound Isaac stereo pairs into the shared trainer's calibrated array contract."""
     from numpy.lib.format import open_memmap
@@ -520,6 +546,9 @@ def import_native(args):
     stages = {split: {} for split in jobs}
     scene_splits, scene_ids, capture_seeds, appearance_ids = {}, {}, {}, {}
     frames_seen = set()
+    calibration_digests = set()
+    expected_baseline = getattr(args, 'stereo_baseline_m', None)
+    reuse_fitted = getattr(args, 'reuse_fitted_from', None)
     w, h = args.native_size
     sources = _native_sources(args)
     sources.sort(key=lambda source: (list(jobs).index(source[0]), source[1]))
@@ -544,6 +573,8 @@ def import_native(args):
                 or receipt.get('frames_sha256') != journal_digest
                 or not attempt_file.is_file() or receipt.get('source_attempt_sha256') != sha(attempt_file)):
             raise ValueError(f'unverified native capture metadata: {data}')
+        if expected_baseline is not None:
+            calibration_digests.add(_verify_native_camera(receipt, (w, h), expected_baseline))
         seed = receipt['seed']
         profile = receipt.get('profile')
         if profile not in STAGES:
@@ -557,8 +588,11 @@ def import_native(args):
             if attempt['micro_seed'] is None:
                 board = boards[attempt['board']]
             else:
-                board = random_routing_micro_board(attempt['micro_seed'], fixture_count=attempt['micro_fixtures'],
-                                                   angle_profile=attempt['micro_angle_profile'])
+                board = random_routing_micro_board(
+                    attempt['micro_seed'], fixture_count=attempt['micro_fixtures'],
+                    angle_profile=attempt['micro_angle_profile'],
+                    randomize_board_size=attempt.get('micro_randomize_board_size', False),
+                )
             if not board.pegs or runti_io__digest(board.to_support_scene_dict()) != attempt['board_spec_sha256']:
                 raise ValueError(f'unverified peg geometry needed for capture labels: {run_dir}')
             peg_radius = board.pegs[0].radius_m
@@ -595,10 +629,23 @@ def import_native(args):
                     markerless=True, width=w, height=h, require_native_resolution=args.require_native_resolution,
                     peg_occlusion_model='cylinder near surface' if args.require_native_resolution else 'point depth',
                     tests=list(STAGES), appearance_profiles=list(STAGES), splits={})
+    if expected_baseline is not None:
+        manifest.update(stereo_baseline_m=expected_baseline, source_calibration_sha256=sorted(calibration_digests))
     with ProcessPoolExecutor(max_workers=args.workers, initializer=lambda: cv2.setNumThreads(1)) as pool:
         for split, work in jobs.items():
             work.sort(key=lambda job: (job[1], job[2].get('window', job[2].get('frame', 0))))
             folder = base / split
+            ids = sorted({job[1] for job in work})
+            if reuse_fitted is not None and split in ('train', 'validation'):
+                from os.path import relpath
+
+                expected = dict(frames=len(work), scene_ids=ids, stages=stages[split],
+                                native_captures=receipts[split], source_image_shapes_hw=[[h, w]])
+                source_folder, entry = _verified_reusable_split(reuse_fitted, split, expected)
+                folder.symlink_to(relpath(source_folder.resolve(), folder.parent.resolve()), target_is_directory=True)
+                manifest['splits'][split] = entry
+                print(split, len(work), len(ids), 'reused immutable arrays', flush=True)
+                continue
             folder.mkdir(exist_ok=True)
             arrays = {}
             for i, row in enumerate(pool.map(_native_sample, work, chunksize=4)):
@@ -610,7 +657,6 @@ def import_native(args):
                     arrays[name][i] = value
             for array in arrays.values():
                 array.flush()
-            ids = sorted({job[1] for job in work})
             profile_counts = np.bincount(arrays['appearance_id'], minlength=len(STAGES))
             manifest['splits'][split] = dict(frames=len(work), scene_ids=ids,
                 first_seed=ids[0], last_seed=ids[-1], stages=stages[split], native_captures=receipts[split],
@@ -719,7 +765,7 @@ def _pair_translation(rgb, targets, offset):
 
 def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, augment=False,
                  strong_appearance=False, v5_geometry=False, v6_native=False,
-                 translate_native=False, include_wire_disparity=False):
+                 translate_native=False, translate_native_limit=(28, 18), include_wire_disparity=False):
     import torch
 
     indices = None
@@ -819,8 +865,9 @@ def tensor_batch(data, ids, device, *, fixture_disparity=False, native=False, au
         valid = (wire > 0.) & torch.isfinite(cue) & (cue > 0.)
         targets.update(disparity=torch.where(valid, cue, 0.), disparity_valid=valid)
     if translate_native:
-        offset = torch.stack((torch.randint(-28, 29, (len(rgb),), device=device),
-                              torch.randint(-18, 19, (len(rgb),), device=device)), dim=1)
+        limit_x, limit_y = translate_native_limit
+        offset = torch.stack((torch.randint(-limit_x, limit_x + 1, (len(rgb),), device=device),
+                              torch.randint(-limit_y, limit_y + 1, (len(rgb),), device=device)), dim=1)
         return _pair_translation(rgb, targets, offset)
     return rgb, targets
 
@@ -974,6 +1021,17 @@ def _v6_validation_profiles(output, original, extension):
     return profiles, descriptor
 
 
+def _hd_validation_profiles(output, original):
+    profiles = {name: [(original, np.flatnonzero(original['appearance_id'] == index))]
+                for index, name in enumerate(STAGES)}
+    counts = {name: len(groups[0][1]) for name, groups in profiles.items()}
+    if not all(counts.values()):
+        raise ValueError('V8 validation requires all four native appearance profiles')
+    validation = validate_manifest(output)['splits']['validation']
+    scope = json.dumps(validation, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return profiles, dict(profile_counts=counts, extension_source_sha256=sha256(scope).hexdigest())
+
+
 def _v6_landmark_geometry(xy, targets, *, validation=False):
     """Measure calibrated Euclidean and native-pixel disparity error on visible pairs."""
     import torch
@@ -1094,13 +1152,13 @@ def fit(args):
     ds_manifest = validate_manifest(args.output)
     native = ds_manifest['schema'] == NATIVE_SCHEMA
     version = args.model_version or (2 if native else 1)
-    if native and version in (3, 4, 5, 6, 7):
+    if native and version in (3, 4, 5, 6, 7, 8):
         from dh116.physics.stereo_dlo_net import (
             DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
-            DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7,
+            DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8,
         )
         model_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
-                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6, 7: DLO_CHECKPOINT_SCHEMA_V7}[version]
+                        5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6, 7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8}[version]
         if not ds_manifest.get('require_native_resolution'):
             raise ValueError('high-resolution training requires an auditable native-resolution dataset import')
     elif native and version == 2:
@@ -1109,16 +1167,22 @@ def fit(args):
     elif not native and version == 1:
         model_schema = DLO_CHECKPOINT_SCHEMA
     else:
-        raise ValueError('native splits require V2–V7, and constructed splits require V1')
+        raise ValueError('native splits require V2–V8, and constructed splits require V1')
     shape = [ds_manifest['height'], ds_manifest['width']]
     train_data = load_split(args.output, 'train', manifest=ds_manifest)
     val_data = load_split(args.output, 'validation', manifest=ds_manifest)
-    balanced = version in (4, 5, 6, 7)
-    v5_geometry = version in (5, 6, 7)
-    v6_native = version in (6, 7)
-    v7 = version == 7
+    balanced = version in (4, 5, 6, 7, 8)
+    v5_geometry = version in (5, 6, 7, 8)
+    v6_native = version in (6, 7, 8)
+    v7 = version >= 7
+    hd_wide = version == 8
+    translation_limit = (56, 32) if hd_wide else (28, 18)
     validation_profiles = selection = None
-    if v6_native:
+    if hd_wide:
+        if tuple(shape) != HD_NATIVE_SHAPE or ds_manifest.get('stereo_baseline_m') != HD_NATIVE_BASELINE_M:
+            raise ValueError('V8 fit requires verified native 1280x720 RGB at the 0.16 m baseline')
+        validation_profiles, selection = _hd_validation_profiles(args.output, val_data)
+    elif v6_native:
         if shape != [360, 480] or args.validation_extension is None:
             raise ValueError('V6/V7 fit requires native 480x360 RGB and the independent validation extension')
         validation_profiles, selection = _v6_validation_profiles(args.output, val_data, args.validation_extension)
@@ -1151,11 +1215,11 @@ def fit(args):
                 compatible = {model_schema}
                 if version == 4:
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V3)
-                if v5_geometry:
+                if v5_geometry and not hd_wide:
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V4)
-                if v6_native:
+                if v6_native and not hd_wide:
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V5)
-                if v7:
+                if version == 7:
                     compatible.add(DLO_CHECKPOINT_SCHEMA_V6)
                 if warm['schema'] not in compatible:
                     raise ValueError(f'incompatible warm checkpoint for {kind}')
@@ -1175,7 +1239,7 @@ def fit(args):
         batch_data = train_data
         if args.cache_train_on_device:
             if not v7 or not cuda:
-                raise ValueError('device input cache is available only for V7 CUDA fit')
+                raise ValueError('device input cache is available only for V7 or V8 CUDA fit')
             keys = ('rgb', 'wire', 'reliability', 'tangent', 'landmarks', 'landmark_valid', 'poses', 'k',
                     'calibration_baseline_m', 'landmark_depth_m', 'fixture_truth', 'wire_truth')
             if dense_wire:
@@ -1192,7 +1256,8 @@ def fit(args):
                                             fixture_disparity=args.fixture_disparity or native,
                                             native=native, augment=native, strong_appearance=balanced,
                                             v5_geometry=v5_geometry, v6_native=v6_native,
-                                            translate_native=v7, include_wire_disparity=dense_wire)
+                                            translate_native=v7, translate_native_limit=translation_limit,
+                                             include_wire_disparity=dense_wire)
                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and native and args.amp):
                     prediction = model(rgb)
                 if v6_native:
@@ -1286,7 +1351,7 @@ def fit(args):
                                 initialization=initialization)
                 if native:
                     metadata.update(input_height=shape[0], input_width=shape[1], fit_scope_sha256=_native_fit_scope(ds_manifest))
-                if version in (3, 4, 5, 6, 7):
+                if version in (3, 4, 5, 6, 7, 8):
                     metadata.update(inference_amp='bfloat16', best_epoch=epoch + 1,
                                     checkpoint_selection=('appearance-macro paired-visible metric validation' if balanced
                                                           else 'fixed paired-visible metric validation'))
@@ -1297,13 +1362,14 @@ def fit(args):
                                     training_epoch_exposures=len(order))
                 if v6_native:
                     metadata.update(training_recipe=(
+                                        'balanced-native-hd-wide-calibrated-v8' if hd_wide else
                                         'balanced-native-calibrated-translation-and-metric-v7' if v7
                                         else 'balanced-native-wire-and-paired-landmark-v6'),
                                     validation_profiles=selection['profile_counts'],
                                     selection_validation_scope_sha256=selection['extension_source_sha256'],
                                     training_epochs_planned=args.epochs)
                 if v7:
-                    metadata.update(native_translation_xy_px=[28, 18], dense_wire_metric_supervised=dense_wire,
+                    metadata.update(native_translation_xy_px=list(translation_limit), dense_wire_metric_supervised=dense_wire,
                                     training_device_cache=args.cache_train_on_device)
                 if args.keep_validation_candidates:
                     candidates = args.output / 'validation-candidates'
@@ -1512,12 +1578,12 @@ def _exact_state_holdout_scope(output, manifest, audit):
 
 
 def _deployed_forward(model, views):
-    if model.version not in (3, 4, 5, 6, 7):
+    if model.version not in (3, 4, 5, 6, 7, 8):
         return model(views)
     import torch
 
     with torch.autocast(device_type=views.device.type, dtype=torch.bfloat16, enabled=views.is_cuda):
-        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6, 7)))
+        return model.forward_half(views, with_landmark_coordinates=(model.version not in (5, 6, 7, 8)))
 
 
 def evaluate(args):
@@ -1529,7 +1595,7 @@ def evaluate(args):
     from dh116.physics.vision import StereoCalibration
 
     cv2.setNumThreads(1)
-    if args.model_version in (4, 5, 6, 7):
+    if args.model_version in (4, 5, 6, 7, 8):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     native = manifest['schema'] == NATIVE_SCHEMA
@@ -1543,14 +1609,14 @@ def evaluate(args):
         checkpoint = (args.checkpoint_dir or args.output) / f'{kind}.pt'
         state = torch.load(checkpoint, weights_only=True, map_location='cpu')
         expected_schema = DLO_CHECKPOINT_SCHEMA_V2 if native else DLO_CHECKPOINT_SCHEMA
-        if native and args.model_version in (3, 4, 5, 6, 7):
+        if native and args.model_version in (3, 4, 5, 6, 7, 8):
             from dh116.physics.stereo_dlo_net import (
                 DLO_CHECKPOINT_SCHEMA_V3, DLO_CHECKPOINT_SCHEMA_V4, DLO_CHECKPOINT_SCHEMA_V5,
-                DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7,
+                DLO_CHECKPOINT_SCHEMA_V6, DLO_CHECKPOINT_SCHEMA_V7, DLO_CHECKPOINT_SCHEMA_V8,
             )
             expected_schema = {3: DLO_CHECKPOINT_SCHEMA_V3, 4: DLO_CHECKPOINT_SCHEMA_V4,
                                5: DLO_CHECKPOINT_SCHEMA_V5, 6: DLO_CHECKPOINT_SCHEMA_V6,
-                               7: DLO_CHECKPOINT_SCHEMA_V7}[args.model_version]
+                               7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8}[args.model_version]
         fit_proof = (state.get('fit_scope_sha256') == _native_fit_scope(manifest) if native
                      else state.get('dataset_sha256') == ds_sha)
         if (state['schema'] != expected_schema or not fit_proof
@@ -1565,7 +1631,7 @@ def evaluate(args):
     retained, holdout_scope = (None, None)
     if args.state_overlap_audit is not None:
         retained, holdout_scope = _exact_state_holdout_scope(args.output, manifest, args.state_overlap_audit)
-    if args.model_version in (6, 7) and (retained is None or args.eval_frames is not None):
+    if args.model_version in (6, 7, 8) and (retained is None or args.eval_frames is not None):
         raise ValueError('V6/V7 final evaluation requires the complete exact-state holdout with its audit')
     on_cuda = torch.device(args.device).type == 'cuda'
     inventory = _gpu_processes() if on_cuda else []
@@ -1580,12 +1646,12 @@ def evaluate(args):
     with torch.inference_mode():
         for split in STAGES:
             data = load_split(args.output, split, manifest=manifest)
-            obs = {key: _empty_metrics(v7_native=args.model_version == 7) for key in ('color_markers', *models)}
+            obs = {key: _empty_metrics(v7_native=args.model_version in (7, 8)) for key in ('color_markers', *models)}
             timings = {key: [] for key in obs}
             ray_audit = {key: {field: [] for field in ('centerline', 'tip', 'peg', 'bore')} for key in obs}
             temporal = {
-                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6, 7))
-                for kind in models if args.model_version in (5, 6, 7) or kind == 'stereo'
+                kind: RoutingStereoTemporalFilter(priors, markerless_fixture_consensus=args.model_version in (4, 5, 6, 7, 8))
+                for kind in models if args.model_version in (5, 6, 7, 8) or kind == 'stereo'
             }
             indices = range(len(data['rgb'])) if retained is None else retained[split]
             if args.eval_frames is not None:
@@ -1593,7 +1659,7 @@ def evaluate(args):
             n = len(indices)
             first = indices[0]
             warmup = torch.from_numpy(np.array(data['rgb'][first:first+1])).to(args.device)
-            if args.model_version not in (6, 7):
+            if args.model_version not in (6, 7, 8):
                 warmup = warmup.float().div_(255.)
             for model in models.values():
                 for _ in range(12):
@@ -1624,7 +1690,7 @@ def evaluate(args):
                 for kind, estimator in estimates.items():
                     begin = perf_counter()
                     rgb = torch.from_numpy(raw)
-                    if args.model_version not in (6, 7):
+                    if args.model_version not in (6, 7, 8):
                         rgb = rgb.float().div_(255.)
                     detected = estimator.estimate(rgb[:, 0], rgb[:, 1])[0]
                     if kind in temporal:
@@ -1632,15 +1698,15 @@ def evaluate(args):
                                                    trial=int(data['scene_id'][frame_index]))
                     timings[kind].append(1000 * (perf_counter() - begin))
                     projection = _record_error(obs[kind], detected, truth, xyz)
-                    if args.model_version == 7:
+                    if args.model_version in (7, 8):
                         _record_ray_decomposition(ray_audit[kind], detected, truth, xyz, poses[0, :3, 3], projection)
             results[split] = {key: dict(**_means(value, n), rgb_to_3d_ms=_percentiles(timings[key]))
                               for key, value in obs.items()}
-            if args.model_version == 7:
+            if args.model_version in (7, 8):
                 for key in obs:
                     results[split][key]['left_camera_ray_error'] = _ray_decomposition(ray_audit[key])
             print(split, json.dumps(results[split], ensure_ascii=False), flush=True)
-    if args.model_version in (6, 7) and on_cuda:
+    if args.model_version in (6, 7, 8) and on_cuda:
         gpu_forward = _gpu_forward_conditions(args, models, manifest, retained)
         _write_forward_latency(args, torch, gpu_forward, holdout_scope, inventory)
         for split, latencies in gpu_forward.items():
@@ -1665,11 +1731,17 @@ def evaluate(args):
                   gpu_processes_before=inventory, gpu_processes_after=after, benchmark_pid=os.getpid(),
                   modes=dict(color_markers='original RGB thresholds and marker pose fitting',
                              single_view_heads=(f'independent per-eye neural heads with common V{args.model_version} reconstruction and lock'
-                                                if args.model_version in (5, 6, 7) else
+                                                if args.model_version in (5, 6, 7, 8) else
                                                 'shared independent per-eye neural heads and stereo triangulation'),
                              stereo='two-scale epipolar fusion and calibrated reconstruction with temporal lock'),
                   conditions=results, holdout_scope=holdout_scope)
-    if args.model_version in (6, 7) and on_cuda:
+    if args.model_version == 8:
+        report['stereo_baseline_m'] = manifest['stereo_baseline_m']
+        report['native_resolution_wh'] = [manifest['width'], manifest['height']]
+        for condition in results.values():
+            for row in condition.values():
+                row['centerline_within_10mm_rate'] = row['centerline_within_10mm_frames'] / row['frames']
+    if args.model_version in (6, 7, 8) and on_cuda:
         report['gpu_forward_scope'] = 'CUDA events on uploaded uint8 RGB, including GPU normalization and model forward_half'
     if native:
         report['capture_exit_codes'] = {split: [row['exit_code'] for row in entry['native_captures']]
@@ -1695,9 +1767,9 @@ def _gpu_forward_conditions(args, models, manifest, retained):
         for split in STAGES:
             rgb = load_split(args.output, split, manifest=manifest)['rgb']
             rows = range(len(rgb)) if retained is None else retained[split]
-            rows = rows if args.model_version in (6, 7) else rows[:120]
+            rows = rows if args.model_version in (6, 7, 8) else rows[:120]
             views = torch.from_numpy(np.array(rgb[list(rows)], copy=True)).to(args.device)
-            if args.model_version not in (6, 7):
+            if args.model_version not in (6, 7, 8):
                 views = views.float().div_(255.)
             record[split] = {}
             for kind, model in models.items():
@@ -1720,7 +1792,7 @@ def _write_forward_latency(args, torch, record, holdout_scope, inventory_before)
     inventory_after = _gpu_processes()
     admitted = bool(inventory_after) and all(
         row.split(',')[0].strip() == str(os.getpid()) for row in inventory_before + inventory_after)
-    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version in (6, 7)
+    description = ('prepared uint8 RGB, GPU normalization and forward_half' if args.model_version in (6, 7, 8)
                    else 'prepared normalized/calibrated RGB; native model output')
     report = dict(schema='dh116-stereo-dlo-forward-latency-v1', isolated_gpu=admitted, device=torch.cuda.get_device_name(),
                   dataset_manifest_sha256=sha(args.output / 'dataset/manifest.json'),
@@ -1738,7 +1810,7 @@ def benchmark(args):
 
     if torch.device(args.device).type != 'cuda':
         raise ValueError('forward latency benchmark requires a CUDA device')
-    if args.model_version in (4, 5, 6, 7):
+    if args.model_version in (4, 5, 6, 7, 8):
         torch.set_num_interop_threads(1)
     manifest = validate_manifest(args.output)
     retained, holdout_scope = (None, None)
@@ -1757,13 +1829,16 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--native-root', type=Path)
     parser.add_argument('--native-size', type=_native_size, default=(NATIVE_WIDTH, NATIVE_HEIGHT))
+    parser.add_argument('--stereo-baseline-m', type=float, help='Verify native capture baseline and calibration digest.')
     parser.add_argument('--require-native-resolution', action='store_true')
-    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6, 7))
+    parser.add_argument('--model-version', type=int, choices=(1, 2, 3, 4, 5, 6, 7, 8))
     parser.add_argument('--cache-train-on-device', action='store_true',
                         help='Cache immutable V7 training arrays on the selected CUDA card.')
     parser.add_argument('--validation-extension', type=Path,
                         help='For a V6 fit, independent raw-native validation profiles and source digest proof.')
     parser.add_argument('--training-only', action='store_true')
+    parser.add_argument('--reuse-fitted-from', type=Path,
+                        help='Reuse verified train and validation arrays during the full native import.')
     parser.add_argument('--checkpoint-dir', type=Path)
     parser.add_argument('--native-run', action='append', default=[])
     parser.add_argument('--seed', type=int, default=24)
@@ -1785,12 +1860,18 @@ def main():
                         help='For V3, initialize shape-compatible weights from a verified V2 fit.')
     parser.add_argument('--device', default='cuda:0')
     args = parser.parse_args()
+    if args.stereo_baseline_m is not None and (args.command != 'import-native' or not args.require_native_resolution
+                                               or not math.isfinite(args.stereo_baseline_m) or args.stereo_baseline_m <= 0):
+        parser.error('--stereo-baseline-m requires native-resolution import and a positive finite baseline')
+    if args.reuse_fitted_from is not None and (args.command != 'import-native' or args.training_only
+                                               or not args.require_native_resolution):
+        parser.error('--reuse-fitted-from requires full native-resolution import')
     if min(args.workers, args.train_frames, args.validation_frames, args.test_sequences, args.epochs, args.batch) < 1:
         parser.error('positive sizes and step budgets are required')
     if args.allow_v2_transfer and (args.command != 'fit' or args.model_version != 3 or args.warm_checkpoints is None):
         parser.error('--allow-v2-transfer requires V3 fit with --warm-checkpoints')
-    if args.cache_train_on_device and (args.command != 'fit' or args.model_version != 7):
-        parser.error('--cache-train-on-device requires a V7 fit')
+    if args.cache_train_on_device and (args.command != 'fit' or args.model_version not in (7, 8)):
+        parser.error('--cache-train-on-device requires a V7 or V8 fit')
     if args.keep_validation_candidates and args.command != 'fit':
         parser.error('--keep-validation-candidates applies only to fit')
     args.output.mkdir(parents=True, exist_ok=True)

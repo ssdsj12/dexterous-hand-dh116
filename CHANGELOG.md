@@ -1,5 +1,11 @@
 # Changelog
 
+## R34 native HD wide-baseline perception
+
+- Capture calibrated 1280×720 stereo from a 0.16 m parallel rig.
+- Add V8 coarse-to-fine stereo fusion and full-resolution sparse extraction.
+- Record native held-out comparisons and isolated timing alongside the V7 baseline.
+
 ## R33 geometry-adaptive cable threading
 
 - Add measured sag compensation, graded guarded feed and stalled recenter recovery.

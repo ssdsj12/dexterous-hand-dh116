@@ -284,6 +284,42 @@ def look_at_optical(eye, target, up):
     result[:3, :3] = depth_camer_probe__np.column_stack((right, down, forward))
     result[:3, 3] = eye
     return result
+
+
+
+def parallel_stereo_rig(base, eye, target, *, baseline_m):
+    """Place a rectified pair around a common look-at pose."""
+    mid = look_at_optical(eye, target, (0., 0., 1.))
+    left, right = mid.copy(), mid.copy()
+    left[:3, 3] -= mid[:3, 0] * baseline_m / 2
+    right[:3, 3] += mid[:3, 0] * baseline_m / 2
+    data = base.to_dict()
+    data.update(T_world_left=left, T_world_right=right, baseline_m=baseline_m)
+    return stere_camer__StereoCalibration.from_dict(data)
+
+
+def measure_rectified_framing(points, intrinsics, transforms, *, width, height):
+    """Measure common image coverage and vertical residual from camera readback."""
+    np = depth_camer_probe__np
+    points = np.asarray(points, dtype=np.float64)
+    intrinsics = np.asarray(intrinsics, dtype=np.float64)
+    transforms = np.asarray(transforms, dtype=np.float64)
+    relative = points[None, :, :] - transforms[:, None, :3, 3]
+    camera = relative @ transforms[:, :3, :3]
+    valid = (camera[..., 2] > 0.).all(axis=0)
+    projection = camera[:, valid] @ intrinsics.transpose(0, 2, 1)
+    uv = projection[..., :2] / projection[..., 2:3]
+    if not uv.size:
+        return dict(points=len(points), inside_both=0, uv_bounds_px=None, disparity_px=None,
+                    maximum_vertical_residual_px=None)
+    visible = (uv >= 0.) & (uv < (width, height))
+    disparity = uv[0, :, 0] - uv[1, :, 0]
+    return dict(points=len(points), inside_both=int(visible.all(axis=(0, 2)).sum()),
+                uv_bounds_px=[uv.min(axis=(0, 1)).tolist(), uv.max(axis=(0, 1)).tolist()],
+                disparity_px=[float(disparity.min()), float(disparity.max())],
+                maximum_vertical_residual_px=float(np.abs(uv[0, :, 1] - uv[1, :, 1]).max()))
+
+
 ANNOTATOR_SHA256 = '1898abce52559be7befbc7b41bdd6752139df113ac69e62b5b2a97a9c5743a95'
 from dh116.physics.vision import StereoCalibration as stere_camer__StereoCalibration
 from dh116.physics.vision import validate_identity as stere_rgb_bridg__validate_identity
