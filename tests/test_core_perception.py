@@ -2874,3 +2874,41 @@ def test_r47_send_free_tail_does_not_integrate_the_same_forecast_drift():
         forecast[:30,0]+=.009
         final=track.update(wire,tick=t,grasps=grasps,forecast=forecast,send_frame=frame)
     assert np.linalg.norm(final.nodes_m[:24]-initial[:24],axis=1).max()<.030
+
+def test_r48_bilateral_world_bias_corrects_the_same_ray_in_both_lanes():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingWorldAlignment
+
+    for origin in (np.zeros(3), np.array([4., -2., 1.])):
+        camera = origin + [0., 0., .4]
+        alignment = RoutingWorldAlignment(camera, table_z=origin[2]+.30)
+        surface = origin + np.array([[.45, -.15, .44], [.53, .25, .52]])
+        rays = surface-camera
+        rays /= np.linalg.norm(rays, axis=1)[:, None]
+        anchors = surface + .008*rays
+        for _ in range(8):
+            alignment.observe_grasps(surface, {'left': anchors[0], 'right': anchors[1]})
+        assert .006 < alignment.depth_bias_m <= .00801
+        np.testing.assert_allclose(alignment.correct(surface), anchors, atol=.002)
+        assert alignment.observe_table(origin[2]+.337, .6, wire_radius=.005) is False
+        assert alignment.observe_table(origin[2]+.306, .6, wire_radius=.005) is True
+        assert abs(alignment.table_z - (origin[2]+.30)) <= .0011
+
+
+def test_r48_fixture_contact_update_is_local_and_ignores_load_without_geometry():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingWorldAlignment
+
+    alignment = RoutingWorldAlignment(np.zeros(3), table_z=.3)
+    center = np.array([.51,.48,.57])
+    axis = np.array([0.,1.,0.])
+    assert not alignment.observe_fixture('bore_0',center,axis,center+[.12,-.002,0.],.004,.002,.2)
+    assert not alignment.observe_fixture('bore_0',center,axis,center+[.006,-.002,0.],.004,.002,.0)
+    for _ in range(8):
+        assert alignment.observe_fixture('bore_0',center,axis,center+[.006,-.002,0.],.004,.002,.2)
+    updated = alignment.fixture('bore_0',center)
+    assert center[0] < updated[0] <= center[0]+.00301
+    np.testing.assert_allclose(updated[1:], center[1:])
+    np.testing.assert_allclose(alignment.fixture('peg_0',center), center)

@@ -1634,13 +1634,13 @@ def test_r45_pinch_deadband_holds_when_sufficient_and_releases_on_either_jaw():
 
 
 
-def test_r45_low_force_wider_pad_gap_requires_independent_optical_lift():
+def test_r48_wider_low_force_grasp_checks_available_optical_lift():
     import numpy as np
     from dh116.rl.routing import _rgb_micro_lift_gate
 
     pads = {'thumb':np.array([0.,0.,.335]), 'index':np.array([.0187,0.,.335])}
     assert _rgb_micro_lift_gate(pads,.30,16,(.31,None),(.33,None),low_force_capture=True) == 'verified'
-    assert _rgb_micro_lift_gate(pads,.30,16,(None,None),(None,None),low_force_capture=True) == 'pickup_pad_gap_out_of_band'
+    assert _rgb_micro_lift_gate(pads,.30,16,(None,None),(None,None),low_force_capture=True) == 'visual_uncertain'
     assert _rgb_micro_lift_gate(pads,.30,6,(.31,None),(.33,None),low_force_capture=True) != 'verified'
 
 
@@ -1765,3 +1765,82 @@ def test_r47_early_rgb_send_requires_the_optical_tip_to_be_near_the_bore():
     assert _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(1.,1.))
     assert not _rgb_air_send_ready(origin+[.040,-.018,.008],origin,axis,(1.,1.))
     assert not _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(.02,1.))
+
+def test_r48_wide_grasp_requires_ten_cleared_bilateral_windows():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_micro_lift_gate
+
+    pads = {'thumb': np.array([.50,.15,.327]), 'index': np.array([.52,.15,.327])}
+    assert _rgb_micro_lift_gate(pads,.30,10,(None,None),(None,None),low_force_capture=True) == 'visual_uncertain'
+    assert _rgb_micro_lift_gate(pads,.30,10,(.30,None),(.303,None),low_force_capture=True) == 'visible_wire_did_not_rise'
+    assert _rgb_micro_lift_gate(pads,.30,9,(None,None),(None,None),low_force_capture=True) != 'visual_uncertain'
+    pads['index'][2] = .306
+    assert _rgb_micro_lift_gate(pads,.30,10,(None,None),(None,None),low_force_capture=True) != 'visual_uncertain'
+
+
+def test_r48_fk_handoff_approaches_from_below_and_stops_rising_on_palm_load():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_fk_handoff_point, _rgb_underhand_approach
+
+    grip = np.array([.52,.14,.402])
+    left_desk = np.array([.518,-.062,.305])
+    right_desk = np.array([.52,.137,.305])
+    point = _rgb_fk_handoff_point(grip,right_desk,left_desk,None)
+    assert .34 <= point[2] <= .38 and abs(point[1]-left_desk[1]) <= .035
+    pose = np.array([point[0],point[1],point[2]-.012])
+    below, phase = _rgb_underhand_approach(pose,point,.305,0,0.)
+    assert phase in (0,1) and below[2] < point[2]
+    touch, phase = _rgb_underhand_approach(pose,point,.305,1,.10)
+    assert phase == 2 and touch[2] <= pose[2]+.0001
+    high = point + [.09, .02, .05]
+    approach, phase = _rgb_underhand_approach(high,point,.305,0,0.)
+    assert phase == 0 and approach[2] < high[2]
+    np.testing.assert_array_equal(approach[:2], high[:2])
+    _, far_phase = _rgb_underhand_approach(high,point,.305,0,.10)
+    assert far_phase == 0
+    _, released_phase = _rgb_underhand_approach(pose,point,.305,2,0.)
+    assert released_phase == 1
+
+
+def test_r48_visual_continuation_only_takes_over_on_bore_prediction_rejection():
+    from dh116.rl.routing import _rgb_visual_continuation
+
+    assert _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=True,practical=True)
+    assert not _rgb_visual_continuation('guided_shield_stop','native_fixture_sdf',rgb=True,practical=True)
+    assert not _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=False,practical=True)
+    assert not _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=True,practical=False)
+
+def test_r48_visual_servo_cannot_ignore_the_hand_collision_guard():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_certified_visual_action
+
+    command = np.zeros(24)
+    command[15:18] = [.12,.24,-.08]
+    command[7] = .01
+    slower, rejection = _rgb_certified_visual_action(
+        command, lambda action: 'native_fixture_sdf' if np.linalg.norm(action[15:18]) > .18 else None)
+    assert rejection is None
+    assert 0. < np.linalg.norm(slower[15:18]) <= .18
+    np.testing.assert_array_equal(slower[:12], command[:12])
+    stopped, reason = _rgb_certified_visual_action(command, lambda _: 'joint_limit')
+    assert reason == 'joint_limit'
+    assert not stopped.any()
+
+def test_r48_descent_does_not_start_closing_in_free_air():
+    from dh116.rl.routing import _rgb_tactile_close_ready
+
+    assert not _rgb_tactile_close_ready(.326,.3,(0.,0.))
+    assert _rgb_tactile_close_ready(.307,.3,(0.,0.))
+    assert _rgb_tactile_close_ready(.32,.3,(.48,.52))
+
+
+def test_r48_descent_brakes_near_the_table_without_stalling_the_open_approach():
+    from dh116.rl.routing import _rgb_pickup_descent_z
+
+    high, clear = _rgb_pickup_descent_z(.38,.44,.348,.30,0.)
+    low, _ = _rgb_pickup_descent_z(.38,.41,.310,.30,0.)
+    assert high <= .43801 and not clear
+    assert .40920 <= low <= .41001

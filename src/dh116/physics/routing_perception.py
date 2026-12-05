@@ -4578,6 +4578,90 @@ def routing_depth_fixture_cloud(images, stereo_head, calibration, workspace_boun
     return points[pair.in_workspace(points)]
 
 
+class RoutingWorldAlignment:
+    """Estimate a common optical range offset in the calibrated lane frame."""
+
+    def __init__(self, camera_origin, *, table_z):
+        self.camera_origin = np.asarray(camera_origin, dtype=float)
+        self.depth_bias_m = 0.
+        self.table_z = self.table_reference_z = float(table_z)
+        self.depth_samples = deque(maxlen=7)
+        self.fixture_offsets = {}
+
+    def correct(self, points):
+        xyz = np.asarray(points, dtype=float)
+        rays = xyz-self.camera_origin
+        length = np.linalg.norm(rays, axis=-1, keepdims=True)
+        return xyz+self.depth_bias_m*rays/np.maximum(length, 1.e-9)
+
+    def observe_grasps(self, points, anchors):
+        if not {'left', 'right'} <= anchors.keys() or len(points) < 2:
+            return
+        points = np.asarray(points, dtype=float)
+        residuals = []
+        for side in ('left', 'right'):
+            anchor = np.asarray(anchors[side])
+            distances = np.linalg.norm(anchor-points, axis=1)
+            closest = int(distances.argmin())
+            if distances[closest] > .066:
+                return
+            ray = points[closest]-self.camera_origin
+            ray /= max(np.linalg.norm(ray), 1.e-9)
+            residual = anchor-points[closest]
+            local = points[(distances <= .066) & (distances <= distances[closest]+.028)]
+            if len(local) >= 4:
+                average = local.mean(axis=0)
+                matrix = local-average
+                scales, basis = np.linalg.eigh(matrix.T@matrix)
+                if scales[-1] >= 6.*max(scales[-2], 1.e-8):
+                    tangent = basis[:, -1]
+                    ray -= (ray@tangent)*tangent
+                    residual = anchor-average
+                    residual -= (residual@tangent)*tangent
+            sensitivity = float(ray@ray)
+            if sensitivity < .25:
+                return
+            along = float(residual@ray/sensitivity)
+            if abs(along) > .022 or np.linalg.norm(residual-along*ray) > .012:
+                return
+            residuals.append(along)
+        if abs(residuals[0]-residuals[1]) <= .007:
+            self.depth_samples.append(float(np.mean(residuals)))
+        if len(self.depth_samples) >= 3:
+            target = float(np.clip(np.median(self.depth_samples), -.012, .012))
+            self.depth_bias_m += .32*(target-self.depth_bias_m)
+
+    def observe_table(self, pad_z, load_n, *, wire_radius):
+        # Accept a gentle contact only close to the registered support plane.
+        candidate = float(pad_z-wire_radius)
+        if not (.45 <= load_n <= 2.5 and abs(candidate-self.table_reference_z) <= .004):
+            return False
+        self.table_z += .20*(candidate-self.table_z)
+        return True
+
+    def fixture(self, slot, optical_center):
+        return self.correct(optical_center)+self.fixture_offsets.get(slot, 0.)
+
+    def observe_fixture(self, slot, optical_center, axis, point, radius, half_length, load_n):
+        if not .05 <= load_n <= .75:
+            return False
+        optical_center = np.asarray(optical_center)
+        axis = np.asarray(axis)
+        offset = self.fixture_offsets.get(slot, np.zeros(3))
+        relative = np.asarray(point)-self.correct(optical_center)-offset
+        axial = float(relative@axis)
+        radial = relative-axial*axis
+        distance = np.linalg.norm(radial)
+        if abs(axial) > half_length+.006 or not .001 <= distance <= radius+.009:
+            return False
+        if abs(distance-radius) < .00035:
+            return True
+        update = np.clip(.22*(distance-radius), -.0006, .0006)*radial/distance
+        revised = offset+update
+        self.fixture_offsets[slot] = revised*min(1., .003/max(np.linalg.norm(revised), 1.e-9))
+        return True
+
+
 class BandedRoutingWire:
     """Causal material trajectory with robust visual factors and measured FK anchors."""
 
@@ -4890,7 +4974,10 @@ class BandedRoutingWire:
             tail_end = next_grasps['left']
             # Only observed tail points may depart from the transported
             # shape. A fresh camera dropout cannot accumulate as motion.
-            positions[:tail_end] = np.where(observed[:tail_end,None],positions[:tail_end],prior[:tail_end])
+            tail_delta = positions[:tail_end]-prior[:tail_end]
+            scale = np.minimum(1., .018/np.maximum(np.linalg.norm(tail_delta,axis=1),1.e-9))
+            positions[:tail_end] = prior[:tail_end] + (
+                observed[:tail_end]*scale)[:,None]*tail_delta
             if distal is None:
                 start_free = next_grasps['right']+1
                 positions[start_free:] = previous[start_free:]

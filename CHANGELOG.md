@@ -1,5 +1,12 @@
 # Changelog
 
+## R48 world-frame visuotactile routing
+
+- Estimate a bounded common camera range offset from paired tactile FK anchors, with local table, peg, and bore corrections supported by contact evidence.
+- Raise the verified right pinch before passing it to the open left palm from below. Use ten cleared bilateral windows to validate a wider grip through short vision occlusion.
+- Continue after a learned sweep prediction rejection using the non-privileged visuotactile controller, independent measured bore limit and unchanged wrist and joint guards.
+- Record native handoffs 0/10 / 0/10 / 0/10, airborne practical completion 0/6 / 0/6, tabletop practical completion 0/4 / 0/4, and 619 passing CPU and CUDA tests.
+
 ## R47 tactile handoff and FK-constrained threading
 
 - Use measured pad height at tabletop descent, keep tactile closure active through short RGB dropouts, and add compliant right-hand motion and higher holding force during the palm handoff.

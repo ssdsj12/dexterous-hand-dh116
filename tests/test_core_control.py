@@ -2396,3 +2396,17 @@ def test_guided_compact_accepts_only_certified_outward_arc_after_local_clearance
     assert expert.bypass_escape_offset.tolist() == pytest.approx([0.008, 0.0, 0.0])
     assert expert.bypass_escape_lift_offset.tolist() == pytest.approx([0.008, 0.0, 0.050])
     assert 65 in checks
+
+def test_r48_optical_table_calibration_does_not_move_native_scoring_plane(horizontal_routing_handoff):
+    import pytest
+
+    expert, _, pads, _, wire = horizontal_routing_handoff
+    expert.start_mode = 'tabletop'
+    expert.ledger.set_initial_anchors(0.462, 0.95)
+    expert._enter('thread_pull', 0., pads)
+    physical_wire_height = expert.table_top_z + expert.wire_radius_m + .001
+    wire[:, 2] = physical_wire_height
+    expert.table_top_z += .003
+    expert.note_sdk_pull_table_sample(wire, table_material_loads=())
+    assert expert.pull_table_audit['min_working_clearance_mm'] == pytest.approx(1.)
+    assert not expert.pull_table_window_violation
