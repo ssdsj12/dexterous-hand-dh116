@@ -1572,3 +1572,48 @@ def test_r42_tactile_lift_recovers_after_lost_load_without_chasing_no_contact():
     for _ in range(40):
         rise, filtered = _rgb_tactile_lift_step(rise, filtered, .070, [.55, .60])
     assert stopped + .020 < rise <= .070
+
+
+def test_r43_wide_pickup_aperture_and_unilateral_correction():
+    import numpy as np
+
+    from dh116.rl.routing import TABLETOP_PINCH_OPEN_RAD, _rgb_pickup_open_q, _rgb_unilateral_step
+
+    opened = _rgb_pickup_open_q(0, 1.)
+    assert opened[0] < TABLETOP_PINCH_OPEN_RAD[0, 0] - .08
+    assert opened[2] < TABLETOP_PINCH_OPEN_RAD[0, 2] - .10
+    pads = {'thumb': np.array([.02, 0., .30]), 'index': np.array([0., 0., .30])}
+    np.testing.assert_allclose(_rgb_unilateral_step(pads, [.18, .06]), [.006, 0., 0.])
+    assert _rgb_unilateral_step(pads, [.18, .09]) is None
+    assert _rgb_unilateral_step(pads, [.14, .00]) is None
+
+
+def test_r43_micro_lift_requires_clear_measured_pads_force_gap_and_visible_displacement():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_micro_lift_gate
+
+    def pads(gap, z):
+        return {'thumb': np.array([gap/2, 0., z]), 'index': np.array([-gap/2, 0., z])}
+    assert _rgb_micro_lift_gate(pads(.004, .326), .30, 8, [None, None], [None, None]) == 'empty_pad_gap'
+    assert _rgb_micro_lift_gate(pads(.010, .316), .30, 8, [.305, None], [.321, None]) == 'pads_not_clear'
+    assert _rgb_micro_lift_gate(pads(.010, .326), .30, 7, [.305, None], [.321, None]) == 'bilateral_load_not_sustained'
+    assert _rgb_micro_lift_gate(pads(.010, .326), .30, 8, [.305, None], [.310, None]) == 'visible_wire_did_not_rise'
+    assert _rgb_micro_lift_gate(pads(.010, .326), .30, 8, [None, None], [None, None]) == 'visual_uncertain'
+    assert _rgb_micro_lift_gate(pads(.010, .326), .30, 8, [.305, None], [.321, None]) == 'verified'
+
+
+def test_r44_pickup_carry_preserves_verified_joint_target_and_has_bounded_relief():
+    import numpy as np
+    from dh116.rl.routing import _rgb_verified_carry_q
+
+    verified = np.array([.415, .035, .788, .026, .026, .026])
+    seated = _rgb_verified_carry_q(verified, verified, [4.23, 3.68], .07)
+    np.testing.assert_allclose(seated, verified)
+    moving = _rgb_verified_carry_q(verified, verified, [2.2, 2.4], .5)
+    np.testing.assert_allclose(moving, verified)
+    high = verified.copy()
+    for _ in range(90):
+        high = _rgb_verified_carry_q(high, verified, [8., 8.], .8)
+    assert .785 <= high[2] < verified[2]
+    assert 0 < high[1] < verified[1]

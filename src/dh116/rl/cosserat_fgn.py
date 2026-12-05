@@ -9,6 +9,8 @@ scoring. Native segment sweeps and hand guards own action admission.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import numpy as np
+
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -943,3 +945,72 @@ class CosseratFGNLoss(nn.Module):
                 terms['h1_tip'] = tip_loss
                 total = total + .30 * tip_loss
         return {'total': total, **terms}
+
+
+def estimate_suspended_ei(span_m, sag_m, gravity_load_n, *, forecast_residual=None):
+    """Lock a scalar EI from one-sided suspended load and optical deflection.
+
+    For a uniform gravity load, total distal load F and distal deflection
+    delta give EI = F L³ / (8 delta). The residual callback may add independent
+    observations from a frozen differentiable dynamics model.
+    """
+    length, sag, force = np.broadcast_arrays(np.asarray(span_m, dtype=float), np.asarray(sag_m, dtype=float),
+                                              np.asarray(gravity_load_n, dtype=float))
+    valid = (np.isfinite(length+sag+force) & (length >= .060) & (length <= .32)
+             & (sag >= .001) & (sag <= .5*length) & (force >= .025) & (force <= 3.))
+    if valid.sum() < 8:
+        return None
+    coefficients = force[valid]*length[valid]**3/8.
+    observed = sag[valid]
+    root = float(np.median(coefficients/observed))
+    if not .0006 <= root <= .10:
+        return None
+    theta = float(np.log(root))
+    for _ in range(3):
+        prediction = coefficients*np.exp(-theta)
+        residual = prediction-observed
+        jacobian = -prediction
+        if forecast_residual is not None:
+            dyn_resid, dyn_jac = forecast_residual(theta)
+            residual = np.r_[residual, np.asarray(dyn_resid).ravel()]
+            jacobian = np.r_[jacobian, np.asarray(dyn_jac).ravel()]
+        weights = np.minimum(1., .004/np.maximum(abs(residual), 1.e-9))
+        update = (weights*jacobian)@residual / max((weights*jacobian)@jacobian, 1.e-10)
+        theta -= float(np.clip(update, -.25, .25))
+        theta = float(np.clip(theta, np.log(.0006), np.log(.10)))
+    return float(np.exp(theta))
+
+
+def refine_suspended_ei_fgn(model, history, initial_ei, density, gravity, radius, material_s, device):
+    """Three scalar updates against held-out optical nodes with frozen FGN weights."""
+    usable = [row for row in history if row[3].observed_mask.sum() >= 4]
+    if len(usable) < 8:
+        return initial_ei
+    dtype = torch.float32
+    to_tensor = lambda value: torch.as_tensor(np.asarray(value), dtype=dtype, device=device)
+    base = {name: to_tensor([row[2][name] for row in usable]) for name in usable[0][2]}
+    base.update(nodes_xyz=to_tensor([row[0].nodes_m for row in usable]),
+                nodes_vel=to_tensor([row[0].velocities_m_s for row in usable]),
+                rest_material_s=to_tensor(material_s)[None].expand(len(usable), -1),
+                anchor_s=torch.full((len(usable),), -1., device=device),
+                anchor_xyz=torch.zeros(len(usable), 3, device=device))
+    base.setdefault('contact_normal', torch.zeros((len(usable), 2, 6, 3), dtype=dtype, device=device))
+    commands = to_tensor([row[1] for row in usable])[:, None]
+    observations = to_tensor([row[3].nodes_m for row in usable])
+    mask = to_tensor([row[3].observed_mask for row in usable])
+    base_theta = float(np.log(initial_ei))
+    theta = torch.tensor(base_theta, device=device)
+    with torch.enable_grad():
+        for _ in range(3):
+            theta = theta.detach().requires_grad_(True)
+            ei = theta.exp()
+            material = torch.stack((theta.new_tensor(radius), (ei/(density*gravity)).pow(1/3), ei,
+                                    theta.new_zeros(()), theta.new_tensor(density)))
+            result = model(dict(base, material=material[None].expand(len(usable), -1)), commands)
+            predicted = result['positions'][:, :, 0].mean(dim=1)
+            residual = F.smooth_l1_loss(predicted, observations, beta=.010, reduction='none').sum(dim=-1)
+            objective = (residual*mask).sum()/mask.sum() + 2.e-4*(theta-base_theta)**2
+            (gradient,) = torch.autograd.grad(objective, theta)
+            theta = (theta-180.*gradient).clamp(base_theta-.35, base_theta+.35)
+    estimate = float(theta.detach().exp().cpu())
+    return estimate if np.isfinite(estimate) else initial_ei

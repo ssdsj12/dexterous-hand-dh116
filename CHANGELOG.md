@@ -1,5 +1,13 @@
 # Changelog
 
+## R44 full-raster fixture depth and tactile wire fusion
+
+- Stop the remaining R43 experiments. Preserve wide aperture tactile capture and its 25 mm verification lift. Carry the verified pinch target through the transition.
+- Calibrate native 1280×720 disparities on the frozen R34 split. Use dense board and cylinder fitting at startup and sparse native-depth refinement during manipulation.
+- Add the robust tridiagonal wire solve with tactile FK constraints and camera-ray bias correction. Require suspension-based EI qualification before fixture manipulation with the depth branch.
+- Record 10/10 initial fixture candidates and 0/10 cases within both error bounds. Archive origin, source hashes and native camera exits.
+- Record pickup qualification 0/10 / 0/10 / 0/10, airborne autonomous practical completion 0/6 / 0/6, and tabletop autonomous practical completion 0/4 / 0/4. Report GPU contention with timing and verify 591 CPU and CUDA tests.
+
 ## R42 staged native RGB qualification
 
 - Restore the archived V8.1 deployment default and keep low tabletop capture local to two-peg/two-bore relay.

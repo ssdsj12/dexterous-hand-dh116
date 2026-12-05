@@ -18114,5 +18114,190 @@
       "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-02/run/process_exit.json": -11,
       "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-03/run/process_exit.json": -11
     }
+  },
+  "routing_r44_depth_banded_ei": {
+    "experimental": true,
+    "delivery": {
+      "path": "runs/routing-p5-learning/agy-r44/result.json",
+      "sha256": "031bc13aa3b11934e3065b9e950610bd5b170d564f933a3e007ce98bebccc5fb"
+    },
+    "depth_weights": {
+      "path": "runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt",
+      "sha256": "1f37b8e55b0dceec7e814c039536c1736d90b13160bb2722f19946f7228c6a22"
+    },
+    "depth_training": {
+      "path": "runs/routing-p5-learning/agy-r44/depth-model/training.json",
+      "sha256": "5867bd23dadfa4b791199df3aad91ff65f2b31479eb73b4cd947b80f58ce97b5"
+    },
+    "data_split_audit": {
+      "path": "runs/routing-p5-learning/agy-r44/frozen-state-overlap-audit.json",
+      "sha256": "5c0623ee77601960fde454e9f228e27364414a78afde0324842ee29d0dadecda"
+    },
+    "r43_cancellation": {
+      "path": "runs/routing-p5-learning/agy-r44/r43-stop.json",
+      "sha256": "4e048a65e5e6accbb74ea69b14adc45110ad250896502602269b8934e7b4436f"
+    },
+    "offline_benchmark": {
+      "path": "runs/routing-p5-learning/agy-r44/offline-result.json",
+      "sha256": "c87add67a201258d49eae98e1825787bdd2f9344fce83d1e76395826ec58d2a7"
+    },
+    "offline_frames": 859,
+    "initial_fixture_scan": {
+      "candidate_locks": 10,
+      "qualified": 0,
+      "trials": 10
+    },
+    "final_compact_scan": {
+      "ready": 0,
+      "trials": 2,
+      "preclose": {
+        "path": "runs/routing-p5-learning/agy-r44/step2-final/compact/run/native/preclose_stereo_acquisition.json",
+        "sha256": "e4cf6102c1b82dec363641b729034e822cc1975c1b27b1af8d4c62bd700643e8"
+      }
+    },
+    "qualification": {
+      "stage_b": {
+        "orange": {
+          "trials": 10,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "tabletop_right_pinch_lost_during_power_entry": 9,
+            "bilateral_load_not_sustained": 1
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        },
+        "black": {
+          "trials": 10,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "tabletop_right_pinch_lost_during_power_entry": 9,
+            "bilateral_load_not_sustained": 1
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        },
+        "compact": {
+          "trials": 10,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "tabletop_right_pinch_lost_during_power_entry": 10
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        }
+      },
+      "stage_c": {
+        "airborne-orange": {
+          "trials": 6,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "routing_ei_unobservable": 6
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        },
+        "airborne-black": {
+          "trials": 6,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "routing_ei_unobservable": 6
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        }
+      },
+      "stage_d": {
+        "orange": {
+          "trials": 4,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "pickup_lost_after_micro_lift": 3,
+            "bilateral_load_not_sustained": 1
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        },
+        "black": {
+          "trials": 4,
+          "passed": 0,
+          "strict": 0,
+          "failures": {
+            "tabletop_right_pinch_lost_during_power_entry": 4
+          },
+          "tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0
+        }
+      }
+    },
+    "online_ei": {
+      "ei-native/ei-soft": {
+        "trials": 2,
+        "locked": 0,
+        "preclose": {
+          "path": "runs/routing-p5-learning/agy-r44/ei-native/ei-soft/run/native/preclose_stereo_acquisition.json",
+          "sha256": "27e93bce9f021feef4fa8b5e520bb68d23b92e5c90a3a4b05ff2f829f926dede"
+        }
+      },
+      "ei-native/ei-standard": {
+        "trials": 2,
+        "locked": 0,
+        "preclose": {
+          "path": "runs/routing-p5-learning/agy-r44/ei-native/ei-standard/run/native/preclose_stereo_acquisition.json",
+          "sha256": "b4a8a5c60b568874a6397c4d1114dc31033d5f20208e03a0cd049411f214d44f"
+        }
+      },
+      "ei-recheck/ei-soft": {
+        "trials": 2,
+        "locked": 0,
+        "preclose": {
+          "path": "runs/routing-p5-learning/agy-r44/ei-recheck/ei-soft/run/native/preclose_stereo_acquisition.json",
+          "sha256": "654e2dd27218c1dc9746a572b09f7c250ed5037ff0dd891c397e8b9fd2cc4b33"
+        }
+      },
+      "ei-recheck/ei-standard": {
+        "trials": 2,
+        "locked": 0,
+        "preclose": {
+          "path": "runs/routing-p5-learning/agy-r44/ei-recheck/ei-standard/run/native/preclose_stereo_acquisition.json",
+          "sha256": "673f722ba181c18934b8e895ed86633a7d1c84da5ade842d2bdd4543a07d70aa"
+        }
+      }
+    },
+    "cuda_and_cpu": {
+      "returncode": 0,
+      "passed": 591,
+      "physical_gpu": 0,
+      "log_sha256": "92fe185ab9577518facc6d720428765b83cc19efd6f8b4597368dcc4c73229dc"
+    },
+    "cuda_and_cpu_evidence": {
+      "path": "runs/routing-p5-learning/agy-r44/pytest-release-exit.json",
+      "sha256": "df2e30713fea5f3fe4baa15921e121bae5d53f6770e4cf7a379a0f555b7b76b0"
+    },
+    "physical_gpu": 0,
+    "camera_exit_counts": {
+      "-11": 24,
+      "-9": 1
+    }
   }
 }

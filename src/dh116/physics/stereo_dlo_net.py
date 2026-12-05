@@ -691,3 +691,126 @@ def stereo_dlo_loss(prediction, targets):
         error = F.smooth_l1_loss(prediction['disparity'], truth, reduction='none', beta=1.)
         loss = loss + .20 * (support * error).sum() / support.sum().clamp_min(1.)
     return loss
+
+
+class RoutingStereoDepthHead(nn.Module):
+    """Calibrate full-resolution hardware-style stereo matching in a native disparity band."""
+
+    schema = 'dh116-routing-stereo-depth-v1'
+    min_disparity = 64
+    max_disparity = 160
+
+    def __init__(self):
+        super().__init__()
+        self.refiner = nn.Sequential(nn.Linear(6, 16), nn.SiLU(), nn.Linear(16, 16), nn.SiLU(), nn.Linear(16, 2))
+        nn.init.zeros_(self.refiner[-1].weight)
+        nn.init.zeros_(self.refiner[-1].bias)
+
+    def forward(self, features):
+        prediction = self.refiner(features)
+        return prediction[..., 0].tanh()*4., prediction[..., 1]
+
+    @staticmethod
+    def _gray(pair):
+        import cv2
+        import numpy as np
+
+        array = np.asarray(pair)
+        if array.ndim != 4 or array.shape[0] != 2:
+            raise ValueError('depth requires the calibrated left/right RGB pair')
+        if array.shape[1] == 3:
+            array = array.transpose(0, 2, 3, 1)
+        if array.shape[-1] != 3 or array.dtype != np.uint8:
+            raise ValueError('depth requires native uint8 RGB')
+        return tuple(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) for image in array)
+
+    @classmethod
+    def matching_features(cls, pair):
+        """Generate native-raster matches without moving or resizing the inputs."""
+        import cv2
+        import numpy as np
+
+        left, right = cls._gray(pair)
+        matcher = cv2.StereoSGBM_create(
+            minDisparity=cls.min_disparity, numDisparities=112, blockSize=5, P1=160, P2=700,
+            disp12MaxDiff=1, uniquenessRatio=9, preFilterCap=31, speckleWindowSize=24, speckleRange=2,
+            mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY,
+        )
+        disparity = matcher.compute(left, right).astype(np.float32)/16.
+        valid = (disparity >= cls.min_disparity) & (disparity <= cls.max_disparity)
+        yy, xx = np.nonzero(valid)
+        features = cls._features(left, right, xx, yy, disparity[yy, xx])
+        return left.shape, yy, xx, disparity[yy, xx], features
+
+    @staticmethod
+    def _features(left, right, x, y, disparity):
+        import numpy as np
+
+        h, w = left.shape
+        ry = y.astype(np.intp).clip(0, h-1)
+        lx = x.astype(np.intp).clip(1, w-2)
+        rx = np.rint(x-disparity).astype(np.intp).clip(1, w-2)
+        base = left[ry, lx].astype(np.float32)
+        difference = base-right[ry, rx].astype(np.float32)
+        left_edge = left[ry, lx+1].astype(np.float32)-left[ry, lx-1]
+        right_edge = right[ry, rx+1].astype(np.float32)-right[ry, rx-1]
+        return np.column_stack(((disparity-112.)/48., base/255., difference/255.,
+                                left_edge/255., right_edge/255., ry/h)).astype(np.float32)
+
+    @torch.inference_mode()
+    def refine(self, features, disparity):
+        import numpy as np
+
+        if not len(disparity):
+            return np.empty(0, np.float32), np.empty(0, np.float32)
+        device = next(self.parameters()).device
+        delta, quality = self(torch.from_numpy(features).to(device))
+        delta, quality = torch.stack((delta, quality.sigmoid())).cpu().numpy()
+        return np.clip(disparity+delta, self.min_disparity, self.max_disparity), quality
+
+    def dense(self, pair):
+        import numpy as np
+
+        shape, y, x, disparity, features = self.matching_features(pair)
+        refined, quality = self.refine(features, disparity)
+        output = np.full(shape, np.nan, np.float32)
+        output[y, x] = np.where(quality >= .35, refined, np.nan)
+        return output
+
+    def sparse(self, pair, pixels, prior_disparity):
+        """Match only measured wire neighborhoods, preserving their native sampling."""
+        import cv2
+        import numpy as np
+
+        left, right = self._gray(pair)
+        uv = np.array(pixels, dtype=np.float32, copy=True)
+        if not len(uv):
+            return np.empty(0, np.float32), np.empty(0, np.float32)
+        uv -= .5
+        prior = np.asarray(prior_disparity, dtype=np.float32).clip(self.min_disparity+9, self.max_disparity-9)
+        candidates = prior[:, None] + np.arange(-9, 10, dtype=np.float32)
+        py, px = np.mgrid[-2:3, -2:3].astype(np.float32).reshape(2, -1)
+        def patches(image, samples):
+            x = (samples[..., None]+px).reshape(-1, len(px))
+            y = np.broadcast_to(uv[:, 1, None, None]+py, (*samples.shape, len(py))).reshape(x.shape)
+            return cv2.remap(image, x, y.astype(np.float32), cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REPLICATE).reshape(*samples.shape, len(px)).astype(np.float32)
+        reference = patches(left, uv[:, 0:1])
+        matches = patches(right, uv[:, 0:1]-candidates)
+        reference -= reference.mean(axis=-1, keepdims=True)
+        matches -= matches.mean(axis=-1, keepdims=True)
+        scale = np.linalg.norm(reference, axis=-1)*np.linalg.norm(matches, axis=-1)
+        correlation = (reference*matches).sum(axis=-1)/np.maximum(scale, 10.)
+        score = correlation - .0015*((candidates-prior[:, None])**2)
+        winner = score.argmax(axis=1)
+        batch = np.arange(len(uv))
+        best = score[batch, winner]
+        previous = score[batch, (winner-1).clip(0)]
+        following = score[batch, (winner+1).clip(max=18)]
+        subpixel = (following-previous)/(2.*np.maximum(2.*best-previous-following, .001))
+        subpixel[(winner==0)|(winner==18)] = 0.
+        disparity = candidates[batch, winner]+subpixel.clip(-.5, .5)
+        features = self._features(left, right, uv[:, 0], uv[:, 1], disparity)
+        refined, quality = self.refine(features, disparity.astype(np.float32))
+        quality *= np.where((best >= .55) & (np.linalg.norm(reference[:, 0], axis=-1) >= 9.), best.clip(0., 1.), 0.)
+        return refined, quality

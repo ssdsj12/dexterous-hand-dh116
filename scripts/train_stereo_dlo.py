@@ -2278,9 +2278,106 @@ def benchmark(args):
     _write_forward_latency(args, torch, record, holdout_scope, inventory)
 
 
+
+def _depth_training_samples(item):
+    import cv2
+    from dh116.physics.stereo_dlo_net import RoutingStereoDepthHead
+
+    path, seed = item
+    cv2.setNumThreads(1)
+    with np.load(path) as data:
+        images = data['rgb']
+        depth = data['depth_m'][0]
+        focal_baseline = float(data['K'][0, 0, 0])*.16
+    _, y, x, disparity, features = RoutingStereoDepthHead.matching_features(images)
+    truth = focal_baseline/depth[y, x].clip(1.e-5)
+    valid = np.isfinite(truth) & (truth >= 64.) & (truth <= 160.)
+    ids = np.flatnonzero(valid)
+    rng = np.random.default_rng(seed)
+    ids = rng.choice(ids, size=min(len(ids), 512), replace=False)
+    return features[ids], (truth[ids]-disparity[ids]).astype(np.float32)
+
+
+def fit_routing_depth(args):
+    """Fit the full-resolution disparity calibrator on the frozen R34 split."""
+    from concurrent.futures import ProcessPoolExecutor
+    import hashlib
+    import multiprocessing
+    import time
+    import torch
+    from torch.nn import functional as F
+    from dh116.physics.stereo_dlo_net import RoutingStereoDepthHead
+
+    if args.native_root is None:
+        raise ValueError('depth-fit requires the archived R34 native root')
+    branches = {'train': [], 'val': [], 'test': []}
+    binding = {}
+    for p in sorted(args.native_root.glob('*/native/stereo_dataset/manifest.json')):
+        manifest = json.loads(p.read_text())
+        if p.parts[-4].startswith('probe-'):
+            continue
+        archives = sorted(p.parent.glob('view_*.npz'))
+        if len(archives) != manifest['frames'] or manifest['split'] not in branches:
+            raise ValueError('native depth archive differs from its capture manifest')
+        branches[manifest['split']].extend(archives)
+        binding[p.parts[-4]] = hashlib.sha256(p.read_bytes()).hexdigest()
+    if [len(branches[key]) for key in ('train', 'val','test')] != [2041, 560, 859]:
+        raise ValueError('depth calibration requires the frozen, disjoint R34 frame split')
+    started = time.perf_counter()
+    extracted = {}
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=multiprocessing.get_context('spawn')) as pool:
+        for part in ('train','val'):
+            records = list(pool.map(_depth_training_samples,
+                                   ((path, args.seed+i) for i,path in enumerate(branches[part])), chunksize=5))
+            x = np.concatenate([a for a,b in records])
+            y = np.concatenate([b for a,b in records])
+            extracted[part] = (x,y)
+            print(f'{part}: {len(records)} complete frames, {len(x)} supervised pixels',flush=True)
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed)
+    model = RoutingStereoDepthHead().to(device)
+    tx,ty = [torch.from_numpy(a).to(device) for a in extracted['train']]
+    vx,vy = [torch.from_numpy(a).to(device) for a in extracted['val']]
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    lr = torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=args.epochs)
+    best = np.inf
+    history = []
+    for epoch in range(args.epochs):
+        model.train()
+        for ids in torch.randperm(len(tx),device=device).split(max(4096,args.batch)):
+            delta, quality = model(tx[ids])
+            raw = ty[ids]
+            inlier = raw.abs() <= 8.
+            error = F.smooth_l1_loss(delta, raw.clamp(-4.,4.), reduction='none')
+            loss = (error*inlier).sum()/inlier.sum().clamp_min(1) + .4*F.binary_cross_entropy_with_logits(
+                quality, (raw.abs() <= 2.).float())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        lr.step()
+        model.eval()
+        with torch.inference_mode():
+            delta, quality = model(vx)
+            valid = (vy.abs() <= 8.)
+            score = float((delta[valid]-vy[valid]).abs().mean())
+            record = dict(epoch=epoch+1, validation_mae_px=score, raw_validation_mae_px=float(vy[valid].abs().mean()),
+                          retained_fraction=float((quality.sigmoid() >= .35).float().mean()))
+        history.append(record)
+        print(record,flush=True)
+        if score < best:
+            best = score
+            torch.save(dict(schema=model.schema, state_dict=model.state_dict(), selection=record,
+                            split_counts={k:len(v) for k,v in branches.items()}, source_manifest_sha256=binding),
+                       args.output/'routing_depth.pt')
+    (args.output/'training.json').write_text(json.dumps(
+        dict(history=history,split_counts={k:len(v) for k,v in branches.items()},wall_s=time.perf_counter()-started,
+             checkpoint_sha256=hashlib.sha256((args.output/'routing_depth.pt').read_bytes()).hexdigest()),indent=2)+'\n')
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('generate', 'import-native', 'fit', 'evaluate', 'benchmark'))
+    parser.add_argument('command', choices=('generate', 'import-native', 'fit', 'evaluate', 'benchmark', 'depth-fit'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--native-root', type=Path)
     parser.add_argument('--native-size', type=_native_size, default=(NATIVE_WIDTH, NATIVE_HEIGHT))
@@ -2349,7 +2446,7 @@ def main():
     if args.keep_validation_candidates and args.command != 'fit':
         parser.error('--keep-validation-candidates applies only to fit')
     args.output.mkdir(parents=True, exist_ok=True)
-    {'generate': generate, 'import-native': import_native, 'fit': fit, 'evaluate': evaluate, 'benchmark': benchmark}[args.command](args)
+    {'generate': generate, 'import-native': import_native, 'fit': fit, 'evaluate': evaluate, 'benchmark': benchmark, 'depth-fit': fit_routing_depth}[args.command](args)
 
 
 if __name__ == '__main__':

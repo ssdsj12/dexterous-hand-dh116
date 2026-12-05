@@ -2548,3 +2548,144 @@ def test_r42_rgb_expert_cannot_use_the_physics_reference_as_control_input():
     lane.rgb_control = True
     with pytest.raises(ValueError, match='independent optical wire'):
         lane.step(0., np.zeros((81, 3)), {}, {})
+
+
+def test_r43_fixture_scan_can_lock_peg_center_when_endpoint_consensus_fails():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingFixtureScan, RoutingPegEstimate, RoutingStereoEstimate
+
+    scan = RoutingFixtureScan(())
+    for jitter in [-.018, .017, -.019, .019]:
+        ends = np.array([[.28+jitter, .18, .56], [.56-jitter, .18, .56]])
+        peg = RoutingPegEstimate(ends, np.array([1., 0., 0.]), True, confidence=.60,
+                                 epipolar_error_px=2., stereo_support=.20)
+        scan.observe(RoutingStereoEstimate(None, (), 'r43-calibration', peg))
+    locked = scan.seal().peg
+    assert locked is not None
+    np.testing.assert_allclose(locked.center_m, [.42, .18, .56])
+    np.testing.assert_allclose(locked.axis_xyz, [1., 0., 0.])
+    assert locked.temporal_samples == 4
+
+
+def test_r43_tip_reacquires_after_three_fresh_consistent_unoccluded_frames():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingControlWire
+
+    y = np.linspace(-.5, .5, 81)
+    nodes = np.column_stack((np.full_like(y, .50), y, np.full_like(y, .52)))
+    wire = _belief_wire(nodes, nodes[-1])
+    tracker = RoutingControlWire(1., 81)
+    base = tracker.update(wire, tick=0, grasps={}, tip_guard=True)
+    grip = {'right': base.nodes_m[-12]}
+    tracker.update(wire, tick=1, grasps=grip, tip_guard=True)
+    shifted = replace(wire, tip_m=base.tip_m + [0., 0., .046])
+    hand = np.array([[shifted.tip_m - .008, shifted.tip_m + .008]])
+    for tick in range(2, 5):
+        state = tracker.update(shifted, tick=tick, grasps=grip, tip_guard=True, hand_bounds=hand)
+        assert not state.tip_accepted
+    for tick in range(5, 9):
+        fresh = None if tick == 6 else shifted
+        state = tracker.update(fresh, tick=tick, grasps=grip, tip_guard=True)
+        assert state.tip_accepted == (tick == 8)
+    assert tracker.tip_gate == 'tip_reacquired'
+    correction = np.linalg.norm(state.tip_m - base.tip_m)
+    assert .004 < correction < .035
+
+
+def test_r44_banded_wire_solves_ray_bias_with_fk_anchors_and_accepts_large_innovation():
+    import numpy as np
+    from dh116.physics.routing_perception import solve_routing_wire_banded
+
+    path = np.column_stack((np.zeros(81), np.linspace(0, 1., 81), np.full(81, .40)))
+    rays = np.broadcast_to([0., 0., 1.], path.shape)
+    measured = path + [0., 0., .060]
+    measured[30:33] += [.15, 0., .15]
+    prior = path + [0., 0., .045]
+    fit, bias = solve_routing_wire_banded(
+        prior, measured, np.ones(81), rays, {13: path[13], 65: path[65]}, .0125,
+    )
+    np.testing.assert_allclose(fit[[13, 65]], path[[13, 65]], atol=1.e-9)
+    assert .038 < bias < .080
+    assert abs(fit[-1, 2] - path[-1, 2]) < .024
+    assert np.max(np.abs(fit[30:33, 0])) < .045
+
+
+def test_r44_dense_fixture_geometry_identifies_two_cylinders_from_xyz_returns():
+    import numpy as np
+    from dh116.physics.routing_perception import fit_routing_fixture_cloud
+
+    rg = np.random.default_rng(44)
+    board = np.column_stack((np.full(2200, .26), rg.uniform(-.42, .42, 2200),
+                             rg.uniform(.32, .85, 2200)))
+    table = np.column_stack((rg.uniform(.26, .85, 1800), rg.uniform(-.42, .42, 1800),
+                             np.full(1800, .30)))
+    phi = rg.uniform(-1.15, 1.15, (2, 410))
+    x = rg.uniform(.267, .56, (2, 410))
+    ys = [-.13, .15]
+    pegs = [np.column_stack((x[i], y+.018*np.sin(phi[i]), .60+.018*np.cos(phi[i])))
+            for i,y in enumerate(ys)]
+    points = np.concatenate([board, table, *pegs])
+    points += rg.normal(0., .0007, points.shape)
+    estimates = fit_routing_fixture_cloud(points)
+    assert len(estimates) == 2
+    assert fit_routing_fixture_cloud(points, max_peg_length_m=.140) == ()
+    np.testing.assert_allclose([p.center_m[1:] for p in estimates],
+                               [[-.13, .60], [.15, .60]], atol=.007)
+
+
+def test_r44_ei_estimator_uses_only_geometric_sag_and_measured_force():
+    from dh116.rl.cosserat_fgn import estimate_suspended_ei
+    import numpy as np
+
+    span = np.linspace(.10, .17, 12)
+    load = np.full_like(span, .12)
+    for expected in (.005, .009):
+        sag = load * span**3 / (8.*expected)
+        estimate = estimate_suspended_ei(span, sag, load)
+        assert abs(estimate - expected) < 1.e-6
+    assert estimate_suspended_ei(span[:3], sag[:3], load[:3]) is None
+
+
+def test_r44_distal_arc_requires_observed_support_beyond_the_fk_pad():
+    from dataclasses import replace
+
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    y = np.linspace(-.2, .12, 65)
+    path = np.column_stack((np.full_like(y, .48), y, .5-.008*(y/.12)**2))
+    tip = path[-1]
+    pad = np.array([.48, 0., .50])
+    observed = _belief_wire(path, tip)
+    measured = BandedRoutingWire._observed_distal_span(observed, pad)
+    assert .120 <= measured < .125
+    hidden = _belief_wire(path[y < .001], tip)
+    assert BandedRoutingWire._observed_distal_span(hidden, pad) is None
+    assert BandedRoutingWire._observed_distal_span(replace(observed, tip_source='predicted'), pad) is None
+
+
+
+def test_r44_frozen_dynamics_refines_ei_without_an_unmeasured_contact_normal():
+    import numpy as np
+
+    from dh116.physics.routing_perception import CosseratBeliefPredictor, RoutingWireBelief
+    from dh116.rl.cosserat_fgn import CosseratFGN, refine_suspended_ei_fgn
+
+    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval()
+    s = np.linspace(0., 1., 81)
+    predictor = CosseratBeliefPredictor(model, s)
+    position = np.column_stack((np.full_like(s, .52), s-.50, .58-.020*(s-.55)**2))
+    visible = np.ones(81, dtype=bool)
+    belief = RoutingWireBelief(0, position, np.zeros_like(position), np.full(81,.01), visible, True, 0)
+    sensors = {key: np.zeros(shape) for key, shape in predictor._required.items() if key != 'material'}
+    sensors['wrist_rot'][:, 0] = 1.
+    sensors['pad_poses'][:, :, 3] = 1.
+    sensors['wrist_pos'][:] = [.54, .12, .59]
+    history = [(belief, np.zeros(24), sensors, belief)] * 8
+    estimate = refine_suspended_ei_fgn(model, history, .009, .080, 9.81, .005, s, 'cpu')
+    assert .006 < estimate < .013
+    assert all(parameter.grad is None for parameter in model.parameters())

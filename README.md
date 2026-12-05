@@ -5,7 +5,7 @@
 当前验证覆盖一柱一孔长板 `one_peg_one_bore` 和紧致短板 `one_peg_one_bore_compact`。
 
 R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专家回退为 **0**。
-几何状态控制提供已认证基线。原生 RGB 闭环默认使用 V8.1，按夹具扫描、桌面抓线和空中穿孔分阶段验收。
+几何状态控制提供已认证基线。原生 RGB 闭环默认使用 V8.1，另可启用 R44 全分辨率深度、触觉约束的带状融合与悬空刚度识别。
 训练使用示教和在线重标数据，运行时使用冻结检查点。
 
 ## 目录
@@ -78,36 +78,22 @@ R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的�
 
 ### 3. 无标记低对比双目 3D 感知
 
-V8.1 采用原生 **1280×720、16 cm** 平行校正与粗到精极线融合。下表保留 V8.2 候选的离线对照。
-多实例 2D NMS 可按类别保留多个双目峰值。在线开局扫描采集 12 对双目帧并稳健锁定夹具中心，孔轴沿用安装方向先验。
-见[相机配置](configs/cameras/routing_wide_stereo.json)。
+### R44 全分辨率深度与触觉融合
 
-| 原生留出域 | 中心线 MAE（mm） | 中心线 ≤10 mm | 线尖 MAE（mm） | 柱心 / 孔心 MAE（mm） | 四目标联合检出 | RGB→3D P95（ms） |
-|---|---:|---:|---:|---:|---:|---:|
-| 橙线 | 6.29 | 212/215 | 11.59 | 43.19 / 1.35 | 100/215 | 18.93 |
-| 黑线深灰桌 | 9.66 | 145/215 | 24.19 | 13.06 / 0.64 | 174/215 | 20.18 |
-| 未见杂乱背景 | 12.85 | 56/202 | 11.95 | — / 1.92 | 0/202 | 20.24 |
-| 无标记紧致短板 | 12.99 | 110/227 | 56.08 | 25.86 / 9.28 | 28/227 | 18.27 |
+固定夹具从全幅视差点云拟合。在线深度只在可见线缆附近计算，81 节点带状求解结合 Huber 视觉残差、触觉与正运动学锚点、弧长与弯曲先验。EI 通过悬空段光学挠度与腕部测力估计，达到资格后才驱动 Cosserat-FGN。
 
-沿用 R34 的 2041 对训练帧、560 对验证帧与 859 对独立留出帧。V8.2 联合检出 **302/859**，V8.1 同次复测为 **525/859**。
-R41 台账列出五种方法。V8.2 的检出率与时延仍未达标，离线时延在共用 GPU 0 上测得。
-原始采集记录保留相机关闭返回码 `-11`。R41 复用归档数据。
-
-**物理视觉因果回放。** 冻结的 Cosserat-FGN v2 按真实 60 Hz 动作递推 81 节点，采用当前双目更新可见段并门控异常线尖。
-线缆真值与深度遮挡标签只用于离线评分。留出集 421 帧具备执行遥测，使用左掌、右拇指和右食指三个实测触觉通道。
-
-| 留出域 | 完整后验 / 有遥测帧 | 可见 / 不可见 / 全线 MAE（mm） | 同帧视觉 → 融合线尖 MAE（mm） | 补全线长（m） | 末步预测与更新 P95（ms） |
+| R34 原生留出域 | 中心线 MAE V8.1 → R44（mm） | 线尖 MAE V8.1 → R44（mm） | R44 柱心 / 孔心 MAE（mm） | R44 联合检出 | R44 RGB→3D P95（ms） |
 |---|---:|---:|---:|---:|---:|
-| 橙线 | 107/107 | 187.71 / 195.05 / 188.60 | 10.51 → 195.13 | 1.03 | 13.05 |
-| 黑线深灰桌 | 107/107 | 212.71 / 235.82 / 215.89 | 18.85 → 248.35 | 1.04 | 14.22 |
-| 未见杂乱背景 | 93/93 | 96.25 / 131.76 / 101.24 | 12.07 → 120.18 | 1.02 | 13.18 |
-| 无标记紧致短板 | 114/114 | 109.22 / 136.77 / 113.08 | 53.82 → 138.68 | 1.02 | 13.53 |
+| 黑线深灰桌 | 10.16 → 49.79 | 20.38 → 95.98 | 23.14 / 15.59 | 173/215 | 24.82 |
+| 紧致短板 | 11.97 → 59.74 | 58.88 → 132.44 | — / 48.28 | 0/227 | 24.87 |
+| 橙线 | 7.77 → 36.06 | 12.11 → 118.90 | 27.69 / 10.50 | 175/215 | 21.09 |
+| 未见杂乱背景 | 13.68 → 36.65 | 15.22 → 103.52 | 36.91 / 8.11 | 162/202 | 20.30 |
 
-回放显示，稀疏图像间隔与不完整触觉下，物理先验仍会偏离实际材料站位。融合线尖误差高于纯视觉，完整视觉与滤波串行运行也超过 60 Hz 预算。
+离线测量在共享 GPU 0 上完成，包含稀疏深度与带状解算，开局稠密扫描另计。归档帧缺少同步的完整触觉输入。
 
-**R42 原生 RGB 硬验收。** 开局完整锁定 4/10 路。桌面抓线起抬交接（橙线 / 黑线 / 短板）为 **0/20 / 1/20 / 0/20**，空中实用自主（橙线 / 黑线）为 **0/8 / 0/8**。
-每 3 个 60 Hz 仿真控制窗取一次原生 RGB，记录各窗来源。可通过 `--stereo-qualification fixture_scan` 或 `pickup` 只运行对应资格阶段。
-几何基线的紧致短板软线为 1/4，低于 3/4 门槛。端到端桌面试验仍关闭。空中两域扩散接管为 0 窗，送线阶段的线尖 MAE 分别为 65.79 与 216.45 mm。
+**R44 原生 RGB 资格。** 开局输出候选 10/10 路，达到柱心 ≤6 mm、孔心 ≤3 mm 的试次为 0/10。独立悬空探针锁定 EI 0/8 次。
+桌面抓线交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中自主实用通过（橙线 / 黑线）为 **0/6 / 0/6**，端到端桌面自主实用通过为 **0/4 / 0/4**。GPU 占用、相机退出码及逐路原因见 R44 回执。
+紧致短板按已知夹具长度范围排除与板面无关的长结构。最终两路短板补测在柱心不可用时停止，保留 V8.1 作为默认路径。
 
 ### 未见线材、随机板型与多夹具
 
@@ -188,7 +174,7 @@ bash scripts/python.sh -B -m pytest -q tests
 | [`scripts/train_cosserat_fgn.py`](scripts/train_cosserat_fgn.py) | 世界模型训练和预测评测 |
 | [`scripts/train_routing_skills.py`](scripts/train_routing_skills.py) | 训练局部动作与扩散策略 |
 | [`scripts/evaluate_routing.py`](scripts/evaluate_routing.py) | 按计划运行配对评测并汇总回执 |
-| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入原生双目帧、训练或评估 V8.2，并支持 V8.1 历史因果回放 |
+| [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入、训练和评估双目模型，使用 `depth-fit` 校准 R44 原生视差 |
 
 ### 复跑原生长板和短板
 
@@ -217,11 +203,11 @@ guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
 ```
 
 原生结果见各目录的 `routing_receipt.json`。R31 配对矩阵保存了五个工况的种子、材料、扰动、检查点和逐单元回执。
-原生 RGB 复现沿用上方权重与板型参数，追加 `--perception-mode stereo_closed_loop --stereo-dlo-checkpoint runs/routing-p5-learning/agy-r41/offline/training/stereo.pt --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 3 --skill-takeover all --routing-gate-mode practical` 和 `--stereo-appearance orange`、`black_on_dark` 或 `compact_markerless`。
+原生 RGB 复现追加 `--perception-mode stereo_closed_loop --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 1`，配用 `--stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt` 与 `--routing-depth-checkpoint runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt`。外观通过 `--stereo-appearance` 选择。
 
-### 复核 V8.2 双目
+### 复核双目与训练原生深度校准
 
-将原生测试集和权重保留在归档目录，使用新的评测输出。该命令在同一原生留出集复核五种纯视觉方法。
+使用独立输出目录运行归档的纯视觉对照。R44 深度头在同一冻结帧划分上训练。
 
 ```bash
 archive=runs/routing-p4-perception/agy-r34
@@ -235,6 +221,12 @@ CUDA_VISIBLE_DEVICES="$(nvidia-smi -i 2 --query-gpu=uuid --format=csv,noheader)"
   --state-overlap-audit "$archive/dataset_integrity.json"
 ```
 
+### 训练 R44 原生视差校准
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/python.sh -B scripts/train_stereo_dlo.py depth-fit --native-root runs/routing-p4-perception/agy-r34/native --output runs/reproduce-r44/depth-model --device cuda:0 --epochs 16
+```
+
 ## 回执与复核
 
 GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封存回执与 SHA-256。
@@ -243,6 +235,7 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
 | R41 双目基准、原生闭环与几何对照 | `runs/routing-p5-learning/agy-r41/result.json` |
+| R44 深度、融合、EI 与原生分阶段实测 | `runs/routing-p5-learning/agy-r44/result.json` |
 | R42 阶段硬验收与 RGB 封存索引 | `runs/routing-p5-learning/agy-r42/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
 | R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
@@ -257,4 +250,4 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **581 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **591 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
