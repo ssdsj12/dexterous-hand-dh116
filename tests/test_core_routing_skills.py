@@ -1844,3 +1844,85 @@ def test_r48_descent_brakes_near_the_table_without_stalling_the_open_approach():
     low, _ = _rgb_pickup_descent_z(.38,.41,.310,.30,0.)
     assert high <= .43801 and not clear
     assert .40920 <= low <= .41001
+
+def test_r49_impedance_feed_requires_bilateral_support_and_unloaded_rim():
+    import numpy as np
+
+    from dh116.physics.bore import BoreSpec
+    from dh116.rl.routing import _rgb_impedance_feed
+
+    bore = BoreSpec((.51,.48,.57))
+    grip = np.array([.510,.425,.569])
+    aligned = np.array([.511,.482,.570])
+    free = _rgb_impedance_feed(grip, aligned, bore, (1.8,2.1), .04, False)
+    assert 0. < free[1] <= .00045
+    assert free[0] < 0.
+    weak = _rgb_impedance_feed(grip, aligned, bore, (.12,2.1), .04, False)
+    bound = _rgb_impedance_feed(grip, aligned, bore, (1.8,2.1), .40, False)
+    assert weak[1] == 0. and bound[1] < 0.
+    assert _rgb_impedance_feed(grip, aligned, bore, (1.8,2.1), .04, True)[1] == 0.
+
+
+def test_r49_route_one_rejects_diffusion_and_nonstereo_modes():
+    from types import SimpleNamespace
+
+    from dh116.rl.routing import _wide_routing_control_options
+
+    options = SimpleNamespace(perception_mode='stereo_closed_loop', routing_policy='visuotactile',
+                              stereo_dlo_checkpoint='net.pt', stereo_dlo_size='1280x720',
+                              stereo_baseline_m=.16, board='one_peg_one_bore', stereo_appearance='orange',
+                              routing_depth_checkpoint='depth.pt', skill_fgn_checkpoint='fgn.pt')
+    assert _wide_routing_control_options(options) is None
+    options.skill_disturbance_mm = .2
+    assert 'disturbance' in _wide_routing_control_options(options)
+    options.skill_disturbance_mm = 0.
+    options.skill_fgn_checkpoint = None
+    assert 'FGN' in _wide_routing_control_options(options)
+    options.perception_mode = 'ground_truth'
+    assert 'stereo_closed_loop' in _wide_routing_control_options(options)
+
+
+def test_r49_shield_retries_a_smaller_swept_motion_and_holds_independent_finger_goals():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_route1_shield
+
+    rest_s = np.linspace(0., 1., 81)
+    nodes = np.zeros((81, 3))
+    nodes[:, 1] = rest_s
+    pads = nodes[[32, 72]]
+    command = np.zeros(24)
+    command[2] = .2
+    command[16] = .6
+
+    def certify(candidate, forecast):
+        assert forecast.dtype == np.float64
+        assert candidate[2] == .2
+        assert forecast[0, 1] == nodes[0, 1]
+        return 'native_bore_sweep' if forecast[-1, 1] > 1.002 else None
+
+    frame = dict(angles=np.zeros((2, 3)), anchor_rot=np.tile(np.eye(3), (2, 1, 1)))
+    applied, reason = _rgb_route1_shield(command, nodes, None, pads, (.40, .90), rest_s, .3, certify, **frame)
+    assert reason is None
+    assert applied[16] == .3
+    assert applied[2] == .2
+    held, reason = _rgb_route1_shield(
+        command, nodes, None, pads, (.40, .90), rest_s, .3, lambda *_: 'joint_limit', **frame,
+    )
+    assert reason == 'joint_limit'
+    assert not held.any()
+
+
+def test_r49_fk_handoff_retains_observed_direction_with_an_upstream_reach_floor():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_fk_handoff_point
+
+    lifted = np.array([.53, .14, .38])
+    desk_right = lifted - [0., 0., .075]
+    desk_left = desk_right + [.02, -.11, 0.]
+    inherited = _rgb_fk_handoff_point(lifted, desk_right, desk_left, None)
+    adjusted = _rgb_fk_handoff_point(lifted, desk_right, desk_left, None, material_backoff=True)
+    np.testing.assert_allclose(np.linalg.norm(adjusted[:2]-lifted[:2]), .174)
+    np.testing.assert_allclose(adjusted[2], inherited[2])
+    assert adjusted[1] < inherited[1]

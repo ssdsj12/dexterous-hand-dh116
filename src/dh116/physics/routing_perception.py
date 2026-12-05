@@ -4171,7 +4171,7 @@ class RoutingControlWire:
 
 
 class CosseratBeliefPredictor:
-    """Use the frozen action-chunk v2 checkpoint for exactly one control step."""
+    """Predict one control step and optionally estimate short-horizon risk."""
 
     _required = {
         'wrist_pos': (2, 3), 'wrist_rot': (2, 4), 'wrist_angular_vel': (2, 3), 'active_q': (2, 6),
@@ -4198,6 +4198,13 @@ class CosseratBeliefPredictor:
         return cls(load_routing_mpc(path, device, variant='full').model, material_s, device=device)
 
     def __call__(self, belief, transition):
+        return self._forecast(belief, transition, risk_steps=0)
+
+    def risk_forecast(self, belief, transition):
+        """Return H1 geometry and peak risk over up to four held-action steps."""
+        return self._forecast(belief, transition, risk_steps=min(4, max(1, self.model.horizon)))
+
+    def _forecast(self, belief, transition, *, risk_steps):
         import torch
 
         proprio = transition.proprio
@@ -4231,11 +4238,21 @@ class CosseratBeliefPredictor:
             tensors = {k: part.reshape((1, *v.shape))
                        for (k, v), part in zip(state.items(), device_values, strict=True)}
             action = tensors.pop('applied_action')[:, None]
-            forecast = self.model(tensors, action)
+            forecast = self.model(tensors, action.expand(-1, risk_steps, -1) if risk_steps else action)
             position = forecast['positions'][0, :, 0].mean(dim=0)
             sigma = forecast['position_std'][0, 0].amax(dim=-1, keepdim=True)
-            packed = torch.cat((position, sigma), dim=1).cpu().numpy()
-        return packed[:, :3], packed[:, 3]
+            geometry = torch.cat((position, sigma), dim=1).flatten()
+            if risk_steps:
+                logits = forecast.get('failure_logits')
+                risk = geometry.new_ones(())
+                expected = (*forecast['positions'].shape[:2], risk_steps, 5)
+                if isinstance(logits, torch.Tensor) and logits.shape == expected:
+                    risk = torch.where(logits.isfinite().all(), logits.amax().sigmoid(), risk)
+                geometry = torch.cat((geometry, risk[None]))
+            packed = geometry.cpu().numpy()
+        xyz_sigma = packed[:self.material_s.size*4].reshape(-1, 4)
+        return (xyz_sigma[:, :3], xyz_sigma[:, 3], float(packed[-1])) if risk_steps else (
+            xyz_sigma[:, :3], xyz_sigma[:, 3])
 
 
 def solve_routing_wire_banded(prior, vision, vision_weight, rays, anchors, spacing_m, *, previous_bias=0.,
@@ -4684,18 +4701,29 @@ class BandedRoutingWire:
         self.send_exit_local = None
         self.send_origin = None
         self.send_last_grip_tick = -20
+        self._bore_distal = None
+        self._bore_last_feed = None
+        self._bore_feed_windows = 0
+        self._bore_retreat_windows = 0
+        self._bore_retracted_tip = None
+        self.bore_continuation_exposure_m = None
         self.fgn_prior_accepted = None
         self.fgn_prior_innovation_mm = None
 
+    @property
+    def bore_continuation_active(self):
+        return self.bore_continuation_exposure_m is not None
+
     @staticmethod
-    def _observed_distal_span(wire, pad):
+    def _observed_distal_span(wire, pad, *, exit_axis=None):
         """Recover an endpoint association only with an optically supported distal arc."""
         tip = _belief_tip_measurement(wire)
         if tip is None or wire.tip_source == 'predicted':
             return None
         direction = tip-pad
         chord = np.linalg.norm(direction)
-        if not .052 <= chord <= .30 or direction[1] <= .020:
+        advance = direction[1] if exit_axis is None else float(direction@exit_axis)
+        if not .052 <= chord <= .30 or advance <= .020:
             return None
         axis = direction/chord
         for fragment in _belief_fragments(wire):
@@ -4781,6 +4809,8 @@ class BandedRoutingWire:
             # selected bore defines the approach direction at stage entry.
             self.send_exit_local = frame['right_rotation'].T@frame['exit_axis']
         self.grasps = self.send_indices.copy()
+        if frame.get('retain_bore'):
+            return None
         if 'right' in grasps:
             self.send_last_grip_tick = tick
         if tick-self.send_last_grip_tick > 5:
@@ -4808,6 +4838,85 @@ class BandedRoutingWire:
                 accepted = True
         return grip+np.arange(count+1)[:,None]*step*direction, accepted
 
+    def _reset_bore_continuation(self):
+        self._bore_distal = self._bore_last_feed = self.bore_continuation_exposure_m = None
+        self._bore_retracted_tip = None
+        self._bore_feed_windows = self._bore_retreat_windows = 0
+
+    def _accept_bore_distal(self, distal, center, axis, thickness, wire):
+        far = distal[-1]-center
+        forward = float(far@axis)
+        if np.linalg.norm(far-forward*axis) > .012 or forward <= thickness:
+            self._bore_distal = self.bore_continuation_exposure_m = None
+            self._bore_retreat_windows = 0
+            return None
+        tip = _belief_tip_measurement(wire) if wire is not None else None
+        stroke = (tip-center)@axis if tip is not None else forward
+        retreat = tip is not None and stroke < forward-.008
+        if retreat:
+            span = (len(distal)-1)*self.initializer.step_m
+            measured = self._observed_distal_span(wire, distal[0], exit_axis=axis)
+            retreat = measured is not None and .87*span <= measured <= span+.015
+        self._bore_retreat_windows = self._bore_retreat_windows+1 if retreat else 0
+        if self._bore_retreat_windows >= 3:
+            self._reset_bore_continuation()
+            self._bore_retracted_tip = tip
+            return None
+        self._bore_distal = distal
+        self._bore_retracted_tip = None
+        self.bore_continuation_exposure_m = forward-thickness
+        return distal
+
+    def _continue_bore(self, frame, grasps, tick, wire):
+        """Resolve a hidden bore segment from qualified FK motion and sleeve geometry."""
+        center = frame.get('bore_center')
+        thickness = frame.get('bore_half_thickness_m')
+        load = frame.get('bore_load_n')
+        if (center is None or thickness is None or load is None
+                or not 0. < thickness <= .012 or not 0. <= load < .30 or 'left' not in grasps):
+            self._reset_bore_continuation()
+            return None
+        center = np.asarray(center, dtype=float)
+        axis = np.asarray(frame['exit_axis'], dtype=float)
+        if (center.shape != (3,) or axis.shape != (3,) or not np.isfinite(center).all()
+                or not np.isclose(np.linalg.norm(axis), 1.)):
+            self._reset_bore_continuation()
+            return None
+
+        retaining = frame.get('retain_bore', False)
+        if retaining or 'right' not in grasps:
+            self._bore_last_feed = None
+            self._bore_feed_windows = 0
+            if not self.bore_continuation_active:
+                return None
+            if not retaining and tick-self.send_last_grip_tick > 5:
+                self._reset_bore_continuation()
+                return None
+            return self._accept_bore_distal(self._bore_distal, center, axis, thickness, wire)
+
+        grip = np.asarray(frame['right_fk'], dtype=float)
+        offset = grip-center
+        axial = float(offset@axis)
+        radial = np.linalg.norm(offset-axial*axis)
+        if not (axial < -thickness and radial <= .012
+                and np.linalg.norm(grip-grasps['right']) <= .003):
+            self._reset_bore_continuation()
+            return None
+        last = self._bore_last_feed
+        self._bore_last_feed = tick, grip.copy()
+        feed_m = 0. if last is None else float((grip-last[1])@axis)
+        self._bore_feed_windows = (
+            self._bore_feed_windows + 1 if last is not None and tick == last[0]+1
+            and .00012 <= feed_m <= .012 else 0
+        )
+        if not self.bore_continuation_active and self._bore_feed_windows < 3:
+            return None
+
+        idx = self.send_indices['right']
+        station = self.initializer.step_m*np.arange(self.nodes-idx)
+        distal = grip-station[:, None]*offset/np.linalg.norm(offset)
+        return self._accept_bore_distal(distal, center, axis, thickness, wire)
+
     def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None, send_frame=None):
         from time import perf_counter
 
@@ -4823,7 +4932,9 @@ class BandedRoutingWire:
         if send_frame is None:
             self.send_indices = self.send_exit_local = self.send_origin = None
             self.send_last_grip_tick = -20
+            self._reset_bore_continuation()
         send_constraint = self._send_constraint(send_frame,grasps,tick) if send_frame is not None else None
+        continuation = self._continue_bore(send_frame, grasps, tick, wire) if send_frame is not None else None
         if send_frame is None and not grasps and fresh:
             # Range bias and material motion are not observable without a
             # tactile anchor. Keep the native measurement as the public
@@ -4908,7 +5019,7 @@ class BandedRoutingWire:
                 np.interp(indices,bounds,component) for component in end_shift.T
             ])
             prior[indices] = baseline + np.clip(prior[indices]-baseline,-.032,.032)
-            if send_constraint is None:
+            if send_constraint is None and continuation is None:
                 prior[right_idx+1:] = previous[right_idx+1:]
         self.grasps = next_grasps
         self.gripped_overhang_m = ((self.nodes-1-next_grasps['right'])*self.initializer.step_m
@@ -4928,7 +5039,24 @@ class BandedRoutingWire:
                 np.add.at(votes, idx, influence)
         tip = _belief_tip_measurement(wire) if wire is not None and wire.tip_source != 'predicted' else None
         distal = None
-        if send_constraint is not None:
+        if continuation is not None:
+            idx = next_grasps['right']
+            distal = continuation
+            accepted = tip is not None and np.linalg.norm(tip-distal[-1]) <= .008
+            self.tip_gate = 'fk_bore_retained' if send_frame.get('retain_bore') else 'fk_bore_continuation'
+            tip = None
+            prior[idx:] = distal
+            measured[idx:] = 0.
+            votes[idx:] = 0.
+        elif send_frame is not None and self._bore_retracted_tip is not None:
+            accepted = tip is not None and np.linalg.norm(tip-self._bore_retracted_tip) <= .020
+            self.tip_gate = 'stereo_bore_rollback' if accepted else 'distal_contact_unverified'
+            if accepted:
+                self._bore_retracted_tip = tip
+                support[self.nodes-1] = tip
+            else:
+                tip = None
+        elif send_constraint is not None:
             idx = next_grasps['right']
             distal, accepted = self._send_distal_geometry(*send_constraint,idx,tip)
             self.tip_gate = 'stereo_stub_agreement' if accepted else 'fk_stub_prediction'
@@ -4943,7 +5071,7 @@ class BandedRoutingWire:
         else:
             accepted = False
             self.tip_gate = None
-        if tip is not None and 'right' in next_grasps:
+        if tip is not None and 'right' in grasps and 'right' in next_grasps:
             overhang = self.gripped_overhang_m
             distance = np.linalg.norm(tip-np.asarray(grasps['right']))
             if not .30*overhang <= distance <= overhang+.023:
@@ -4978,7 +5106,7 @@ class BandedRoutingWire:
             scale = np.minimum(1., .018/np.maximum(np.linalg.norm(tail_delta,axis=1),1.e-9))
             positions[:tail_end] = prior[:tail_end] + (
                 observed[:tail_end]*scale)[:,None]*tail_delta
-            if distal is None:
+            if distal is None and self.tip_gate != 'stereo_bore_rollback':
                 start_free = next_grasps['right']+1
                 positions[start_free:] = previous[start_free:]
         self.last_solver_ms = (perf_counter()-start)*1000.

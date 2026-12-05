@@ -2912,3 +2912,153 @@ def test_r48_fixture_contact_update_is_local_and_ignores_load_without_geometry()
     assert center[0] < updated[0] <= center[0]+.00301
     np.testing.assert_allclose(updated[1:], center[1:])
     np.testing.assert_allclose(alignment.fixture('peg_0',center), center)
+
+
+def _r49_bore_fixture():
+    import numpy as np
+
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    center = np.array([.51, .42, .56])
+    axis = np.array([0., 1., 0.])
+    stations = np.linspace(0., 1., 81)
+    curve = center + (stations - 1.016)[:, None] * axis + [.004, 0., 0.]
+    left, right = curve[34], curve[74]
+    track = BandedRoutingWire(1., 81, [1.2, -.42, 1.16])
+    track.update(_belief_wire(curve, curve[-1]), tick=0, grasps={'left': left, 'right': right})
+    frame = dict(right_fk=right, right_rotation=np.eye(3), exit_axis=axis,
+                 right_station_m=.925, left_station_m=.425, bore_center=center,
+                 bore_half_thickness_m=.002, bore_load_n=.10)
+    return track, frame, curve, left
+
+
+def test_r49_bore_continuation_respects_material_length_and_measured_rollback():
+    import numpy as np
+
+    track, frame, curve, left = _r49_bore_fixture()
+    center, axis = frame['bore_center'], frame['exit_axis']
+    original = frame['right_fk']
+    cut = _belief_wire(curve[:69], curve[68])
+    for tick in range(1, 9):
+        grip = original + (.004 * tick) * axis
+        pose = dict(frame, right_fk=grip)
+        result = track.update(cut, tick=tick, grasps={'left': left, 'right': grip}, send_frame=pose)
+        if tick <= 3:
+            assert not track.bore_continuation_active
+    assert track.bore_continuation_active
+    assert track.bore_continuation_exposure_m > .010
+    assert not result.tip_accepted
+    distal = result.nodes_m[74:]
+    np.testing.assert_allclose(np.linalg.norm(np.diff(distal, axis=0), axis=1), .0125, atol=1.e-9)
+    axial = (distal-center) @ axis
+    throat = [np.interp(0., axial, d) for d in distal.T]
+    np.testing.assert_allclose(throat, center, atol=1.e-8)
+
+    retained = track.update(cut, tick=9, grasps={'left': left},
+                            send_frame=dict(pose, retain_bore=True, right_fk=grip+[.1, .2, 0.]))
+    assert track.bore_continuation_active
+    np.testing.assert_allclose(retained.tip_m, result.tip_m)
+
+    retreat = original+.008*axis
+    rolled = track.update(cut, tick=10, grasps={'left': left, 'right': retreat},
+                          send_frame=dict(frame, right_fk=retreat))
+    assert not track.bore_continuation_active
+    assert track.bore_continuation_exposure_m is None
+    assert (rolled.tip_m-center) @ axis < 0.
+
+
+def test_r49_bore_continuation_needs_low_rim_load_close_axis_and_bilateral_grasp():
+    import numpy as np
+
+    for blocked in ('load', 'radial', 'grasp'):
+        track, frame, curve, left = _r49_bore_fixture()
+        axis = frame['exit_axis']
+        for tick in range(1, 9):
+            grip = frame['right_fk']+.004*tick*axis + ([.013, 0., 0.] if blocked == 'radial' else np.zeros(3))
+            grasps = {'left': left} if blocked == 'grasp' else {'left': left, 'right': grip}
+            track.update(_belief_wire(curve[:69], curve[68]), tick=tick, grasps=grasps,
+                         send_frame=dict(frame, right_fk=grip, bore_load_n=.30 if blocked == 'load' else .10))
+        assert not track.bore_continuation_active
+        assert track.bore_continuation_exposure_m is None
+
+
+def test_r49_belief_risk_forecast_preserves_h1_and_checks_future_risk():
+    import numpy as np
+    import pytest
+    import torch
+
+    from dh116.physics.routing_perception import CosseratBeliefPredictor, RoutingWireBelief, RoutingWireBeliefStep
+
+    class RiskModel(torch.nn.Module):
+        architecture = 'v2'
+        action_chunk = True
+        horizon = 8
+        risk_head = 'valid'
+
+        def forward(self, state, action):
+            steps = action.shape[1]
+            assert torch.all(action[..., 16] == .2)
+            nodes = state['nodes_xyz']
+            offsets = .001 * torch.arange(1, steps+1).reshape(1, 1, steps, 1, 1)
+            forecast = {'positions': (nodes[:, None, None] + offsets).expand(-1, 2, -1, -1, -1),
+                        'position_std': torch.full((1, steps, 81, 3), .002)}
+            logits = torch.full((1, 2, steps, 5), -4.)
+            if steps > 1:
+                logits[0, 1, -1, -1] = 2.
+            if self.risk_head == 'nonfinite':
+                logits[0, 1, -1, -1] = float('nan')
+            forecast['failure_logits'] = logits[0] if self.risk_head == 'invalid_shape' else logits
+            return forecast
+
+    stations = np.linspace(0., 1., 81)
+    nodes = np.column_stack((stations*0., stations, stations*0.))
+    belief = RoutingWireBelief(0, nodes, np.zeros_like(nodes), np.ones(81)*.005,
+                              np.ones(81, dtype=bool), False, 0)
+    predictor = CosseratBeliefPredictor(RiskModel(), stations)
+    proprio = {key: np.zeros(shape) for key, shape in predictor._required.items()}
+    action = np.zeros(24)
+    action[16] = .2
+    transition = RoutingWireBeliefStep(1, action, proprio)
+    position, sigma = predictor(belief, transition)
+    risk_position, risk_sigma, risk = predictor.risk_forecast(belief, transition)
+    np.testing.assert_allclose(risk_position, position)
+    np.testing.assert_allclose(risk_sigma, sigma)
+    assert risk == pytest.approx(torch.sigmoid(torch.tensor(2.)).item())
+    for malformed in ('nonfinite', 'invalid_shape'):
+        predictor.model.risk_head = malformed
+        assert predictor.risk_forecast(belief, transition)[2] == 1.
+
+
+
+def test_r49_confirmed_optical_rollback_clears_retained_bore_exposure():
+    import numpy as np
+
+    track, frame, curve, left = _r49_bore_fixture()
+    center, axis = frame['bore_center'], frame['exit_axis']
+    retained_frame = None
+    for tick in range(1, 9):
+        grip = frame['right_fk']+.004*tick*axis
+        retained_frame = dict(frame, right_fk=grip, retain_bore=True)
+        track.update(_belief_wire(curve[:69], curve[68]), tick=tick, grasps={'left': left, 'right': grip},
+                     send_frame=dict(frame, right_fk=grip))
+    assert track.bore_continuation_active
+    phase = np.linspace(0., 1., 24)
+    retracted_tip = center-.001*axis
+    distal = grip + phase[:, None]*(retracted_tip-grip)
+    distal[:, 0] += .022*np.sin(np.pi*phase)
+    observed = _belief_wire(distal, retracted_tip)
+    for tick in range(9, 12):
+        result = track.update(observed, tick=tick, grasps={'left': left}, send_frame=retained_frame)
+        assert track.bore_continuation_active == (tick < 11)
+    assert (result.tip_m - center) @ axis <= .003
+
+
+def test_r49_bore_registration_motion_cannot_replace_measured_wrist_progress():
+    track, frame, curve, left = _r49_bore_fixture()
+    cut = _belief_wire(curve[:69], curve[68])
+    grip = frame['right_fk']
+    for tick in range(1, 9):
+        moving_center = frame['bore_center']-.004*tick*frame['exit_axis']
+        track.update(cut, tick=tick, grasps={'left': left, 'right': grip},
+                     send_frame=dict(frame, bore_center=moving_center))
+    assert not track.bore_continuation_active

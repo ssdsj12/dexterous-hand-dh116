@@ -1,5 +1,13 @@
 # Changelog
 
+## R49 single-fixture visuotactile routing
+
+- Use direct palm entry from the stereo-refined right-hand FK target, guided finger seating and tactile-confirmed load transfer.
+- Maintain the occluded inextensible distal span from bilateral grasp evidence and measured feed. Confirm exposure and pay out upstream slack before release.
+- Add the zero-diffusion visuotactile policy, short-horizon Cosserat-FGN risk and bilateral CBF checks with the independent native FP64 sweep interlock.
+- Record native handoffs 0/10 / 0/10 / 0/10, peak recorded pinch 3.81 N, and airborne practical completion 0/6 / 0/6 despite 12/12 physical bore exits. The complete tabletop qualification remains gated by the handoff result.
+- Archive native camera teardown outcomes and 628 passing CPU and CUDA tests.
+
 ## R48 world-frame visuotactile routing
 
 - Estimate a bounded common camera range offset from paired tactile FK anchors, with local table, peg, and bore corrections supported by contact evidence.
