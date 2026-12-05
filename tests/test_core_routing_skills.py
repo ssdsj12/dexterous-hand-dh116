@@ -1608,12 +1608,37 @@ def test_r44_pickup_carry_preserves_verified_joint_target_and_has_bounded_relief
     from dh116.rl.routing import _rgb_verified_carry_q
 
     verified = np.array([.415, .035, .788, .026, .026, .026])
-    seated = _rgb_verified_carry_q(verified, verified, [4.23, 3.68], .07)
+    seated = _rgb_verified_carry_q(verified, verified, [1.43, 1.68], .07)
     np.testing.assert_allclose(seated, verified)
     moving = _rgb_verified_carry_q(verified, verified, [2.2, 2.4], .5)
     np.testing.assert_allclose(moving, verified)
     high = verified.copy()
     for _ in range(90):
         high = _rgb_verified_carry_q(high, verified, [8., 8.], .8)
-    assert .785 <= high[2] < verified[2]
+    assert verified[2]-.028-1.e-9 <= high[2] < verified[2]
     assert 0 < high[1] < verified[1]
+
+
+
+def test_r45_pinch_deadband_holds_when_sufficient_and_releases_on_either_jaw():
+    import numpy as np
+    from dh116.rl.routing import _rgb_verified_carry_q
+
+    q = np.array([.408,.041,.751,.9,.9,.9])
+    for loads in ((1.4,1.8),(.91,1.3)):
+        np.testing.assert_array_equal(_rgb_verified_carry_q(q,q,loads,.24),q)
+    earlier = _rgb_verified_carry_q(q,q,(6.,1.4),0.)
+    assert earlier[1] < q[1] and earlier[2] <= q[2]
+    higher = _rgb_verified_carry_q(q,q,(1.1,.6),.24)
+    assert higher[2] > q[2] and higher[1] == q[1]
+
+
+
+def test_r45_low_force_wider_pad_gap_requires_independent_optical_lift():
+    import numpy as np
+    from dh116.rl.routing import _rgb_micro_lift_gate
+
+    pads = {'thumb':np.array([0.,0.,.335]), 'index':np.array([.0187,0.,.335])}
+    assert _rgb_micro_lift_gate(pads,.30,16,(.31,None),(.33,None),low_force_capture=True) == 'verified'
+    assert _rgb_micro_lift_gate(pads,.30,16,(None,None),(None,None),low_force_capture=True) == 'pickup_pad_gap_out_of_band'
+    assert _rgb_micro_lift_gate(pads,.30,6,(.31,None),(.33,None),low_force_capture=True) != 'verified'

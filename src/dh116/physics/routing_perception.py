@@ -2458,11 +2458,12 @@ class RoutingFixtureScan:
             center = np.average(retained, axis=0, weights=weights)
         return center, [readings[i][1] for i in ids]
 
-    def observe_cloud(self, cloud, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340):
+    def observe_cloud(self, cloud, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340, hand_bounds=None, camera_origin=None):
         if self.lock is not None:
             raise ValueError('a sealed fixture pose cannot accept more depth returns')
         self.dense_frames.append(fit_routing_fixture_cloud(
             cloud, max_pegs=max_pegs, bore_centers=bore_centers, max_peg_length_m=max_peg_length_m,
+            hand_bounds=hand_bounds, camera_origin=camera_origin,
         ))
 
     def _dense_consensus(self):
@@ -4340,23 +4341,26 @@ def _routing_cylinder_section(y, depth, max_peg_length_m):
         if len(support) < 22 or len(support) < .23*len(xy):
             continue
         first,last = np.quantile(depth[support],[.025,.98])
-        if first > .135 or last-first < .040 or last > max_peg_length_m:
+        if first > .036 or last-first < .040 or last > max_peg_length_m:
             continue
         score = len(support)*(last-first)/(1.+np.median(error[support])/.004)
         if score > best_score:
             best_score=score
-            best=(mid+center, last, support, np.median(error[support]))
+            best=(mid+center, first, last, radius, np.median(error[support]))
     return best, best_score
 
 
-def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340):
-    """Fit unmatched cylinders protruding from the reconstructed board plane."""
+def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340, hand_bounds=None, camera_origin=None):
+    """Fit cylinders attached to the visible face of the reconstructed fixture plate."""
     from scipy.spatial import cKDTree
 
     cloud = np.asarray(points, dtype=float)
     if cloud.ndim != 2 or cloud.shape[1] != 3:
         raise ValueError('fixture point cloud must have shape (N, 3)')
     points = cloud[np.isfinite(cloud).all(axis=1)]
+    if hand_bounds is not None:
+        for low, high in np.asarray(hand_bounds):
+            points = points[~((points >= low) & (points <= high)).all(axis=1)]
     if len(points) < 150:
         return ()
     table = _routing_cloud_plane(points, 2, 1., seed=43)
@@ -4364,22 +4368,42 @@ def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_le
         return ()
     elevated = points@table[0]-table[1]
     above = points[elevated > .10]
+    if len(bore_centers):
+        # A measured bore is forward of the plate on its mounting strut.
+        # Reject foreground structures as plane candidates before fitting.
+        front_limit = float(np.min(np.asarray(bore_centers)[:,0]))-.050
+        above = above[above[:,0] <= front_limit]
     if len(above) < 120:
         return ()
-    # Use the upper board surface for the plane: the narrow visible portions
-    # of the fixtures otherwise compete with the much denser tabletop returns.
-    high = above[above[:, 2] >= np.quantile(above[:, 2], .90)]
+    # Find the vertical plate above its fixtures. Resolve multiple physical
+    # plate layers in the mounting direction, keeping only broad surfaces.
+    high = above[above[:, 2] >= np.quantile(above[:, 2], .85)]
     board = _routing_cloud_plane(high, 0, 1., seed=42) if len(high) >= 30 else None
     if board is None:
         return ()
     observed_normal, offset = board
-    in_plane = np.abs(high@observed_normal-offset) <= .012
     normal = np.array([1., 0., 0.])
-    intercept = float(np.median(high[in_plane, 0]))
+    in_plane = np.abs(high@observed_normal-offset) <= .012
+    guess = float(np.median(high[in_plane, 0]))
+    candidates = above[np.abs(above[:, 0]-guess) <= .058]
+    layers = []
+    for x in np.arange(guess+.052, guess-.053, -.003):
+        layer = candidates[np.abs(candidates[:, 0]-x) <= .005]
+        if len(layer) < max(28, .10*np.count_nonzero(in_plane)):
+            continue
+        extent = np.quantile(layer[:, 1:], .90, axis=0)-np.quantile(layer[:, 1:], .10, axis=0)
+        if extent[0] >= .16 and extent[1] >= .21:
+            layers.append(layer)
+    strongest = max(map(len,layers), default=0)
+    front = next((layer for layer in layers if len(layer) >= .63*strongest), high[in_plane])
+    intercept = float(np.quantile(front[:, 0], .72))
+    low_y, high_y = np.quantile(front[:, 1], [.01, .99]) + [-.04, .04]
     depth = points@normal-intercept
-    mask = (depth > .041) & (depth < .355) & (elevated > .090)
-    for center in bore_centers:
-        mask &= np.linalg.norm(points[:,1:]-np.asarray(center)[1:], axis=1) > .066
+    mask = ((depth > .009) & (depth < .355) & (elevated > .090)
+            & (points[:, 1] >= low_y) & (points[:, 1] <= high_y))
+    if len(bore_centers):
+        separation = np.linalg.norm(points[:, None, 1:]-np.asarray(bore_centers)[None, :, 1:], axis=-1)
+        mask &= (separation.min(axis=1) > .064) & (separation.min(axis=1) < .65)
     cloud = points[mask]
     if len(cloud) < 24:
         return ()
@@ -4406,14 +4430,40 @@ def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_le
             break
         y = yz[ids]
         start, end = np.quantile(depth[ids], [.005, .985])
-        if end < .055 or start > .13 or end-start < .042:
+        if end < .046 or start > .036 or end-start < .037:
             continue
         model, confidence = _routing_cylinder_section(y, depth[ids], max_peg_length_m)
         if model is None:
             continue
-        center, end, support, error = model
+        center, first, last, radius, error = model
+        if camera_origin is not None:
+            # A shallow visible ribbon can fit a large circle on the wrong
+            # side of the rod. Re-estimate its ridge when the axial support
+            # repeats across the whole protrusion and the cross-section is
+            # thin. Recede from the visible stripe toward the cylinder axis.
+            nearby = ((depth >= first) & (depth <= last)
+                      & (np.abs(yz[:,0]-center[0]) <= .062)
+                      & (np.abs(yz[:,1]-center[1]) <= .038))
+            section = yz[nearby]
+            bins = np.arange(section[:,1].min(),section[:,1].max()+.005,.003)
+            if bins.size > 1:
+                counts, bounds = np.histogram(section[:,1],bins)
+                z_mode = bounds[counts.argmax()]+.0015
+                ridge = section[np.abs(section[:,1]-z_mode) <= .006]
+                if len(ridge) >= max(20,.36*len(section)):
+                    lateral_bins = np.arange(ridge[:,0].min(),ridge[:,0].max()+.005,.003)
+                    lateral_counts, lateral_bounds = np.histogram(ridge[:,0],lateral_bins)
+                    y_mode = lateral_bounds[lateral_counts.argmax()]+.0015
+                    core = ridge[np.abs(ridge[:,0]-y_mode) <= .009]
+                    median = np.median(core,axis=0)
+                    view = np.asarray(camera_origin)@across-median
+                    view /= max(1.e-8,np.linalg.norm(view))
+                    center = median-radius*np.array([.08,.48])*view
         center_on_plane = across@center + intercept*normal
-        ends = np.stack([center_on_plane, center_on_plane+end*normal])
+        # The attachment and the tip come from the same cylindrical consensus.
+        # Only bridge the small part of the root occluded by the plate itself.
+        root = max(0., first-.022)
+        ends = center_on_plane + np.array([root,last])[:, None]*normal
         found.append((confidence, RoutingPegEstimate(
             ends, normal, True, reason='dense_stereo_cylinder',
             confidence=float(np.clip(1.-error/.012,.5,.98)), epipolar_error_px=0., stereo_support=.8,
@@ -4481,6 +4531,7 @@ class BandedRoutingWire:
         self.gripped_overhang_m = None
         self.tip_reacquisitions = 0
         self.last_solver_ms = None
+        self.visual_observation = None
 
     @staticmethod
     def _observed_distal_span(wire, pad):
@@ -4518,6 +4569,17 @@ class BandedRoutingWire:
             raise ValueError('banded routing requires increasing sensor ticks')
         self.tick = tick
         fresh = wire is not None and wire.valid and len(wire.points_m) >= 5
+        self.visual_observation = wire if fresh else None
+        if not grasps and fresh and forecast is None:
+            # Range bias and material motion are not observable without a
+            # tactile anchor. Keep the native measurement as the public
+            # observation and bootstrap only the internal material grid.
+            self.grasps.clear()
+            self.bias = 0.
+            self.last_visual_tick = tick
+            self.last_solver_ms = None
+            self.state = self.initializer._visual_anchor_fit(wire, tick)
+            return self.state
         if self.state is None:
             if not fresh:
                 return None
@@ -4586,51 +4648,145 @@ class BandedRoutingWire:
 
 
 class RoutingEIProbe:
-    """Accumulate a short quasi-static, one-sided suspended observation window."""
+    """Identify bending stiffness from causal optical and tactile suspension samples."""
 
-    def __init__(self, table_z, spacing_m):
+    def __init__(self, table_z, spacing_m, *, wire_length_m=None):
         self.table_z = float(table_z)
         self.spacing = float(spacing_m)
+        self.wire_length_m = wire_length_m
         self.samples = []
+        self.sample_ticks = []
         self.locked = None
         self.lock_tick = None
         self.lock_ms = None
         self.initial = None
-        self.reason = 'waiting_for_suspended_distal_span'
+        self.mode = None
+        self.reason = 'waiting_for_suspended_span'
+        self.previous_anchors = None
+        self.last_measurement = None
 
-    def observe(self, fit, right_index, load_n, *, tick, other_grasp, refiner=None):
+    def _bimanual_sample(self, wire, anchors, vertical_loads_n, tick):
+        if anchors is None or vertical_loads_n is None or wire is None or not wire.valid:
+            return None
+        left, right = np.asarray(anchors, dtype=float)
+        anchor_pair = np.stack((left,right))
+        old = self.previous_anchors
+        self.previous_anchors = (tick,anchor_pair)
+        if old is not None:
+            elapsed = (tick-old[0])/60.
+            if elapsed <= 0. or np.max(np.linalg.norm(anchor_pair-old[1],axis=1)) > .042*elapsed:
+                self.reason = 'suspension_not_quasistatic'
+                return None
+        chord = right-left
+        length = float(np.linalg.norm(chord))
+        if not .180 <= length <= .550 or min(left[2], right[2]) < self.table_z+.015:
+            self.reason = 'bimanual_span_length_or_clearance'
+            return None
+        if abs(chord[2]) > .45*length:
+            self.reason = 'bimanual_span_tilt'
+            return None
+        points = np.asarray(wire.points_m,dtype=float)
+        delta = points-left
+        u = (delta@chord)/length**2
+        across = np.cross(chord,[0.,0.,1.])
+        across /= np.linalg.norm(across)
+        mid = (.15 <= u) & (u <= .85) & (np.abs(delta@across) < .030)
+        if np.count_nonzero(mid) < 8 or np.ptp(u[mid]) < .33:
+            self.reason = 'bimanual_span_optical_coverage'
+            return None
+        z = points[mid,2]
+        if np.quantile(z,.10) < self.table_z+.015:
+            self.reason = 'bimanual_span_not_suspended'
+            return None
+        t = u[mid]
+        shape = 3.2*t*(1.-2.*t**2+t**3)
+        # A range offset between the optical ribbon and the pad sites can
+        # make every sample lie above the FK chord. Estimate the offset and
+        # tilt as nuisance terms rather than interpreting them as curvature.
+        basis = np.column_stack((np.ones_like(t),t-.5,shape))
+        deflection = left[2]+t*chord[2]-z
+        parameters = np.linalg.lstsq(basis,deflection,rcond=None)[0]
+        for _ in range(2):
+            residual = basis@parameters-deflection
+            weight = np.sqrt(np.minimum(1.,.003/np.maximum(np.abs(residual),1.e-8)))
+            parameters = np.linalg.lstsq(weight[:,None]*basis,weight*deflection,rcond=None)[0]
+        bias, tilt, sag = map(float,parameters)
+        if abs(bias)+.5*abs(tilt) > .035:
+            self.reason = 'bimanual_optical_datum_uncertain'
+            return None
+        measured = np.maximum(0.,np.asarray(vertical_loads_n,dtype=float))
+        if not np.isfinite(measured).all() or min(measured) < .010:
+            self.reason = 'bimanual_vertical_load_unavailable'
+            return None
+        # Both wrenches include the free ends. Partition the measured total
+        # weight by the inter-hand span for the uniform linear-density model.
+        force = float(measured.sum())
+        if self.wire_length_m is not None:
+            force *= length/self.wire_length_m
+        self.last_measurement = {'span_m':length,'sag_m':sag,'span_load_n':force,
+                                 'hand_vertical_n':measured.tolist(),'optical_points':int(mid.sum()),
+                                 'chord_bias_m':bias,'chord_tilt_m':tilt}
+        if not .0006 <= sag <= .20*length or not .025 <= force <= 3.:
+            self.reason = 'bimanual_sag_or_weight_unobservable'
+            return None
+        return (length,sag,force)
+
+    def _cantilever_sample(self, fit, right_index, load_n):
+        if right_index is None or load_n is None or not 0 <= right_index < len(fit.nodes_m)-4:
+            return None
+        distal = fit.nodes_m[right_index:]
+        free_length = (len(distal)-1)*self.spacing
+        visible = fit.observed_mask[right_index:]
+        if (not .060 <= free_length <= .32 or distal[:, 2].min() <= self.table_z+.015
+                or np.count_nonzero(visible) < 4 or not visible[-1]
+                or np.linalg.norm(fit.velocities_m_s[right_index]) > .090):
+            return None
+        tangent = distal[2]-distal[0]
+        length = np.linalg.norm(tangent)
+        if length < .003 or abs(tangent[2]/length) > .60:
+            return None
+        sag = distal[0, 2]+(tangent[2]/length)*free_length-distal[-1, 2]
+        if not .001 <= sag <= .39*free_length or not .025 <= load_n <= 3.:
+            return None
+        self.last_measurement = {'span_m':free_length,'sag_m':sag,'span_load_n':float(load_n)}
+        return (free_length,sag,load_n)
+
+    def observe(self, fit, right_index, load_n, *, tick, other_grasp=False, left_index=None,
+                vertical_loads_n=None, optical_wire=None, anchors_m=None, refiner=None):
         from time import perf_counter
         from dh116.rl.cosserat_fgn import estimate_suspended_ei
 
         if self.locked is not None:
             return self.locked
-        if right_index is None or other_grasp or load_n is None:
-            self.samples.clear()
+        if left_index is not None and right_index is not None:
+            mode = 'bimanual'
+            sample = self._bimanual_sample(optical_wire, anchors_m,vertical_loads_n,tick)
+        else:
+            mode = 'cantilever'
+            sample = None if other_grasp else self._cantilever_sample(fit,right_index,load_n)
+            if sample is None:
+                self.reason = 'waiting_for_suspended_distal_span'
+            self.previous_anchors = None
+        # Keep only recent, individually qualified samples. A transient
+        # occlusion or loss of one tactile frame does not invalidate the
+        # other views of the same quasi-static span.
+        while self.sample_ticks and tick-self.sample_ticks[0] >= 20:
+            self.sample_ticks.pop(0)
+            self.samples.pop(0)
+        if sample is None:
+            if not self.samples:
+                self.mode = mode
             return None
-        if not 0 <= right_index < len(fit.nodes_m)-4:
+        if mode != self.mode or (self.samples and abs(sample[0]-self.samples[-1][0]) > .010):
             self.samples.clear()
-            return None
-        distal = fit.nodes_m[right_index:]
-        free_length = (len(distal)-1)*self.spacing
-        visible = fit.observed_mask[right_index:]
-        if (not .060 <= free_length <= .32 or distal[:, 2].min() <= self.table_z+.009
-                or np.count_nonzero(visible) < 4 or not visible[-1]
-                or np.linalg.norm(fit.velocities_m_s[right_index]) > .090):
-            self.samples.clear()
-            return None
-        tangent = distal[2]-distal[0]
-        length = np.linalg.norm(tangent)
-        if length < .003 or abs(tangent[2]/length) > .60:
-            self.samples.clear()
-            return None
-        sag = distal[0, 2]+(tangent[2]/length)*free_length-distal[-1, 2]
-        if not .001 <= sag <= .39*free_length or not .025 <= load_n <= 3.:
-            self.samples.clear()
-            return None
-        self.samples.append((free_length, sag, load_n))
-        if len(self.samples) == 12:
+            self.sample_ticks.clear()
+        self.mode = mode
+        self.samples.append(sample)
+        self.sample_ticks.append(tick)
+        self.reason = 'collecting_suspension'
+        if len(self.samples) >= 12:
             start = perf_counter()
-            self.initial = estimate_suspended_ei(*np.asarray(self.samples).T)
+            self.initial = estimate_suspended_ei(*np.asarray(self.samples).T,support=mode)
             if self.initial is not None:
                 self.locked = self.initial if refiner is None else refiner(self.initial)
                 self.lock_tick = tick
@@ -4638,4 +4794,6 @@ class RoutingEIProbe:
                 self.reason = 'locked_measured_suspension'
             else:
                 self.samples.clear()
+                self.sample_ticks.clear()
+                self.reason = 'suspension_ei_out_of_range'
         return self.locked

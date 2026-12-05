@@ -947,20 +947,26 @@ class CosseratFGNLoss(nn.Module):
         return {'total': total, **terms}
 
 
-def estimate_suspended_ei(span_m, sag_m, gravity_load_n, *, forecast_residual=None):
+def estimate_suspended_ei(span_m, sag_m, gravity_load_n, *, forecast_residual=None, support="cantilever"):
     """Lock a scalar EI from one-sided suspended load and optical deflection.
 
-    For a uniform gravity load, total distal load F and distal deflection
-    delta give EI = F L³ / (8 delta). The residual callback may add independent
-    observations from a frozen differentiable dynamics model.
+    F is the distributed gravity load on the observed span. A cantilever
+    uses the distal deflection coefficient 1/8. A span between two supports
+    uses the pinned-end midspan coefficient 5/384 as its physical initializer.
     """
     length, sag, force = np.broadcast_arrays(np.asarray(span_m, dtype=float), np.asarray(sag_m, dtype=float),
                                               np.asarray(gravity_load_n, dtype=float))
-    valid = (np.isfinite(length+sag+force) & (length >= .060) & (length <= .32)
-             & (sag >= .001) & (sag <= .5*length) & (force >= .025) & (force <= 3.))
+    if support == 'bimanual':
+        lower, upper, minimum_sag, coefficient = .180, .550, .0006, 5./384.
+    elif support == 'cantilever':
+        lower, upper, minimum_sag, coefficient = .060, .320, .001, 1./8.
+    else:
+        raise ValueError('unknown suspended EI support mode')
+    valid = (np.isfinite(length+sag+force) & (length >= lower-1.e-9) & (length <= upper+1.e-9)
+             & (sag >= minimum_sag) & (sag <= .5*length) & (force >= .025) & (force <= 3.))
     if valid.sum() < 8:
         return None
-    coefficients = force[valid]*length[valid]**3/8.
+    coefficients = coefficient*force[valid]*length[valid]**3
     observed = sag[valid]
     root = float(np.median(coefficients/observed))
     if not .0006 <= root <= .10:
@@ -1011,6 +1017,8 @@ def refine_suspended_ei_fgn(model, history, initial_ei, density, gravity, radius
             residual = F.smooth_l1_loss(predicted, observations, beta=.010, reduction='none').sum(dim=-1)
             objective = (residual*mask).sum()/mask.sum() + 2.e-4*(theta-base_theta)**2
             (gradient,) = torch.autograd.grad(objective, theta)
-            theta = (theta-180.*gradient).clamp(base_theta-.35, base_theta+.35)
+            update = (180.*gradient).clamp(-.085,.085)
+            theta = (theta-update).clamp(base_theta-.25, base_theta+.25)
+            theta = torch.where(torch.isfinite(theta), theta, theta.new_tensor(base_theta))
     estimate = float(theta.detach().exp().cpu())
     return estimate if np.isfinite(estimate) else initial_ei

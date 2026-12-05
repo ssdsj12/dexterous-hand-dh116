@@ -1,5 +1,12 @@
 # Changelog
 
+## R45 front-face stereo, suspended-span EI and force deadband
+
+- Fit the visible board face and supported cylinder endpoints during the startup scan. Exclude wrist volumes and keep V8.1 wire observations for the live estimator.
+- Identify EI from a causally observed inter-hand span and measured vertical wrenches. Preserve the cantilever path and score H1 only after an independent material lock.
+- Apply a low-force deadband and immediate overforce relief through pickup, micro-lift and palm entry. Keep measured lift confirmation and require optical support for wider low-force opposition.
+- Record fixture qualification 8/10, EI locks 4/4 / 4/4, pickup handoffs 0/10 / 0/10 / 0/10, airborne practical completion 0/6 / 0/6 and 597 CPU and CUDA tests.
+
 ## R44 full-raster fixture depth and tactile wire fusion
 
 - Stop the remaining R43 experiments. Preserve wide aperture tactile capture and its 25 mm verification lift. Carry the verified pinch target through the transition.

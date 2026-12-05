@@ -95,6 +95,10 @@ R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的�
 桌面抓线交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中自主实用通过（橙线 / 黑线）为 **0/6 / 0/6**，端到端桌面自主实用通过为 **0/4 / 0/4**。GPU 占用、相机退出码及逐路原因见 R44 回执。
 紧致短板按已知夹具长度范围排除与板面无关的长结构。最终两路短板补测在柱心不可用时停止，保留 V8.1 作为默认路径。
 
+**R45 验收。** 双目线缆在线保留 V8.1 细线观测，稠密视差仅用于开局夹具扫描。前板面拟合 10/10 输出，8/10 同时达到柱心 ≤6 mm、孔心 ≤3 mm。
+标准线与软线 EI 锁定 4/4 / 4/4。三外观域桌面建压交接 0/10 / 0/10 / 0/10，两外观域空中实用通过 0/6 / 0/6。桌面端到端结果为 抓取资格未满足，端到端阶段未启动。
+859 帧纯 RGB 回放保留未锚定的 V8.1 测量。R45 RGB→3D P95 为 16.84–21.44 ms，GPU 占用见回执。
+
 ### 未见线材、随机板型与多夹具
 
 `--routing-gate-mode practical` 按逐柱保留、逐孔净拉穿至少 26 mm 并持续 0.5 s 验收，线缆保守扫掠上限为 1.25 mm。原严格指标仍逐项记录。
@@ -235,6 +239,7 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
 | R41 双目基准、原生闭环与几何对照 | `runs/routing-p5-learning/agy-r41/result.json` |
+| R45 双速率双目、双手 EI 与低力夹持验收 | `runs/routing-p5-learning/agy-r45/result.json` |
 | R44 深度、融合、EI 与原生分阶段实测 | `runs/routing-p5-learning/agy-r44/result.json` |
 | R42 阶段硬验收与 RGB 封存索引 | `runs/routing-p5-learning/agy-r42/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
@@ -250,4 +255,4 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **591 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **597 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

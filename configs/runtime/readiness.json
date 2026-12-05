@@ -18299,5 +18299,83 @@
       "-11": 24,
       "-9": 1
     }
+  },
+  "routing_r45_dual_rate_bimanual_ei": {
+    "experimental": true,
+    "report": {
+      "path": "runs/routing-p5-learning/agy-r45/result.json",
+      "sha256": "76fb099bd2c5854b9c6035104fc8fbec9da3974ce4a7896359f5f71752b9c25c"
+    },
+    "offline": {
+      "path": "runs/routing-p5-learning/agy-r45/offline-result.json",
+      "sha256": "fa2c254d43f111ef8a4e918dd137e62114123239981437503202dbd092fae123"
+    },
+    "offline_frames": 859,
+    "offline_p95_ms": [
+      16.836622450500727,
+      21.438881801441312
+    ],
+    "fixture_trials": 10,
+    "fixture_locked": 10,
+    "fixture_qualified": 8,
+    "ei": {
+      "ei-standard": {
+        "locked": 4,
+        "trials": 4,
+        "h1_mae_mm": 244.65435591575982
+      },
+      "ei-soft": {
+        "locked": 4,
+        "trials": 4,
+        "h1_mae_mm": 253.95717419802492
+      }
+    },
+    "pickups": {
+      "orange": {
+        "micro_lift_trials": 3,
+        "handoff": 0,
+        "trials": 10,
+        "peak_pinch_n": 3.0963065536633234
+      },
+      "black": {
+        "micro_lift_trials": 0,
+        "handoff": 0,
+        "trials": 10,
+        "peak_pinch_n": 137.547331347442
+      },
+      "compact": {
+        "micro_lift_trials": 0,
+        "handoff": 0,
+        "trials": 10,
+        "peak_pinch_n": 21.07046849833813
+      }
+    },
+    "airborne": {
+      "airborne-orange": {
+        "practical": 0,
+        "strict": 0,
+        "trials": 6
+      },
+      "airborne-black": {
+        "practical": 0,
+        "strict": 0,
+        "trials": 6
+      }
+    },
+    "tabletop_status": "not_run_due_to_pickup_gate",
+    "cpu_cuda": {
+      "returncode": 0,
+      "passed": 597,
+      "physical_gpu": 0,
+      "sha256": "243b4467c83ed475ad5cd7c44957257a76dc3f3efcec39e42a5466ba1d8d670d"
+    },
+    "cpu_cuda_log": {
+      "path": "runs/routing-p5-learning/agy-r45/pytest-release.log",
+      "sha256": "243b4467c83ed475ad5cd7c44957257a76dc3f3efcec39e42a5466ba1d8d670d"
+    },
+    "camera_exit_counts": {
+      "-11": 22,
+      "-9": 1
+    }
   }
 }

@@ -2689,3 +2689,82 @@ def test_r44_frozen_dynamics_refines_ei_without_an_unmeasured_contact_normal():
     estimate = refine_suspended_ei_fgn(model, history, .009, .080, 9.81, .005, s, 'cpu')
     assert .006 < estimate < .013
     assert all(parameter.grad is None for parameter in model.parameters())
+
+
+
+def test_r45_front_plane_uses_the_cylinder_base_and_rejects_detached_distractors():
+    import numpy as np
+    from dh116.physics.routing_perception import fit_routing_fixture_cloud
+
+    rng = np.random.default_rng(45)
+    def plane(x, n):
+        return np.column_stack((np.full(n, x), rng.uniform(-.25, .47, n), rng.uniform(.38, .85, n)))
+    theta = rng.uniform(-1.4, 1.4, 500)
+    def cylinder(low, high, y):
+        x = rng.uniform(low, high, len(theta))
+        return np.column_stack((x, y+.017*np.sin(theta), .59+.017*np.cos(theta)))
+    table = np.column_stack((rng.uniform(.26, .88, 2300), rng.uniform(-.6, .6, 2300), np.full(2300, .30)))
+    points = np.vstack((table, plane(.27, 1900), plane(.305, 1400),
+                        cylinder(.307, .412, .10), cylinder(.38, .53, -.40)))
+    cloud = points+rng.normal(0., .00045, points.shape)
+    pegs = fit_routing_fixture_cloud(cloud, max_pegs=2, bore_centers=[(.41,.38,.59)], max_peg_length_m=.142)
+    assert len(pegs) == 1
+    np.testing.assert_allclose(pegs[0].center_m, [.3595,.10,.59], atol=.006)
+    lo, hi = pegs[0].endpoints_m[:, 0]
+    assert .299 <= lo <= .317 and .405 <= hi <= .416
+
+
+def test_r45_unanchored_visual_assimilation_preserves_the_measured_points_and_tip():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    y = np.linspace(.01, .35, 29)
+    points = np.column_stack((np.full_like(y,.44), y, .53-.015*np.cos(y)))
+    tracker = BandedRoutingWire(1., 81, [1.2, .2, .78])
+    for tick, offset in enumerate((0., .01, -.03, .015)):
+        p = points + [offset,0.,0.]
+        wire = _belief_wire(p,p[-1])
+        assert tracker.update(wire, tick=tick, grasps={}) is not None
+        np.testing.assert_array_equal(tracker.visual_observation.points_m,p)
+        np.testing.assert_array_equal(tracker.visual_observation.tip_m,p[-1])
+    assert tracker.bias == 0.
+
+
+def test_r45_ei_probe_locks_from_optical_bimanual_span_even_without_distal_support():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingEIProbe, RoutingWireBelief
+
+    span, force, expected = .35, .16, .025
+    sag = 5.*force*span**3/(384.*expected)
+    u = np.linspace(0., 1., 41)
+    curve = np.column_stack((np.zeros_like(u), span*u, .55-3.2*sag*u*(1.-2.*u**2+u**3)))
+    # No usable free distal tip, but the inter-hand optical arc is visible.
+    fit = RoutingWireBelief(0,curve,np.zeros_like(curve),np.full(len(curve),.01),
+                            np.ones(len(curve),dtype=bool), False, 0)
+    probe = RoutingEIProbe(.30,.0125)
+    for tick in range(12):
+        value = probe.observe(fit,40,.08,tick=tick,other_grasp=True,left_index=0,
+                              vertical_loads_n=(.08,.08), optical_wire=_belief_wire(curve,curve[-1]),
+                              anchors_m=(curve[0],curve[-1]))
+    assert probe.mode == 'bimanual'
+    assert value is not None and abs(value/expected-1.) < .10
+
+
+
+def test_r45_ei_span_accepts_recent_consistent_samples_across_brief_occlusion():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingEIProbe, RoutingWireBelief
+
+    u = np.linspace(0.,1.,41)
+    force, length, ei = .15,.35,.005
+    sag = 5.*force*length**3/(384.*ei)
+    wire = np.column_stack((np.zeros_like(u), u*length, .55-3.2*sag*u*(1.-2.*u**2+u**3)))
+    fit = RoutingWireBelief(0,wire,np.zeros_like(wire),np.full(len(u),.01),
+                            np.ones(len(u),dtype=bool),False,0)
+    optical = _belief_wire(wire,wire[-1])
+    probe = RoutingEIProbe(.30,.0125)
+    for tick in range(15):
+        observed = None if tick in (4,9) else optical
+        value = probe.observe(fit,40,.075,tick=tick,left_index=0,vertical_loads_n=(.075,.075),
+                              optical_wire=observed,anchors_m=(wire[0],wire[-1]))
+    assert value is not None and abs(value-ei) < 1.e-6
