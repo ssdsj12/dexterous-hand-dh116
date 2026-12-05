@@ -19256,5 +19256,243 @@
       "-11": 29,
       "-9": 1
     }
+  },
+  "routing_r50_geometry_bounded_visuotactile": {
+    "status": "experimental_geometry_bounded_visuotactile",
+    "stage_d_status": "not_run_due_to_pickup_gate",
+    "result": {
+      "path": "runs/routing-p5-learning/agy-r50/result.json",
+      "sha256": "f9938606fba991c5d9ce799fd05594b3023c75b47b884e943ba762106cfa0f5a"
+    },
+    "holdout": {
+      "path": "runs/routing-p5-learning/agy-r50/offline-result.json",
+      "sha256": "fe046ea3e9c59514061593d569f0037571cabc360208c894926b97842fd921f7"
+    },
+    "pytest": {
+      "path": "runs/routing-p5-learning/agy-r50/pytest-release-final.log",
+      "sha256": "d0c7b069ae2b019ea70d77b8d93afc314d563ecd8c6c186f2b2825fdedefff24",
+      "passed": 633,
+      "failed": 0,
+      "skipped": 0
+    },
+    "startup_fixtures": {
+      "trials": 10,
+      "locks": 10,
+      "accuracy_pass_count": 8
+    },
+    "holdout_metrics": {
+      "black_on_dark": {
+        "centerline": {
+          "valid_frames": 215,
+          "mae_mm": 10.15855748486586
+        },
+        "tip": {
+          "valid_frames": 211,
+          "mae_mm": 20.38255461714683
+        },
+        "peg": {
+          "valid_frames": 215,
+          "mae_mm": 20.96266573231066
+        },
+        "bore": {
+          "valid_frames": 215,
+          "mae_mm": 15.591881224326542
+        },
+        "joint_frames": 211,
+        "latency_ms_p95": 23.352854698896405
+      },
+      "compact_markerless": {
+        "centerline": {
+          "valid_frames": 224,
+          "mae_mm": 11.968307345045995
+        },
+        "tip": {
+          "valid_frames": 210,
+          "mae_mm": 58.88406377217478
+        },
+        "peg": {
+          "valid_frames": 227,
+          "mae_mm": 60.43263019943889
+        },
+        "bore": {
+          "valid_frames": 227,
+          "mae_mm": 48.27612082837769
+        },
+        "joint_frames": 207,
+        "latency_ms_p95": 23.634369391947985
+      },
+      "orange": {
+        "centerline": {
+          "valid_frames": 215,
+          "mae_mm": 7.765838837099292
+        },
+        "tip": {
+          "valid_frames": 213,
+          "mae_mm": 12.110286478442026
+        },
+        "peg": {
+          "valid_frames": 215,
+          "mae_mm": 59.48681578762345
+        },
+        "bore": {
+          "valid_frames": 215,
+          "mae_mm": 10.495346783057677
+        },
+        "joint_frames": 213,
+        "latency_ms_p95": 23.024838091805577
+      },
+      "unseen_background": {
+        "centerline": {
+          "valid_frames": 202,
+          "mae_mm": 13.683900720143088
+        },
+        "tip": {
+          "valid_frames": 200,
+          "mae_mm": 15.217353747191032
+        },
+        "peg": {
+          "valid_frames": 198,
+          "mae_mm": 74.05263438561039
+        },
+        "bore": {
+          "valid_frames": 202,
+          "mae_mm": 8.105473448849182
+        },
+        "joint_frames": 196,
+        "latency_ms_p95": 23.33343932405114
+      }
+    },
+    "pickup": {
+      "orange": {
+        "trials": 10,
+        "micro_lift_trials": 10,
+        "handoff": 0,
+        "peak_pinch_n": 2.73392077868667,
+        "peak_descent_contact_n": 1.054398390119954
+      },
+      "black": {
+        "trials": 10,
+        "micro_lift_trials": 9,
+        "handoff": 0,
+        "peak_pinch_n": 2.621544189402342,
+        "peak_descent_contact_n": 7.742019535480489
+      },
+      "compact": {
+        "trials": 10,
+        "micro_lift_trials": 8,
+        "handoff": 0,
+        "peak_pinch_n": 2.755852841824022,
+        "peak_descent_contact_n": 7.478792599676288
+      }
+    },
+    "airborne": {
+      "airborne-orange": {
+        "trials": 6,
+        "practical": 0,
+        "strict": 0,
+        "learner_windows": 0,
+        "visual_tactile_motion_windows": 2319,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "tip_mae_mm": 37.02594134787502,
+        "peak_camera_bias_mm": 11.588212242748183,
+        "route1_diffusion_windows": 0,
+        "route1_fgn_risk_windows": 5286,
+        "route1_tactile_microstep_windows": 515,
+        "physical_conservative_sweep_peak_mm": 0.14999837221967294,
+        "max_tactile_fixture_correction_mm": 3.0000000000000004,
+        "real_thread_crossing_trials": 6,
+        "real_pulled_through_max_mm": 0.0,
+        "failures": {
+          "episode_window_budget_exhausted:thread_send": 3,
+          "recovery_regrasp_timeout": 3
+        }
+      },
+      "airborne-black": {
+        "trials": 6,
+        "practical": 0,
+        "strict": 0,
+        "learner_windows": 0,
+        "visual_tactile_motion_windows": 2778,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "tip_mae_mm": 24.048360505810518,
+        "peak_camera_bias_mm": 0.0,
+        "route1_diffusion_windows": 0,
+        "route1_fgn_risk_windows": 5170,
+        "route1_tactile_microstep_windows": 1738,
+        "physical_conservative_sweep_peak_mm": 0.14999949361519543,
+        "max_tactile_fixture_correction_mm": 3.0000000000000004,
+        "real_thread_crossing_trials": 4,
+        "real_pulled_through_max_mm": 0.0,
+        "failures": {
+          "episode_window_budget_exhausted:thread_send": 3,
+          "recovery_regrasp_timeout": 3
+        }
+      }
+    },
+    "tabletop": {
+      "orange": {
+        "trials": 0,
+        "practical": 0,
+        "strict": 0,
+        "learner_windows": 0,
+        "visual_tactile_motion_windows": 0,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "real_thread_crossing_trials": 0,
+        "real_pulled_through_max_mm": null,
+        "failures": {}
+      },
+      "black": {
+        "trials": 0,
+        "practical": 0,
+        "strict": 0,
+        "learner_windows": 0,
+        "visual_tactile_motion_windows": 0,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "real_thread_crossing_trials": 0,
+        "real_pulled_through_max_mm": null,
+        "failures": {}
+      }
+    },
+    "ei": {
+      "ei-standard": {
+        "trials": 4,
+        "ei_locked": 4,
+        "locked_estimates_nm2": [
+          0.01712250064522746,
+          0.018550819663065946,
+          0.028870294693848355,
+          0.025625050655028837
+        ],
+        "identification_ms": [
+          0.17320597544312477,
+          0.17682183533906937,
+          0.17789704725146294,
+          0.17328886315226555
+        ]
+      },
+      "ei-soft": {
+        "trials": 4,
+        "ei_locked": 4,
+        "locked_estimates_nm2": [
+          0.005177950750456634,
+          0.008529904450214067,
+          0.01266161022881362,
+          0.012587160980428346
+        ],
+        "identification_ms": [
+          0.16527622938156128,
+          0.15539582818746567,
+          0.17138896510004997,
+          0.16099819913506508
+        ]
+      }
+    },
+    "camera_exit_counts": {
+      "-11": 30
+    }
   }
 }

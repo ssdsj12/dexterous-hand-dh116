@@ -95,7 +95,7 @@ R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的�
 桌面抓线交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中自主实用通过（橙线 / 黑线）为 **0/6 / 0/6**，端到端桌面自主实用通过为 **0/4 / 0/4**。GPU 占用、相机退出码及逐路原因见 R44 回执。
 紧致短板按已知夹具长度范围排除与板面无关的长结构。最终两路短板补测在柱心不可用时停止，保留 V8.1 作为默认路径。
 
-**R49 实测。** 夹具精度 8/10，EI 锁定 8/8，离线联合检出 827/859。桌面交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中实用通过（橙线 / 黑线）为 **0/6 / 0/6**，12/12 路实际穿出，最长露线 15.93 mm，线尖 MAE 为 23.29 / 19.51 mm。桌面全流程 **阶段 B 门控未达到，未运行**。该轮仅测单柱单孔，使用 `--routing-policy visuotactile`。视触状态机使用 FK 与孔轴延续遮挡段，FGN 提供风险前瞻。实际扫掠由 480 Hz FP64 联锁独立监测。
+**R50 实测。** 夹具精度 8/10，EI 锁定 8/8，离线联合检出 827/859。桌面交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中实用通过（橙线 / 黑线）为 **0/6 / 0/6**，10/12 路实际穿出，最长露线 13.05 mm，线尖 MAE 为 37.03 / 24.05 mm。桌面全流程 **阶段 B 门控未达到，未运行**。该轮仅测单柱单孔，使用 `--routing-policy visuotactile`。送线预算依据实测 FK 与入口净空更新，计划行程上限为 125 mm。孔后交接使用双目校准的有效悬臂，FGN 提供风险前瞻，480 Hz FP64 联锁独立监测实际扫掠。
 
 ### 未见线材、随机板型与多夹具
 
@@ -205,7 +205,7 @@ guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
 ```
 
 原生结果见各目录的 `routing_receipt.json`。R31 配对矩阵保存了五个工况的种子、材料、扰动、检查点和逐单元回执。
-原生 RGB 复现追加 `--perception-mode stereo_closed_loop --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 1`，配用 `--stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt` 与 `--routing-depth-checkpoint runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt`。外观通过 `--stereo-appearance` 选择。R49 以 `--routing-policy visuotactile --routing-gate-mode practical` 替换扩散策略参数，保留 `--skill-fgn-checkpoint`，省略 `--routing-checkpoint`、`--skill-takeover` 与 `--skill-perturbation`。空中实测使用 `--start-mode airborne --jitter-mm 0`。
+原生 RGB 复现追加 `--perception-mode stereo_closed_loop --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 1`，配用 `--stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt` 与 `--routing-depth-checkpoint runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt`。外观通过 `--stereo-appearance` 选择。路线 1 以 `--routing-policy visuotactile --routing-gate-mode practical` 替换扩散策略参数，保留 `--skill-fgn-checkpoint`，省略 `--routing-checkpoint`、`--skill-takeover` 与 `--skill-perturbation`。空中实测使用 `--start-mode airborne --jitter-mm 0`。
 
 ### 复核双目与训练原生深度校准
 
@@ -242,6 +242,7 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | R47 触觉接力与 FK 远端约束验收 | `runs/routing-p5-learning/agy-r47/result.json` |
 | R48 世界坐标视触融合与分阶段原生验证 | `runs/routing-p5-learning/agy-r48/result.json` |
 | R49 单柱单孔视触阻抗、接力与孔后延续 | `runs/routing-p5-learning/agy-r49/result.json` |
+| R50 入口几何限位、掌兜对位与悬臂校准 | `runs/routing-p5-learning/agy-r50/result.json` |
 | R44 深度、融合、EI 与原生分阶段实测 | `runs/routing-p5-learning/agy-r44/result.json` |
 | R42 阶段硬验收与 RGB 封存索引 | `runs/routing-p5-learning/agy-r42/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
@@ -257,4 +258,4 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **628 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **633 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

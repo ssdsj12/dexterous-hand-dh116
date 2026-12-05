@@ -3062,3 +3062,54 @@ def test_r49_bore_registration_motion_cannot_replace_measured_wrist_progress():
         track.update(cut, tick=tick, grasps={'left': left, 'right': grip},
                      send_frame=dict(frame, bore_center=moving_center))
     assert not track.bore_continuation_active
+
+
+def test_r50_bilateral_distal_arc_calibrates_float_exposure_without_shortening_material_chain():
+    import numpy as np
+
+    track, frame, curve, left = _r49_bore_fixture()
+    center, axis = frame['bore_center'], frame['exit_axis']
+    start = frame['right_fk']
+    actual = .0547
+    for tick in range(1, 13):
+        grip = start + .004*tick*axis
+        tip = grip + actual*axis
+        visible_arc = np.linspace(grip, tip, 21)
+        wire = _belief_wire(visible_arc, tip)
+        result = track.update(wire, tick=tick, grasps={'left': left, 'right': grip}, send_frame=dict(frame, right_fk=grip))
+    assert track.bore_continuation_exposure_m > .028
+    expected = float((tip-center)@axis) - frame['bore_half_thickness_m']
+    assert abs(track.effective_overhang_m - actual) < .002
+    assert expected-.004 < track.bore_calibrated_exposure_m <= expected+.001
+    tip_error = track.bore_calibrated_tip_m - tip
+    assert abs(tip_error @ axis) < .002
+    assert np.linalg.norm(tip_error) < .006
+    np.testing.assert_allclose(np.linalg.norm(np.diff(result.nodes_m[74:],axis=0),axis=1), .0125, atol=1.e-9)
+
+    for following in range(13, 17):
+        cutoff = _belief_wire(curve[:69], curve[68])
+        track.update(cutoff,tick=following,grasps={'left': left, 'right': grip},send_frame=dict(frame,right_fk=grip))
+        assert abs(track.effective_overhang_m-actual) < .002
+        assert expected-.004 < track.bore_calibrated_exposure_m <= expected+.001
+
+
+def test_r50_distal_endpoint_without_visible_arc_needs_stereo_and_wrist_comotion():
+    from dataclasses import replace
+    import numpy as np
+
+    for moves_with_wrist in (False, True):
+        track, frame, curve, left = _r49_bore_fixture()
+        start = frame['right_fk']
+        axis = frame['exit_axis']
+        for tick in range(1, 13):
+            grip = start + .004*tick*axis
+            origin = grip if moves_with_wrist else start+.044*axis
+            tip = origin + .0547*axis
+            isolated = replace(_belief_wire(curve[:69],tip),tip_source='bilateral_supported_tip_landmark')
+            track.update(isolated,tick=tick,grasps={'left': left, 'right': grip},send_frame=dict(frame,right_fk=grip))
+        if moves_with_wrist:
+            assert abs(track.effective_overhang_m - .0547) < .002
+            assert .006 < track.bore_calibrated_exposure_m < .015
+        else:
+            assert track.effective_overhang_m is None
+            assert track.bore_calibrated_exposure_m is None

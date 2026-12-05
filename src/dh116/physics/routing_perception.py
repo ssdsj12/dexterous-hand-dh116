@@ -4707,6 +4707,11 @@ class BandedRoutingWire:
         self._bore_retreat_windows = 0
         self._bore_retracted_tip = None
         self.bore_continuation_exposure_m = None
+        self._distal_samples = deque(maxlen=16)
+        self._distal_uncertainty_m = None
+        self.effective_overhang_m = None
+        self.bore_calibrated_exposure_m = None
+        self.bore_calibrated_tip_m = None
         self.fgn_prior_accepted = None
         self.fgn_prior_innovation_mm = None
 
@@ -4715,7 +4720,7 @@ class BandedRoutingWire:
         return self.bore_continuation_exposure_m is not None
 
     @staticmethod
-    def _observed_distal_span(wire, pad, *, exit_axis=None):
+    def _observed_distal_span(wire, pad, *, exit_axis=None, complete_arc=False):
         """Recover an endpoint association only with an optically supported distal arc."""
         tip = _belief_tip_measurement(wire)
         if tip is None or wire.tip_source == 'predicted':
@@ -4723,23 +4728,26 @@ class BandedRoutingWire:
         direction = tip-pad
         chord = np.linalg.norm(direction)
         advance = direction[1] if exit_axis is None else float(direction@exit_axis)
-        if not .052 <= chord <= .30 or advance <= .020:
+        if not (.030 if complete_arc else .052) <= chord <= .30 or advance <= .020:
             return None
         axis = direction/chord
         for fragment in _belief_fragments(wire):
             relative = fragment-pad
             station = relative@axis
             distance = np.linalg.norm(relative-station[:, None]*axis, axis=-1)
-            eligible = (station >= .012) & (station <= chord+.020) & (distance <= .025)
+            eligible = (station >= (.005 if complete_arc else .012)) & (
+                station <= chord+.020) & (distance <= .025)
             curve = fragment[eligible]
             if len(curve) < 4:
                 continue
             curve = curve[np.argsort(station[eligible])]
-            if np.linalg.norm(curve[-1]-tip) > .025 or np.linalg.norm(curve[0]-pad) > .045:
+            if (np.linalg.norm(curve[-1]-tip) > (.010 if complete_arc else .025)
+                    or np.linalg.norm(curve[0]-pad) > (.022 if complete_arc else .045)):
                 continue
             steps = np.linalg.norm(np.diff(np.vstack((pad,curve,tip)), axis=0), axis=-1)
             length = float(steps.sum())
-            if steps.max() <= .050 and .060 <= length <= min(.32,1.30*chord):
+            if (steps.max() <= (.025 if complete_arc else .050)
+                    and (.030 if complete_arc else .060) <= length <= min(.32,1.30*chord)):
                 return length
         return None
 
@@ -4838,6 +4846,77 @@ class BandedRoutingWire:
                 accepted = True
         return grip+np.arange(count+1)[:,None]*step*direction, accepted
 
+    def _observe_effective_overhang(self, frame, grasps, tick, wire):
+        self.bore_calibrated_tip_m = self.bore_calibrated_exposure_m = None
+        if frame is None or ('right' not in grasps and not frame.get('retain_bore')
+                             and tick-self.send_last_grip_tick > 5):
+            self._distal_samples.clear()
+            self._distal_uncertainty_m = self.effective_overhang_m = None
+            return
+        if (frame.get('bore_center') is None or frame.get('retain_bore')
+                or 'right' not in grasps or wire is None or not wire.valid):
+            return
+        grip = np.asarray(grasps['right'], dtype=float)
+        axis = np.asarray(frame['exit_axis'], dtype=float)
+        tip = _belief_tip_measurement(wire)
+        if tip is None or wire.tip_source not in (_MARKERLESS_V6_TIP, 'measured'):
+            return
+        nominal = (self.nodes-1-self.send_indices['right'])*self.initializer.step_m
+        length = float(np.linalg.norm(tip-grip))
+        forward = float((tip-grip)@axis)
+        if not .45*nominal <= length <= 1.1*nominal or forward < .85*length:
+            return
+        arc = self._observed_distal_span(wire, grip, exit_axis=axis, complete_arc=True)
+        have_arc = arc is not None and length <= arc <= 1.12*nominal
+        if not have_arc and not (
+                wire.tip_source == _MARKERLESS_V6_TIP and wire.tip_confidence is not None
+                and wire.tip_confidence >= .90):
+            return
+        self._distal_samples.append((tick, length, grip.copy(), tip.copy(), have_arc))
+        recent = [sample for sample in self._distal_samples if tick-sample[0] <= 20]
+        lengths = np.array([sample[1] for sample in recent])
+        median = float(np.median(lengths))
+        inliers = [sample for sample in recent if abs(sample[1]-median) <= .007]
+        if sum(sample[4] for sample in inliers) >= 3:
+            inliers = [sample for sample in inliers if sample[4]]
+        else:
+            if len(inliers) < 4:
+                return
+            # A static rim or a cropped ridge can produce a repeatable endpoint.
+            # Without an observed arc, identify the tip by its motion with the grip.
+            first, last = inliers[0], inliers[-1]
+            wrist_motion = float((last[2]-first[2])@axis)
+            tip_motion = float((last[3]-first[3])@axis)
+            if abs(wrist_motion) < .003 or not .55 <= tip_motion/wrist_motion <= 1.45:
+                return
+        values = np.array([sample[1] for sample in inliers])
+        estimate = min(nominal, float(np.median(values)))
+        if self.effective_overhang_m is not None:
+            estimate = min(estimate, self.effective_overhang_m+.001)
+        self.effective_overhang_m = estimate
+        spread = 1.4826*float(np.median(abs(values-np.median(values))))
+        self._distal_uncertainty_m = max(.0015, 1.5*spread)
+
+    def _calibrated_bore_tip(self, continuation, constraint, frame):
+        if self._bore_retracted_tip is not None:
+            self.bore_calibrated_tip_m = self._bore_retracted_tip.copy()
+            return
+        if self.effective_overhang_m is None:
+            return
+        if continuation is None:
+            if constraint is not None:
+                grip, direction = constraint
+                self.bore_calibrated_tip_m = grip + self.effective_overhang_m*direction
+            return
+        grip = continuation[0]
+        direction = continuation[-1]-grip
+        direction = direction/np.linalg.norm(direction)
+        tip = grip + self.effective_overhang_m*direction
+        self.bore_calibrated_tip_m = tip
+        depth = float((tip-np.asarray(frame['bore_center']))@frame['exit_axis'])
+        self.bore_calibrated_exposure_m = max(
+            0., depth-frame['bore_half_thickness_m']-self._distal_uncertainty_m)
+
     def _reset_bore_continuation(self):
         self._bore_distal = self._bore_last_feed = self.bore_continuation_exposure_m = None
         self._bore_retracted_tip = None
@@ -4851,12 +4930,20 @@ class BandedRoutingWire:
             self._bore_retreat_windows = 0
             return None
         tip = _belief_tip_measurement(wire) if wire is not None else None
-        stroke = (tip-center)@axis if tip is not None else forward
-        retreat = tip is not None and stroke < forward-.008
+        observed_length = self.effective_overhang_m
+        if observed_length is not None:
+            direction = distal[-1]-distal[0]
+            tip_reference = distal[0] + direction*(observed_length/np.linalg.norm(direction))
+            observed_forward = float((tip_reference-center)@axis)
+        else:
+            observed_forward = forward
+        stroke = (tip-center)@axis if tip is not None else observed_forward
+        retreat = tip is not None and stroke < observed_forward-.008
         if retreat:
             span = (len(distal)-1)*self.initializer.step_m
-            measured = self._observed_distal_span(wire, distal[0], exit_axis=axis)
-            retreat = measured is not None and .87*span <= measured <= span+.015
+            measured = self._observed_distal_span(wire, distal[0], exit_axis=axis,
+                                                  complete_arc=observed_length is not None)
+            retreat = measured is not None and .87*(observed_length or span) <= measured <= span+.015
         self._bore_retreat_windows = self._bore_retreat_windows+1 if retreat else 0
         if self._bore_retreat_windows >= 3:
             self._reset_bore_continuation()
@@ -4934,7 +5021,9 @@ class BandedRoutingWire:
             self.send_last_grip_tick = -20
             self._reset_bore_continuation()
         send_constraint = self._send_constraint(send_frame,grasps,tick) if send_frame is not None else None
+        self._observe_effective_overhang(send_frame, grasps, tick, wire)
         continuation = self._continue_bore(send_frame, grasps, tick, wire) if send_frame is not None else None
+        self._calibrated_bore_tip(continuation, send_constraint, send_frame)
         if send_frame is None and not grasps and fresh:
             # Range bias and material motion are not observable without a
             # tactile anchor. Keep the native measurement as the public

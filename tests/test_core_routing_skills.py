@@ -1913,7 +1913,7 @@ def test_r49_shield_retries_a_smaller_swept_motion_and_holds_independent_finger_
     assert not held.any()
 
 
-def test_r49_fk_handoff_retains_observed_direction_with_an_upstream_reach_floor():
+def test_r50_uncalibrated_fk_handoff_uses_the_pickup_plane_and_upstream_reach_floor():
     import numpy as np
 
     from dh116.rl.routing import _rgb_fk_handoff_point
@@ -1924,5 +1924,51 @@ def test_r49_fk_handoff_retains_observed_direction_with_an_upstream_reach_floor(
     inherited = _rgb_fk_handoff_point(lifted, desk_right, desk_left, None)
     adjusted = _rgb_fk_handoff_point(lifted, desk_right, desk_left, None, material_backoff=True)
     np.testing.assert_allclose(np.linalg.norm(adjusted[:2]-lifted[:2]), .174)
-    np.testing.assert_allclose(adjusted[2], inherited[2])
+    np.testing.assert_allclose(adjusted[2], desk_left[2])
     assert adjusted[1] < inherited[1]
+
+
+def test_r50_route1_feed_budget_is_measured_from_the_entrance():
+    import pytest
+
+    from dh116.rl.routing import _rgb_route1_feed_limit
+
+    assert _rgb_route1_feed_limit(.070, -.043, .002) == pytest.approx(.099)
+    assert _rgb_route1_feed_limit(.070, -.090, .002) == pytest.approx(.125)
+    assert _rgb_route1_feed_limit(.070, -.012, .002) == pytest.approx(.070)
+    assert _rgb_route1_feed_limit(.070, -.010, .002) == pytest.approx(.070)
+
+
+def test_r50_handoff_prefers_registered_wire_and_preserves_its_height_on_dropouts():
+    import numpy as np
+
+    from dh116.rl.routing import _rgb_fk_handoff_point
+
+    pickup = np.array([.590, .140, .305])
+    upstream = np.array([.590, -.035, .305])
+    right = np.array([.589, .141, .380])
+    observed = np.array([.591, -.034, .346])
+    target = _rgb_fk_handoff_point(right, pickup, upstream, observed, material_backoff=True)
+    np.testing.assert_allclose(target, observed)
+    moved = right + [0., .002, .004]
+    predicted = _rgb_fk_handoff_point(
+        moved, pickup, upstream, None, material_backoff=True, registered_offset=target-right,
+    )
+    np.testing.assert_allclose(predicted, observed+[0., .002, .004])
+
+
+def test_r50_palm_entry_brakes_on_distal_contact_before_the_palm_is_seated():
+    import numpy as np
+    import pytest
+
+    from dh116.rl.routing import _rgb_palm_entry_step
+
+    wrist = np.array([.770, -.033, .362])
+    goal = wrist + [-.060, .008, .003]
+    unloaded = _rgb_palm_entry_step(wrist, goal, 0, 0.)
+    distal_only = _rgb_palm_entry_step(wrist, goal, 2, 0.)
+    seated = _rgb_palm_entry_step(wrist, goal, 2, .12)
+    assert np.linalg.norm(distal_only-wrist) == pytest.approx(.00080)
+    assert np.linalg.norm(distal_only-wrist) < np.linalg.norm(unloaded-wrist)
+    assert np.linalg.norm(distal_only-wrist) < np.linalg.norm(seated-wrist)
+    np.testing.assert_allclose(_rgb_palm_entry_step(wrist, wrist, 1, 0.), wrist)

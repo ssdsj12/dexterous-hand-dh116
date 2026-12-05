@@ -1,5 +1,13 @@
 # Changelog
 
+## R50 single-fixture visuotactile routing
+
+- Register the left palm entry from the observed cable and a causal right-hand FK correction. Match the measured standby height and retain tactile verification.
+- Derive feed travel from the measured pinch and entrance plane, up to 125 mm with 12 mm clearance. Record sent motion separately from the planned travel.
+- Use stereo-calibrated effective overhang for release, bypass and regrasp. Keep the bilateral fixture guard and the independent native FP64 sweep interlock.
+- Record native handoffs 0/10 / 0/10 / 0/10, peak recorded pinch 2.76 N, airborne practical completion 0/6 / 0/6, and 10/12 physical bore exits. The complete tabletop qualification remains gated by the handoff result.
+- Archive native camera teardown outcomes and 633 passing CPU and CUDA tests.
+
 ## R49 single-fixture visuotactile routing
 
 - Use direct palm entry from the stereo-refined right-hand FK target, guided finger seating and tactile-confirmed load transfer.
