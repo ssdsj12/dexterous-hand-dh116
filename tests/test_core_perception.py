@@ -2669,29 +2669,6 @@ def test_r44_distal_arc_requires_observed_support_beyond_the_fk_pad():
 
 
 
-def test_r44_frozen_dynamics_refines_ei_without_an_unmeasured_contact_normal():
-    import numpy as np
-
-    from dh116.physics.routing_perception import CosseratBeliefPredictor, RoutingWireBelief
-    from dh116.rl.cosserat_fgn import CosseratFGN, refine_suspended_ei_fgn
-
-    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval()
-    s = np.linspace(0., 1., 81)
-    predictor = CosseratBeliefPredictor(model, s)
-    position = np.column_stack((np.full_like(s, .52), s-.50, .58-.020*(s-.55)**2))
-    visible = np.ones(81, dtype=bool)
-    belief = RoutingWireBelief(0, position, np.zeros_like(position), np.full(81,.01), visible, True, 0)
-    sensors = {key: np.zeros(shape) for key, shape in predictor._required.items() if key != 'material'}
-    sensors['wrist_rot'][:, 0] = 1.
-    sensors['pad_poses'][:, :, 3] = 1.
-    sensors['wrist_pos'][:] = [.54, .12, .59]
-    history = [(belief, np.zeros(24), sensors, belief)] * 8
-    estimate = refine_suspended_ei_fgn(model, history, .009, .080, 9.81, .005, s, 'cpu')
-    assert .006 < estimate < .013
-    assert all(parameter.grad is None for parameter in model.parameters())
-
-
-
 def test_r45_front_plane_uses_the_cylinder_base_and_rejects_detached_distractors():
     import numpy as np
     from dh116.physics.routing_perception import fit_routing_fixture_cloud
@@ -2768,3 +2745,78 @@ def test_r45_ei_span_accepts_recent_consistent_samples_across_brief_occlusion():
         value = probe.observe(fit,40,.075,tick=tick,left_index=0,vertical_loads_n=(.075,.075),
                               optical_wire=observed,anchors_m=(wire[0],wire[-1]))
     assert value is not None and abs(value-ei) < 1.e-6
+
+
+def test_r46_banded_wire_aligns_a_clipped_working_span_to_the_tip_and_fk_anchors():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    # The tip is separately visible, but the arc near the right hand and
+    # 38 cm of upstream tail are missing. The optical arc must keep its scale.
+    y = np.linspace(-.12,.30,43)
+    points = np.column_stack((np.full_like(y,.48),y,np.full_like(y,.55)))
+    left = np.array([.48,-.08,.55])
+    right = np.array([.48,.34,.55])
+    tip = np.array([.52,.44,.55])
+    wire = _belief_wire(points,tip)
+    tracker = BandedRoutingWire(1., 81, [1.2,.05,.8])
+    tracker.update(wire,tick=0,grasps={})
+    fit = tracker.update(wire,tick=1,grasps={'left':left,'right':right})
+    assert tracker.grasps == {'left':37, 'right':71}
+    np.testing.assert_array_equal(fit.nodes_m[37],left)
+    np.testing.assert_array_equal(fit.nodes_m[71],right)
+    assert np.linalg.norm(fit.tip_m-tip) < .005
+    assert not np.any(fit.observed_mask[:28])
+
+
+def test_r46_banded_wire_rejects_an_inconsistent_learned_working_span():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    y = np.linspace(-.17,.43,61)
+    points = np.column_stack((np.full_like(y,.49),y,np.full_like(y,.56)))
+    wire = _belief_wire(points, points[-1])
+    anchors = {'left': points[10], 'right': points[-11]}
+    reference = BandedRoutingWire(1.,81,[1.2,.04,.78])
+    poisoned = BandedRoutingWire(1.,81,[1.2,.04,.78])
+    for tracker in (reference, poisoned):
+        tracker.update(wire,tick=0,grasps={})
+        tracker.update(wire,tick=1,grasps=anchors)
+    rm = reference.update(wire,tick=2,grasps=anchors)
+    pm = poisoned.update(wire,tick=2,grasps=anchors,forecast=poisoned.state.nodes_m+[.244,0.,0.])
+    np.testing.assert_allclose(pm.nodes_m,rm.nodes_m,atol=1.e-10)
+
+
+def test_r46_bimanual_ei_identifies_stiffness_independently_of_end_moments():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingEIProbe
+
+    length, load = .39, .19
+    t = np.linspace(0.,1.,81)
+    for ei, clamp, asymmetric in ((.025, .7, -.3), (.005, .35, .15)):
+        tf = t*(1.-t)
+        amplitude = load*length**3/(24.*ei)
+        sag = amplitude*(tf**2+(1.-clamp)*tf+asymmetric*tf*(t-.5))
+        curve = np.column_stack((np.full_like(t,.45),t*length,.565-sag))
+        probe = RoutingEIProbe(.30,.0125)
+        for tick in range(12):
+            result = probe.observe(None,71,None,tick=tick,left_index=36,
+                                   vertical_loads_n=(load/2.,load/2.),
+                                   optical_wire=_belief_wire(curve,curve[-1]),
+                                   anchors_m=(curve[0],curve[-1]))
+        assert result is not None
+        assert abs(result/ei-1.) < .09
+
+
+def test_r46_startup_bore_ring_requires_dense_angular_coverage():
+    import numpy as np
+    from dh116.physics.routing_perception import _routing_bore_ring_center
+
+    angle = np.linspace(0.,2.*np.pi,64,endpoint=False)
+    center = np.array([.487,.47,.561])
+    ring = center + np.column_stack((.012*np.cos(angle),np.zeros_like(angle),.012*np.sin(angle)))
+    optical = center + [.008,0.,-.004]
+    axis = np.array([0.,1.,0.])
+    fit = _routing_bore_ring_center(ring,optical,axis)
+    assert fit is not None and np.linalg.norm(fit-center) < .006
+    assert _routing_bore_ring_center(ring[:18],optical,axis) is None

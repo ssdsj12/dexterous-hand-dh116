@@ -2402,6 +2402,7 @@ class RoutingFixtureScan:
         self.min_samples = min_samples
         self.peg_min_samples = peg_min_samples
         self.dense_frames = []
+        self.bore_cloud_centers = {slot: [] for slot in self.bore_slots}
         normal = np.asarray(board_normal_xyz, dtype=float)
         if normal.shape != (3,) or not np.isfinite(normal).all() or np.linalg.norm(normal) < 1.e-6:
             raise ValueError('fixture scan requires a calibrated board normal')
@@ -2458,13 +2459,22 @@ class RoutingFixtureScan:
             center = np.average(retained, axis=0, weights=weights)
         return center, [readings[i][1] for i in ids]
 
-    def observe_cloud(self, cloud, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340, hand_bounds=None, camera_origin=None):
+    def observe_cloud(self, cloud, *, max_pegs=3, bore_centers=(), bore_rings=(), max_peg_length_m=.340,
+                      hand_bounds=None, camera_origin=None):
         if self.lock is not None:
             raise ValueError('a sealed fixture pose cannot accept more depth returns')
         self.dense_frames.append(fit_routing_fixture_cloud(
             cloud, max_pegs=max_pegs, bore_centers=bore_centers, max_peg_length_m=max_peg_length_m,
             hand_bounds=hand_bounds, camera_origin=camera_origin,
         ))
+        points = np.asarray(cloud, dtype=float)
+        if hand_bounds is not None:
+            for low, high in hand_bounds:
+                points = points[~((points >= low) & (points <= high)).all(axis=1)]
+        for bore in bore_rings:
+            center = _routing_bore_ring_center(points, bore.center_m, bore.axis_xyz)
+            if center is not None:
+                self.bore_cloud_centers[bore.slot].append(center)
 
     def _dense_consensus(self):
         if not self.dense_frames:
@@ -2499,8 +2509,17 @@ class RoutingFixtureScan:
                 axis = np.median(np.stack([row.axis_xyz for row in rows]), axis=0)
                 norm = np.linalg.norm(axis)
                 if norm > 1.e-6:
-                    bores.append(replace(rows[0], center_m=center[0], axis_xyz=axis / norm, entry_m=None,
-                                         temporal_samples=len(rows), validation='locked'))
+                    position = center[0]
+                    cloud = self.bore_cloud_centers[slot]
+                    source = rows[0].source
+                    if len(cloud) >= 4:
+                        cluster = np.median(cloud,axis=0)
+                        inliers = np.linalg.norm(cloud-cluster,axis=-1) <= .010
+                        if np.count_nonzero(inliers) >= 4 and .003 < np.linalg.norm(cluster-position) <= .016:
+                            position = .42*position + .58*np.median(np.asarray(cloud)[inliers],axis=0)
+                            source += '+dense_annulus_consensus'
+                    bores.append(replace(rows[0], center_m=position, axis_xyz=axis / norm, entry_m=None,
+                                         source=source, temporal_samples=len(rows), validation='locked'))
         peg = None
         fit = self._consensus(None)
         reason = 'locked_clear_view_scan'
@@ -4219,7 +4238,8 @@ class CosseratBeliefPredictor:
         return packed[:, :3], packed[:, 3]
 
 
-def solve_routing_wire_banded(prior, vision, vision_weight, rays, anchors, spacing_m, *, previous_bias=0., ei_nm2=None):
+def solve_routing_wire_banded(prior, vision, vision_weight, rays, anchors, spacing_m, *, previous_bias=0.,
+                              ei_nm2=None, max_bias_m=.15):
     """IRLS on a material chain and one shared optical range offset.
 
     Each material edge contributes a tridiagonal displacement factor. Curvature
@@ -4244,12 +4264,12 @@ def solve_routing_wire_banded(prior, vision, vision_weight, rays, anchors, spaci
     if len(fixed):
         known[fixed] = [anchors[k] for k in fixed]
     evidence = fixed[weight[fixed] > 0.]
-    bias = float(np.clip(previous_bias, -.15, .15))
+    bias = float(np.clip(previous_bias, -max_bias_m, max_bias_m))
     bias_precision = 8.
     bias_mean = bias
     if len(evidence):
         distances = np.einsum('ij,ij->i', sensor[evidence] - known[evidence], rays[evidence])
-        bias_mean = bias = float(np.clip(np.median(distances), -.15, .15))
+        bias_mean = bias = float(np.clip(np.median(distances), -max_bias_m, max_bias_m))
         bias_precision = 20.
     x = prior.copy()
     x[fixed] = known[fixed]
@@ -4286,7 +4306,7 @@ def solve_routing_wire_banded(prior, vision, vision_weight, rays, anchors, spaci
         factors = solve_banded((1, 1), lhs, np.column_stack((rhs, coupling)), check_finite=False)
         free, response = factors[:, :3], factors[:, 3:]
         schur = max(h_bias-float(np.sum(coupling*response)), 1.e-8)
-        bias = float(np.clip((rhs_bias-float(np.sum(coupling*free)))/schur, -.15, .15))
+        bias = float(np.clip((rhs_bias-float(np.sum(coupling*free)))/schur, -max_bias_m, max_bias_m))
         x = free-bias*response
     return x, bias
 
@@ -4348,6 +4368,37 @@ def _routing_cylinder_section(y, depth, max_peg_length_m):
             best_score=score
             best=(mid+center, first, last, radius, np.median(error[support]))
     return best, best_score
+
+
+def _routing_bore_ring_center(points, center, axis):
+    """Refine an optical hole center with well-sampled annular depth support."""
+    straight = np.array([1., 0., 0.])
+    cross = straight-(straight@axis)*axis
+    if np.linalg.norm(cross) < .10:
+        return None
+    cross /= np.linalg.norm(cross)
+    frame = np.column_stack((cross,np.cross(cross,axis)))
+    delta = points-center
+    radial = delta@frame
+    near = (np.abs(delta@axis) <= .008) & (np.linalg.norm(radial,axis=-1) <= .033)
+    if np.count_nonzero(near) < 28:
+        return None
+    radial = radial[near]
+    grid = np.linspace(-.012,.012,17)
+    a,b = np.meshgrid(grid,grid)
+    offsets = np.column_stack((a.ravel(), b.ravel()))
+    dx,dz = (radial[None]-offsets[:, None]).transpose(2,0,1)
+    radius = np.hypot(dx,dz)
+    angle = ((np.arctan2(dz,dx)+np.pi)*(4./np.pi)).astype(int)%8
+    ring = (.006 <= radius) & (radius <= .018)
+    coverage = np.column_stack([(ring & (angle == j)).sum(axis=1) for j in range(8)])
+    scores = np.sqrt(coverage).sum(axis=1) - .65*(radius < .0045).sum(axis=1)
+    scores -= 45.*np.linalg.norm(offsets,axis=1)
+    enough = (coverage > 0).sum(axis=1) >= 7
+    if not enough.any():
+        return None
+    index = int(np.argmax(np.where(enough,scores,-np.inf)))
+    return center + frame@offsets[index]
 
 
 def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_length_m=.340, hand_bounds=None, camera_origin=None):
@@ -4459,6 +4510,18 @@ def fit_routing_fixture_cloud(points, *, max_pegs=3, bore_centers=(), max_peg_le
                     view = np.asarray(camera_origin)@across-median
                     view /= max(1.e-8,np.linalg.norm(view))
                     center = median-radius*np.array([.08,.48])*view
+        # A shallow end ribbon can leak depth beyond a densely sampled
+        # short cylinder. Trim it only after a sustained fall in occupancy.
+        on_arc = np.abs(np.linalg.norm(y-center,axis=1)-radius) <= .006
+        axial = depth[ids][on_arc]
+        if camera_origin is not None and .065 <= last-first <= .16 and len(axial) >= 70:
+            edges = np.arange(first,last+.008,.006)
+            counts = np.histogram(axial, edges)[0]
+            for j in range(max(7, len(counts)-6),len(counts)-2):
+                before = np.median(counts[j-4:j])
+                if before >= 4 and np.median(counts[j:]) <= .56*before:
+                    last = float(edges[j]+.002)
+                    break
         center_on_plane = across@center + intercept*normal
         # The attachment and the tip come from the same cylindrical consensus.
         # Only bridge the small part of the root occluded by the plate itself.
@@ -4532,6 +4595,9 @@ class BandedRoutingWire:
         self.tip_reacquisitions = 0
         self.last_solver_ms = None
         self.visual_observation = None
+        self.provisional_alignment = False
+        self.fgn_prior_accepted = None
+        self.fgn_prior_innovation_mm = None
 
     @staticmethod
     def _observed_distal_span(wire, pad):
@@ -4561,6 +4627,61 @@ class BandedRoutingWire:
                 return length
         return None
 
+    def _align_working_span(self, wire, previous, grasps):
+        """Lay out material stations backwards from the tip and the FK pads."""
+        left, right = (np.asarray(grasps[name], dtype=float) for name in ('left', 'right'))
+        chord = right-left
+        length = np.linalg.norm(chord)
+        if not .14 <= length <= .70:
+            return None
+        step = self.initializer.step_m
+        tip = _belief_tip_measurement(wire) if wire is not None and wire.tip_source != 'predicted' else None
+        span = self._observed_distal_span(wire, right) if wire is not None and wire.valid else None
+        if span is None and tip is not None:
+            distal = tip-right
+            separation = np.linalg.norm(distal)
+            if .045 <= separation <= .20 and distal@chord > 0.:
+                span = float(separation)
+            else:
+                tip = None
+        if span is None:
+            # No measurable tip yet. Keep the intended short distal span
+            # provisional until the distal optical arc becomes observable.
+            span = self.gripped_overhang_m or .075
+        right_index = self.nodes-1-int(np.rint(span/step))
+
+        bridge = np.stack((left, right))
+        if wire is not None and wire.valid:
+            points = np.concatenate((bridge, wire.points_m))
+            direction = chord/length
+            t = (points-left)@direction
+            off_axis = np.linalg.norm(points-left-t[:, None]*direction, axis=1)
+            valid = (t > .017) & (t < length-.017) & (off_axis < .045)
+            # Use one centroid per station bin so pixel samples cannot inflate
+            # arc length through lateral stereo jitter.
+            bins = np.rint(t[valid]/.018).astype(int)
+            observed = points[valid]
+            bridge = np.vstack((left, [np.median(observed[bins == b], axis=0) for b in np.unique(bins)], right)) if len(observed) else bridge
+        arc = np.r_[0., np.linalg.norm(np.diff(bridge, axis=0), axis=1).cumsum()]
+        separation = int(np.rint(arc[-1]/step))
+        left_index = right_index-separation
+        if not 1 <= left_index < right_index < self.nodes-1:
+            return None
+        nodes = previous.copy()
+        stations = np.linspace(0.,arc[-1],separation+1)
+        nodes[left_index:right_index+1] = np.column_stack([np.interp(stations,arc,c) for c in bridge.T])
+        # Carry the free tail relative to the left anchor. Its shape is still
+        # unobserved and never defines the material index of either hand.
+        direction = bridge[1]-left
+        direction /= max(np.linalg.norm(direction),1.e-8)
+        nodes[:left_index] = left + np.arange(-left_index,0)[:,None]*step*direction
+        tip_direction = tip-right if tip is not None else chord
+        tip_direction /= max(np.linalg.norm(tip_direction),1.e-8)
+        nodes[right_index+1:] = right + np.arange(1,self.nodes-right_index)[:,None]*step*tip_direction
+        if tip is not None:
+            nodes[right_index:] = np.linspace(right,tip,self.nodes-right_index)
+        return nodes, {'left':left_index,'right':right_index}, tip is None
+
     def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None):
         from time import perf_counter
 
@@ -4570,7 +4691,9 @@ class BandedRoutingWire:
         self.tick = tick
         fresh = wire is not None and wire.valid and len(wire.points_m) >= 5
         self.visual_observation = wire if fresh else None
-        if not grasps and fresh and forecast is None:
+        self.fgn_prior_accepted = None
+        self.fgn_prior_innovation_mm = None
+        if not grasps and fresh:
             # Range bias and material motion are not observable without a
             # tactile anchor. Keep the native measurement as the public
             # observation and bootstrap only the internal material grid.
@@ -4587,11 +4710,25 @@ class BandedRoutingWire:
             if self.state is None:
                 return None
             self.last_visual_tick = tick
-            return self.state
         previous = self.state.nodes_m
         prior = previous + self.state.velocities_m_s*min(elapsed/60., .05)
+        dual = {'left', 'right'} <= grasps.keys()
+        prior_alignment = None
+        if dual and (not {'left', 'right'} <= self.grasps.keys() or
+                     (self.provisional_alignment and fresh and wire.tip_valid)):
+            prior_alignment = self._align_working_span(wire, prior, grasps)
+            if prior_alignment is not None:
+                prior, self.grasps, self.provisional_alignment = prior_alignment
+                previous = prior
         if forecast is not None:
-            prior = forecast
+            work = self.grasps.get('left', 0)
+            self.fgn_prior_accepted = False
+            if forecast.shape == prior.shape and np.isfinite(forecast).all():
+                error = np.linalg.norm(forecast[work:]-prior[work:],axis=-1)
+                self.fgn_prior_innovation_mm = 1000.*float(np.median(error))
+                if prior_alignment is None and self.fgn_prior_innovation_mm <= 18.:
+                    prior = forecast
+                    self.fgn_prior_accepted = True
         next_grasps = {}
         support = {}
         for name, point in grasps.items():
@@ -4599,7 +4736,7 @@ class BandedRoutingWire:
             idx = self.grasps.get(name)
             if idx is None:
                 idx = int(np.linalg.norm(previous-p, axis=-1).argmin())
-            if name == 'right' and fresh and self.nodes-1-idx < 5:
+            if name == 'right' and not dual and fresh and self.nodes-1-idx < 5:
                 span = self._observed_distal_span(wire, p)
                 if span is not None:
                     idx = self.nodes-1-int(np.rint(span/self.initializer.step_m))
@@ -4624,9 +4761,16 @@ class BandedRoutingWire:
                 np.add.at(measured, idx, influence[:, None]*fragment)
                 np.add.at(votes, idx, influence)
         tip = _belief_tip_measurement(wire) if wire is not None and wire.tip_source != 'predicted' else None
+        if tip is not None and 'right' in next_grasps:
+            overhang = self.gripped_overhang_m
+            distance = np.linalg.norm(tip-np.asarray(grasps['right']))
+            if not .30*overhang <= distance <= overhang+.023:
+                tip = None
         if tip is not None:
-            votes[-1] += 1.5
-            measured[-1] += 1.5*tip
+            # The endpoint is a unique material observation. Do not average
+            # it with fragment correspondences that project onto the last node.
+            votes[-1] = 2.
+            measured[-1] = 2.*tip
         observed = votes > 0.
         if observed.any():
             self.last_visual_tick = tick
@@ -4639,7 +4783,7 @@ class BandedRoutingWire:
         start = perf_counter()
         positions, self.bias = solve_routing_wire_banded(
             prior, measured, votes.clip(0., 2.), rays, support, self.initializer.step_m,
-            previous_bias=self.bias, ei_nm2=ei_nm2,
+            previous_bias=self.bias, ei_nm2=ei_nm2, max_bias_m=.026,
         )
         self.last_solver_ms = (perf_counter()-start)*1000.
         velocity = ((positions-previous)*(60./elapsed)).clip(-.5,.5)
@@ -4699,21 +4843,48 @@ class RoutingEIProbe:
             self.reason = 'bimanual_span_not_suspended'
             return None
         t = u[mid]
-        shape = 3.2*t*(1.-2.*t**2+t**3)
-        # A range offset between the optical ribbon and the pad sites can
-        # make every sample lie above the FK chord. Estimate the offset and
-        # tilt as nuisance terms rather than interpreting them as curvature.
-        basis = np.column_stack((np.ones_like(t),t-.5,shape))
         deflection = left[2]+t*chord[2]-z
-        parameters = np.linalg.lstsq(basis,deflection,rcond=None)[0]
-        for _ in range(2):
-            residual = basis@parameters-deflection
-            weight = np.sqrt(np.minimum(1.,.003/np.maximum(np.abs(residual),1.e-8)))
-            parameters = np.linalg.lstsq(weight[:,None]*basis,weight*deflection,rcond=None)[0]
-        bias, tilt, sag = map(float,parameters)
+        order = np.argsort(t)
+        t, deflection = t[order], deflection[order]
+        # One sample per projected station bin reduces unequal pixel density
+        # and the effect of rays crossing a nearby hand or fixture.
+        slots = np.rint(t/.025).astype(int)
+        groups = [slots == slot for slot in np.unique(slots)]
+        t = np.array([np.median(t[g]) for g in groups])
+        deflection = np.array([np.median(deflection[g]) for g in groups])
+        tf = t*(1.-t)
+        pinned = 3.2*(tf**2+tf)
+
+        def robust_fit(basis):
+            parameters = np.linalg.lstsq(basis,deflection,rcond=None)[0]
+            for _ in range(2):
+                residual = basis@parameters-deflection
+                weight = np.sqrt(np.minimum(1.,.003/np.maximum(np.abs(residual),1.e-8)))
+                parameters = np.linalg.lstsq(weight[:,None]*basis,weight*deflection,rcond=None)[0]
+            return parameters
+
+        # The quartic load term is common to pinned and clamped supports.
+        # Constant, tilt, quadratic and cubic absorb optical datum and end moments.
+        pinned_basis = np.column_stack((np.ones_like(t), t-.5, pinned))
+        bias, tilt, sag = map(float,robust_fit(pinned_basis))
         if abs(bias)+.5*abs(tilt) > .035:
             self.reason = 'bimanual_optical_datum_uncertain'
             return None
+        span_model = 'pinned_end_fallback'
+        # Estimate arc slack from the smooth fitted optical geometry, not
+        # the raw jagged RGB-D polyline. It weights the gravity load partition.
+        grid = np.linspace(0.,1.,17)
+        q = grid*(1.-grid)
+        arc_shape = sag*3.2*(q**2+q)
+        if len(t) >= 9 and np.ptp(t) >= .40:
+            free_basis = np.column_stack((pinned_basis[:,:2], tf, tf*(t-.5), tf**2))
+            datum, slope, quadratic, cubic, load_term = map(float,robust_fit(free_basis))
+            if (.0012 <= load_term <= .35*length and -.35*load_term <= quadratic <= 1.40*load_term
+                    and abs(cubic) <= 1.8*load_term and abs(datum)+.5*abs(slope) <= .035):
+                sag = (5./16.)*load_term
+                arc_shape = quadratic*q+cubic*q*(grid-.5)+load_term*q**2
+                span_model = 'quartic_end_moment'
+        excess_arc = float(np.hypot(length/16.,np.diff(arc_shape)).sum() - length)
         measured = np.maximum(0.,np.asarray(vertical_loads_n,dtype=float))
         if not np.isfinite(measured).all() or min(measured) < .010:
             self.reason = 'bimanual_vertical_load_unavailable'
@@ -4722,17 +4893,18 @@ class RoutingEIProbe:
         # weight by the inter-hand span for the uniform linear-density model.
         force = float(measured.sum())
         if self.wire_length_m is not None:
-            force *= length/self.wire_length_m
+            force *= (length+excess_arc)/self.wire_length_m
         self.last_measurement = {'span_m':length,'sag_m':sag,'span_load_n':force,
                                  'hand_vertical_n':measured.tolist(),'optical_points':int(mid.sum()),
-                                 'chord_bias_m':bias,'chord_tilt_m':tilt}
+                                 'chord_bias_m':bias,'chord_tilt_m':tilt,
+                                 'optical_arc_excess_m':excess_arc,'beam_fit':span_model}
         if not .0006 <= sag <= .20*length or not .025 <= force <= 3.:
             self.reason = 'bimanual_sag_or_weight_unobservable'
             return None
         return (length,sag,force)
 
     def _cantilever_sample(self, fit, right_index, load_n):
-        if right_index is None or load_n is None or not 0 <= right_index < len(fit.nodes_m)-4:
+        if fit is None or right_index is None or load_n is None or not 0 <= right_index < len(fit.nodes_m)-4:
             return None
         distal = fit.nodes_m[right_index:]
         free_length = (len(distal)-1)*self.spacing
@@ -4752,7 +4924,7 @@ class RoutingEIProbe:
         return (free_length,sag,load_n)
 
     def observe(self, fit, right_index, load_n, *, tick, other_grasp=False, left_index=None,
-                vertical_loads_n=None, optical_wire=None, anchors_m=None, refiner=None):
+                vertical_loads_n=None, optical_wire=None, anchors_m=None):
         from time import perf_counter
         from dh116.rl.cosserat_fgn import estimate_suspended_ei
 
@@ -4788,7 +4960,7 @@ class RoutingEIProbe:
             start = perf_counter()
             self.initial = estimate_suspended_ei(*np.asarray(self.samples).T,support=mode)
             if self.initial is not None:
-                self.locked = self.initial if refiner is None else refiner(self.initial)
+                self.locked = self.initial
                 self.lock_tick = tick
                 self.lock_ms = (perf_counter()-start)*1000.
                 self.reason = 'locked_measured_suspension'

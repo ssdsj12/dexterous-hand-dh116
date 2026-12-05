@@ -1,5 +1,12 @@
 # Changelog
 
+## R46 tactile descent, material alignment and suspended EI
+
+- Apply a table-clearance floor and tactile descent braking, complete thumb opposition independently of jaw load, and keep immediate force relief through handoff.
+- Initialize material stations from the observed distal arc and both measured grasp sites. Gate learned priors against the kinematic working span and report separate working-span and full-wire prediction errors.
+- Fit suspended gravity curvature with optical datum and support-moment terms. Remove the frozen-model EI gradient path. Refine short fixture endpoints and sufficiently sampled bore annuli only during the startup scan.
+- Record 8/10 qualified fixture scans, EI locks 4/4 / 4/4, tabletop handoffs 0/10 / 0/10 / 0/10, airborne practical completion 0/6 / 0/6, and 602 passing CPU and CUDA tests.
+
 ## R45 front-face stereo, suspended-span EI and force deadband
 
 - Fit the visible board face and supported cylinder endpoints during the startup scan. Exclude wrist volumes and keep V8.1 wire observations for the live estimator.

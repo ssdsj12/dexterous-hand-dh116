@@ -1625,7 +1625,7 @@ def test_r45_pinch_deadband_holds_when_sufficient_and_releases_on_either_jaw():
     from dh116.rl.routing import _rgb_verified_carry_q
 
     q = np.array([.408,.041,.751,.9,.9,.9])
-    for loads in ((1.4,1.8),(.91,1.3)):
+    for loads in ((1.4,1.8),(1.01,1.3)):
         np.testing.assert_array_equal(_rgb_verified_carry_q(q,q,loads,.24),q)
     earlier = _rgb_verified_carry_q(q,q,(6.,1.4),0.)
     assert earlier[1] < q[1] and earlier[2] <= q[2]
@@ -1642,3 +1642,31 @@ def test_r45_low_force_wider_pad_gap_requires_independent_optical_lift():
     assert _rgb_micro_lift_gate(pads,.30,16,(.31,None),(.33,None),low_force_capture=True) == 'verified'
     assert _rgb_micro_lift_gate(pads,.30,16,(None,None),(None,None),low_force_capture=True) == 'pickup_pad_gap_out_of_band'
     assert _rgb_micro_lift_gate(pads,.30,6,(.31,None),(.33,None),low_force_capture=True) != 'verified'
+
+
+def test_r46_light_touch_allows_opposition_and_overload_releases_immediately():
+    import numpy as np
+    from dh116.rl.routing import _rgb_pickup_closing_q
+
+    opened = np.array([.19,.016,.52,.026,.026,.026])
+    closed = np.array([.397,.029,.723,.026,.026,.026])
+    actual = opened.copy()
+    for _ in range(50):
+        actual = _rgb_pickup_closing_q(actual,closed,(.17,.04))
+    assert abs(actual[0]-closed[0]) < .002
+    assert actual[2] > opened[2]
+    protected = _rgb_pickup_closing_q(actual,closed,(1.3,1.5))
+    np.testing.assert_array_equal(protected[1:3],actual[1:3])
+    assert _rgb_pickup_closing_q(actual,closed,(1.3,4.))[2] < actual[2]
+
+
+def test_r46_open_descent_floor_and_contact_brake_do_not_command_downward_motion():
+    import numpy as np
+    from dh116.rl.routing import _rgb_pickup_descent_z
+
+    # The low finger pad is measured at 6 mm over the table. Its still
+    # descending command must floor before physical pad clearance is lost.
+    z, brake = _rgb_pickup_descent_z(.39,.42,.306,.30,0.)
+    assert z >= .417 and not brake
+    z, brake = _rgb_pickup_descent_z(.39,.42,.306,.30,.46)
+    assert z >= .420 and brake

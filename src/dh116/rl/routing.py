@@ -1483,27 +1483,22 @@ class SingleLaneRoutingExpert:
         if self.stage == 'pickup_tactile_close':
             self.cmd_pos[1] = self.rgb_pickup_wrist_goal.copy()
             # Keep the more extended, open index pad out of the table during closure.
-            miss = self.table_top_z + .009 - min(right['thumb'][2], right['index'][2])
+            miss = self.table_top_z + .006 - min(right['thumb'][2], right['index'][2])
             self.rgb_closure_clearance_m = float(np.clip(self.rgb_closure_clearance_m + .22 * miss, 0., .008))
             self.cmd_pos[1, 2] += self.rgb_closure_clearance_m
-            if max(loads) >= .15:
-                self.right_pinch_close_rad = _rgb_verified_carry_q(
-                    self.right_pinch_close_rad, self.right_pinch_close_rad, loads, age,
-                )
-            else:
-                target_q = opened + _smoothstep(age / .55) * (closed - opened)
-                self.right_pinch_close_rad += np.clip(target_q-self.right_pinch_close_rad,-.006,.006)
+            self.right_pinch_close_rad = _rgb_pickup_closing_q(self.right_pinch_close_rad, closed, loads)
             self.cmd_q[1] = self.right_pinch_close_rad.copy()
             unilateral = _rgb_unilateral_step(right, loads)
             self.rgb_unilateral_windows = self.rgb_unilateral_windows + 1 if unilateral is not None else 0
-            if self.rgb_unilateral_windows >= 3 and self.rgb_pickup_audit['recenters'] < 2:
+            opposed = abs(self.cmd_q[1, 0] - closed[0]) <= .009
+            if opposed and self.rgb_unilateral_windows >= 3 and self.rgb_pickup_audit['recenters'] < 2:
                 self.rgb_pickup_audit['recenters'] += 1
                 self.rgb_recenter_delta = unilateral
                 self.rgb_recenter_open_s = None
                 self._enter('pickup_tactile_recenter', now, pads)
                 return
             self.dwell = self.dwell + 1 if min(loads) >= .45 else 0
-            if age >= .32 and self.dwell >= 8:
+            if opposed and age >= .32 and self.dwell >= 8:
                 self.rgb_pickup_pad_z = float((right['thumb'][2] + right['index'][2]) * .5)
                 self.rgb_micro_before = self.rgb_pickup_view[2] if self.rgb_pickup_view is not None else (None, None)
                 self.rgb_pickup_audit['micro_lift_attempts'] += 1
@@ -1525,6 +1520,9 @@ class SingleLaneRoutingExpert:
             self.table_pickup_wire_point = point.copy()
             self.table_pickup_left_probe = left_point + np.array([.010, .0005, .075])
             self.rgb_pickup_wrist_goal = point + TABLETOP_PINCH_OFFSET_M[profile]
+            self.rgb_pickup_wrist_goal[2] = max(
+                self.rgb_pickup_wrist_goal[2], self.table_top_z + TABLETOP_PINCH_OFFSET_M[profile, 2] + .004,
+            )
         if self.rgb_pickup_wrist_goal is None:
             if age >= 1.3:
                 self._retry_rgb_pickup(now, pads, 'pickup_no_fresh_wire')
@@ -1543,8 +1541,17 @@ class SingleLaneRoutingExpert:
                 self._retry_rgb_pickup(now, pads, 'pickup_wide_aperture_not_reached')
         if self.rgb_descend_s is not None:
             descent_s = now - self.rgb_descend_s
-            self.cmd_pos[1] = hover + _smoothstep(descent_s / .64) * (self.rgb_pickup_wrist_goal - hover)
-            if descent_s >= .65:
+            self.cmd_pos[1] = hover + _smoothstep(descent_s / .85) * (self.rgb_pickup_wrist_goal - hover)
+            wrist_z = float(right['base_pos'][2])
+            pad_z = min(right['thumb'][2], right['index'][2])
+            peak = max(*loads, contacts.get('right_palm_n', 0.), *contacts.get('right_digit_loads_n', ()))
+            self.cmd_pos[1, 2], brake = _rgb_pickup_descent_z(
+                self.cmd_pos[1, 2], wrist_z, pad_z, self.table_top_z, peak,
+            )
+            if brake or descent_s >= .86:
+                if brake:
+                    self.rgb_pickup_audit['descent_contact_brakes'] = self.rgb_pickup_audit.get('descent_contact_brakes', 0) + 1
+                self.rgb_pickup_wrist_goal = self.cmd_pos[1].copy()
                 self._enter('pickup_tactile_close', now, pads)
 
     def _enter(self, next_stage: str, sim_time_s: float, pads: dict):
@@ -5046,21 +5053,47 @@ def _routing_material(radius_m, density, gravity, observed_ei):
     return np.array((radius_m, (observed_ei/(density*gravity))**(1/3), observed_ei, 0., density), dtype=np.float32)
 
 
+def _rgb_pickup_descent_z(goal_z, wrist_z, pad_z, table_z, peak_load):
+    """Brake at measured wrist height and reserve open-pad clearance."""
+    floor = wrist_z + table_z + .004 - pad_z
+    brake = peak_load >= .45
+    return max(goal_z, floor, wrist_z - (0. if brake else .002)), brake
+
+
+def _rgb_pickup_closing_q(previous, closed, loads):
+    """Complete the opposition stroke independently of the closing fingers."""
+    force = np.asarray(loads)
+    result = previous.copy()
+    result[0] += np.clip(closed[0]-previous[0], -.006, .006)
+    if force.max() > 2.6:
+        result[1:3] = _rgb_verified_carry_q(previous, closed, loads, 0.)[1:3]
+    elif force.min() < 1.1 and force.max() < 2.2:
+        step = np.array([.0009, .006])*np.clip((2.2-force)/1.3, 0., 1.)
+        # After reaching the calibrated closure, build only the measured
+        # load missing from the hold band. Limit travel about that calibration.
+        approaching = previous[1:3] < closed[1:3] - .0002
+        regulation = _rgb_verified_carry_q(previous, closed, loads, 0.)[1:3]
+        result[1:3] = np.where(
+            approaching, np.minimum(closed[1:3], previous[1:3]+step), regulation,
+        )
+    return result
+
+
 def _rgb_verified_carry_q(previous, verified, loads, elapsed_s):
     """Keep the minimum useful pinch with an immediate overforce release."""
     result = previous.copy()
     force = np.asarray(loads)
-    if force.max() > 2.65:
-        delta = -np.array([.0020, .0028])*np.clip((force-2.35)/1.2, 0., 1.8)
-    elif force.min() < .85:
-        delta = np.array([.00065, .0010])*np.where(force < .85, np.clip((1.12-force)/.75, 0., 1.), 0.)
+    if force.max() > 2.6:
+        delta = -np.array([.0025, .0032])*np.clip((force-2.25)/1.1, 0., 1.8)
+    elif force.min() < 1.0 and force.max() < 2.5:
+        delta = np.array([.00065, .0010])*np.where(force < 1., np.clip((1.-force)/.75, 0., 1.), 0.)
     else:
         delta = np.zeros(2)
     lower = np.minimum(verified[1:3] - [.018, .028], previous[1:3])
     upper = np.maximum(np.minimum(verified[1:3] + [.014, .018], [.064, .785]), previous[1:3])
     result[1:3] = np.clip(result[1:3] + delta, lower, upper)
     thumb_ceiling = .423 - .024 * _smoothstep((elapsed_s-.50)/1.26)
-    result[0] = min(result[0], thumb_ceiling)
+    result[0] -= np.clip(result[0]-thumb_ceiling, 0., .0015)
     return result
 
 
@@ -5474,7 +5507,6 @@ class _RoutingStereo:
             self.ei_probes = [RoutingEIProbe(expert.table_top_z, self.args.wire_length_m/(self.args.nodes-1),
                                                  wire_length_m=self.args.wire_length_m)
                               for _ in self.origins]
-            self.ei_windows = [[] for _ in self.origins]
             self.fgn_residual = [None]*len(self.origins)
             self.control_fixtures = [({}, {}, None) for _ in self.origins]
         bores, pegs, peg_axis = self.control_fixtures[lane]
@@ -5546,26 +5578,21 @@ class _RoutingStereo:
                     forecast = forecast + self.fgn_residual[lane]
             fit = tracker.update(raw_wire, tick=window, grasps=grasps, forecast=forecast, ei_nm2=probe.locked)
             if fit is not None and context is not None:
-                if forecast is not None and fit.observed_mask.any():
+                if forecast is not None and tracker.fgn_prior_accepted and fit.observed_mask.any():
                     residual = np.zeros_like(fit.nodes_m)
                     mask = fit.observed_mask
                     residual[mask] = np.clip(fit.nodes_m[mask]-forecast[mask], -.003, .003)
                     previous_residual = self.fgn_residual[lane]
                     self.fgn_residual[lane] = .10*residual if previous_residual is None else .9*previous_residual+.1*residual
-                action, exogenous, vertical_loads = context
-                history = self.ei_windows[lane]
+                _, _, vertical_loads = context
                 right_index = tracker.grasps.get('right')
                 left_index = tracker.grasps.get('left')
                 distal_contact = left_index is not None and right_index is not None and left_index >= right_index-2
-                if probe.locked is None and right_index is not None and previous is not None:
-                    history.append((previous, action.copy(), exogenous, fit))
-                    del history[:-12]
                 anchors = (grasps['left'],grasps['right']) if {'left','right'} <= grasps.keys() else None
                 locked_ei = probe.observe(
                     fit, right_index, None if vertical_loads is None else vertical_loads[1],
                     tick=window, other_grasp=distal_contact,left_index=left_index,
                     vertical_loads_n=vertical_loads, optical_wire=raw_wire, anchors_m=anchors,
-                    refiner=self._ei_refiner(history) if self.predictor is not None else None,
                 )
                 expert.rgb_ei_audit = {
                     'status': probe.reason, 'initial_ei': probe.initial, 'ei_nm2': locked_ei,
@@ -5588,15 +5615,10 @@ class _RoutingStereo:
                                fusion_solve_ms=getattr(tracker, 'last_solver_ms', None),
                                optical_bias_m=getattr(tracker, 'bias', None),
                                fgn_prediction_m=forecast if self.depth_head is not None else None,
+                               fgn_prior_accepted=getattr(tracker, 'fgn_prior_accepted', None),
+                               fgn_prior_innovation_mm=getattr(tracker, 'fgn_prior_innovation_mm', None),
+                               fusion_grasp_indices=getattr(tracker, 'grasps', None),
                                visual_partial=(not fit.observed_mask.all() or not fit.tip_accepted or not bores or not pegs))
-
-    def _ei_refiner(self, history):
-        from dh116.rl.cosserat_fgn import refine_suspended_ei_fgn
-
-        return lambda initial: refine_suspended_ei_fgn(
-            self.predictor.model, history, initial, self.depth_density, self.depth_gravity,
-            self.args.wire_radius_m, self.predictor.material_s, self.predictor.device,
-        )
 
     def _capture_rgb(self, trial, window, runtime, nodes_world, link_poses_world):
         from pxr import Vt
@@ -5673,6 +5695,9 @@ class _RoutingStereo:
                        hand_bounds=bounds, camera_origin=self.calibration.T_world_left[:3,3].numpy(),
                        bore_centers=[
                         b.center_m for b in estimate.bores if b.valid and b.center_m is not None and b.slot not in occluded
+                    ], bore_rings=[
+                        b for b in estimate.bores if b.valid and b.center_m is not None
+                        and b.axis_xyz is not None and b.slot not in occluded
                     ])
             rows.append({
                 'lane': lane, 'sdk_step': step, 'time_s': timestamp,
@@ -5711,8 +5736,12 @@ class _RoutingStereo:
                 'dense_pegs': [p.as_dict() for p in lock.dense_pegs],
                 'bores': [b.as_dict() for b in bores],
                 'peg_error_mm': None if peg is None or actual_peg is None else 1000. * float(np.linalg.norm(peg.center_m - actual_peg.center_m)),
+                'peg_xyz_error_mm': None if peg is None or actual_peg is None else (
+                    1000. * (peg.center_m - actual_peg.center_m)).tolist(),
                 'bore_center_error_mm_by_slot': {b.slot: 1000. * float(np.linalg.norm(
                     b.center_m - actual_bores[b.slot].center_m)) for b in bores},
+                'bore_xyz_error_mm_by_slot': {b.slot: (
+                    1000. * (b.center_m - actual_bores[b.slot].center_m)).tolist() for b in bores},
             })
         self.fixture_scan_reports.append({
             'trial': trial, 'source': 'native_tiled_reader:RGB+calibration',
@@ -7015,8 +7044,13 @@ def _exercise_routing_native(
                         online_record['ei_hat'] = expert.rgb_ei_nm2
                         online_record['ei_audit'] = expert.rgb_ei_audit.copy()
                         if optical.fgn_prediction_m is not None:
-                            online_record['fgn_h1_error_mm'] = 1000.*float(np.linalg.norm(
-                                optical.fgn_prediction_m-reference_nodes, axis=-1).mean())
+                            error_mm = 1000.*np.linalg.norm(optical.fgn_prediction_m-reference_nodes, axis=-1)
+                            online_record['fgn_h1_error_mm'] = float(error_mm.mean())
+                            left_index = optical.fusion_grasp_indices.get('left')
+                            if left_index is not None:
+                                online_record['fgn_h1_working_error_mm'] = float(error_mm[left_index:].mean())
+                            online_record['fgn_prior_accepted'] = optical.fgn_prior_accepted
+                            online_record['fgn_prior_innovation_mm'] = optical.fgn_prior_innovation_mm
                     if data_stage in ('pickup_descend', 'pickup_tactile_close', 'pickup_tactile_recenter',
                                       'pickup_micro_lift_verify', 'pickup_retry', 'airborne_power_wrap'):
                         right = pads_i['right']
