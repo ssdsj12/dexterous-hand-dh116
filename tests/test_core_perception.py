@@ -2546,6 +2546,14 @@ def test_r42_rgb_expert_cannot_use_the_physics_reference_as_control_input():
     lane = object.__new__(SingleLaneRoutingExpert)
     lane.done = False
     lane.rgb_control = True
+    lane.rgb_descend_s = None
+    lane.stage = 'pickup_descend'
+    lane.rgb_pickup_wrist_goal = None
+    with pytest.raises(ValueError, match='independent optical wire'):
+        lane.step(0., np.zeros((81, 3)), {}, {})
+
+    lane.stage = 'thread_send'
+    lane.rgb_pickup_wrist_goal = np.zeros(3)
     with pytest.raises(ValueError, match='independent optical wire'):
         lane.step(0., np.zeros((81, 3)), {}, {})
 
@@ -2820,3 +2828,49 @@ def test_r46_startup_bore_ring_requires_dense_angular_coverage():
     fit = _routing_bore_ring_center(ring,optical,axis)
     assert fit is not None and np.linalg.norm(fit-center) < .006
     assert _routing_bore_ring_center(ring[:18],optical,axis) is None
+
+
+def test_r47_send_preserves_material_registration_through_a_short_contact_gap():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    y=np.linspace(-.53,.47,81)
+    curve=np.column_stack((np.full_like(y,.51),y,np.full_like(y,.56)))
+    tip=curve[-1]
+    wire=_belief_wire(curve,tip)
+    left,right=curve[34],curve[74]
+    grasps={'left':left,'right':right}
+    track=BandedRoutingWire(1.,81,[1.2,-.42,1.16])
+    track.update(wire,tick=0,grasps=grasps)
+    frame=dict(right_fk=right, right_rotation=np.eye(3), exit_axis=np.array([0.,1.,0.]),
+               right_station_m=.925,left_station_m=.425)
+    false_tip=right+[.01,.121,-.03]
+    bad=_belief_wire(curve,false_tip)
+    for tick in range(1,6):
+        pose=grasps if tick in (1,5) else {}
+        result=track.update(bad,tick=tick,grasps=pose,send_frame=frame)
+        assert not result.tip_accepted
+        assert np.linalg.norm(result.tip_m-tip)<.019
+        assert track.grasps=={'left':34,'right':74}
+        np.testing.assert_allclose(np.linalg.norm(np.diff(result.nodes_m[74:],axis=0),axis=1),.0125,atol=1.e-8)
+
+
+def test_r47_send_free_tail_does_not_integrate_the_same_forecast_drift():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    y=np.linspace(-.53,.47,81)
+    curve=np.column_stack((np.full_like(y,.51),y,np.full_like(y,.56)))
+    wire=_belief_wire(curve[31:],curve[-1])
+    left,right=curve[34],curve[74]
+    grasps={'left':left,'right':right}
+    track=BandedRoutingWire(1.,81,[1.2,-.42,1.16])
+    track.update(wire,tick=0,grasps=grasps)
+    frame=dict(right_fk=right,right_rotation=np.eye(3),exit_axis=np.array([0.,1.,0.]),
+               right_station_m=.925,left_station_m=.425)
+    initial=track.update(wire,tick=1,grasps=grasps,send_frame=frame).nodes_m.copy()
+    for t in range(2,42):
+        forecast=track.state.nodes_m.copy()
+        forecast[:30,0]+=.009
+        final=track.update(wire,tick=t,grasps=grasps,forecast=forecast,send_frame=frame)
+    assert np.linalg.norm(final.nodes_m[:24]-initial[:24],axis=1).max()<.030

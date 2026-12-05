@@ -18569,5 +18569,215 @@
     "camera_exit_counts": {
       "-11": 30
     }
+  },
+  "routing_r47_tactile_handoff_fk_tip": {
+    "status": "experimental_staged_native_evaluation",
+    "result": {
+      "path": "runs/routing-p5-learning/agy-r47/result.json",
+      "sha256": "956c06fa2ca678529974b3fd4e315a65ac71442c648aca4c0e68713fe17e2c47"
+    },
+    "holdout": {
+      "path": "runs/routing-p5-learning/agy-r47/offline-result.json",
+      "sha256": "3df826e6eba4b79a3ce227cdcd51a237e609850dc688438ba9afaec16a575332"
+    },
+    "pytest": {
+      "path": "runs/routing-p5-learning/agy-r47/pytest-release-final.log",
+      "sha256": "094dc1dcda7d25115897d482ea65bf6db0455df98b087ef4bb38e12d150f22a7",
+      "passed": 610,
+      "failed": 0,
+      "skipped": 0
+    },
+    "startup_fixtures": {
+      "trials": 10,
+      "locks": 10,
+      "accuracy_pass_count": 8
+    },
+    "holdout_metrics": {
+      "black_on_dark": {
+        "centerline": {
+          "valid_frames": 215,
+          "mae_mm": 10.15855748486586
+        },
+        "tip": {
+          "valid_frames": 211,
+          "mae_mm": 20.38255461714683
+        },
+        "peg": {
+          "valid_frames": 215,
+          "mae_mm": 20.96266573231066
+        },
+        "bore": {
+          "valid_frames": 215,
+          "mae_mm": 15.591881224326542
+        },
+        "joint_frames": 211,
+        "latency_ms_p95": 21.846617944538593
+      },
+      "compact_markerless": {
+        "centerline": {
+          "valid_frames": 224,
+          "mae_mm": 11.968307345045995
+        },
+        "tip": {
+          "valid_frames": 210,
+          "mae_mm": 58.88406377217478
+        },
+        "peg": {
+          "valid_frames": 227,
+          "mae_mm": 60.43263019943889
+        },
+        "bore": {
+          "valid_frames": 227,
+          "mae_mm": 48.27612082837769
+        },
+        "joint_frames": 207,
+        "latency_ms_p95": 22.277624625712633
+      },
+      "orange": {
+        "centerline": {
+          "valid_frames": 215,
+          "mae_mm": 7.765838837099292
+        },
+        "tip": {
+          "valid_frames": 213,
+          "mae_mm": 12.110286478442026
+        },
+        "peg": {
+          "valid_frames": 215,
+          "mae_mm": 59.48681578762345
+        },
+        "bore": {
+          "valid_frames": 215,
+          "mae_mm": 10.495346783057677
+        },
+        "joint_frames": 213,
+        "latency_ms_p95": 21.064326073974367
+      },
+      "unseen_background": {
+        "centerline": {
+          "valid_frames": 202,
+          "mae_mm": 13.683900720143088
+        },
+        "tip": {
+          "valid_frames": 200,
+          "mae_mm": 15.217353747191032
+        },
+        "peg": {
+          "valid_frames": 198,
+          "mae_mm": 74.05263438561039
+        },
+        "bore": {
+          "valid_frames": 202,
+          "mae_mm": 8.105473448849182
+        },
+        "joint_frames": 196,
+        "latency_ms_p95": 21.570949256420132
+      }
+    },
+    "pickup": {
+      "orange": {
+        "trials": 10,
+        "micro_lift_trials": 8,
+        "handoff": 0,
+        "peak_pinch_n": 2.4889194693977625,
+        "peak_descent_contact_n": 14.908171861248151
+      },
+      "black": {
+        "trials": 10,
+        "micro_lift_trials": 0,
+        "handoff": 0,
+        "peak_pinch_n": 25.3945010554146,
+        "peak_descent_contact_n": 23.061949823684447
+      },
+      "compact": {
+        "trials": 10,
+        "micro_lift_trials": 0,
+        "handoff": 0,
+        "peak_pinch_n": 25.227091954263415,
+        "peak_descent_contact_n": 21.68888931653666
+      }
+    },
+    "airborne": {
+      "airborne-orange": {
+        "trials": 6,
+        "practical": 0,
+        "strict": 0,
+        "authority_windows": 1150,
+        "learner_windows": 0,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "raw_tip_mae_mm": 36.29912109609976,
+        "tip_mae_mm": 16.746999108820194,
+        "send_tip_mae_while_gripped_mm": 7.784836182284309,
+        "send_node_mae_peak_mm": 229.28367396937438,
+        "fgn_h1_working_mae_mm": 61.78939214849343,
+        "failures": {
+          "guided_shield_uncertified:native_bore_sweep": 3,
+          "guided_skill_failed:right_pinch_lost_in_send": 3
+        }
+      },
+      "airborne-black": {
+        "trials": 6,
+        "practical": 0,
+        "strict": 0,
+        "authority_windows": 791,
+        "learner_windows": 0,
+        "ground_truth_fallback": 0,
+        "expert_fallback": 0,
+        "raw_tip_mae_mm": 32.113916804429984,
+        "tip_mae_mm": 14.890694493044482,
+        "send_tip_mae_while_gripped_mm": 7.270536298359674,
+        "send_node_mae_peak_mm": 187.55369097697988,
+        "fgn_h1_working_mae_mm": 52.5160309364676,
+        "failures": {
+          "guided_shield_uncertified:native_bore_sweep": 3,
+          "clear_view_fixture_scan_unavailable": 1,
+          "guided_skill_failed:right_pinch_lost_in_send": 2
+        }
+      }
+    },
+    "ei": {
+      "ei-standard": {
+        "trials": 4,
+        "ei_locked": 4,
+        "locked_estimates_nm2": [
+          0.015955446714892414,
+          0.015084356530500175,
+          0.0261221680177545,
+          0.03451672966801982
+        ],
+        "identification_ms": [
+          0.2245139330625534,
+          0.17403438687324524,
+          0.16734609380364418,
+          0.15669502317905426
+        ],
+        "h1_mae_mm": 63.905051571263584,
+        "fgn_h1_working_mae_mm": 85.9065364992564
+      },
+      "ei-soft": {
+        "trials": 4,
+        "ei_locked": 4,
+        "locked_estimates_nm2": [
+          0.0052444229880238375,
+          0.008571967585058985,
+          0.01425289653759256,
+          0.011347147866894006
+        ],
+        "identification_ms": [
+          0.1634429208934307,
+          0.15562400221824646,
+          0.16968511044979095,
+          0.16363710165023804
+        ],
+        "h1_mae_mm": 43.18130136428004,
+        "fgn_h1_working_mae_mm": 39.758078240622716
+      }
+    },
+    "tabletop_end_to_end": "not_run_due_to_pickup_gate",
+    "camera_exit_counts": {
+      "-11": 27,
+      "-9": 3
+    }
   }
 }

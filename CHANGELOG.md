@@ -1,5 +1,12 @@
 # Changelog
 
+## R47 tactile handoff and FK-constrained threading
+
+- Use measured pad height at tabletop descent, keep tactile closure active through short RGB dropouts, and add compliant right-hand motion and higher holding force during the palm handoff.
+- Keep material grip indices stable during threading. Bound distal motion with the FK pinch site, wrist-registered heading and the calibrated material length.
+- Expose the airborne staging transition to the guided policy, record signed tip errors against the offline reference, and retain the earlier fixture and EI protocols.
+- Record 8/10 qualified fixture scans, EI locks 4/4 / 4/4, tabletop handoffs 0/10 / 0/10 / 0/10, airborne practical completion 0/6 / 0/6, and 610 passing CPU and CUDA tests.
+
 ## R46 tactile descent, material alignment and suspended EI
 
 - Apply a table-clearance floor and tactile descent braking, complete thumb opposition independently of jaw load, and keep immediate force relief through handoff.

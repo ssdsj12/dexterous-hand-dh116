@@ -1670,3 +1670,98 @@ def test_r46_open_descent_floor_and_contact_brake_do_not_command_downward_motion
     assert z >= .417 and not brake
     z, brake = _rgb_pickup_descent_z(.39,.42,.306,.30,.46)
     assert z >= .420 and brake
+
+
+def test_r47_optical_dropout_is_local_to_the_tactile_pickup():
+    from dh116.rl.routing import _rgb_pickup_tactile_only
+
+    assert _rgb_pickup_tactile_only('pickup_tactile_close', [.42,.12,.41])
+    assert _rgb_pickup_tactile_only('pickup_micro_lift_verify', [.42,.12,.41])
+    assert not _rgb_pickup_tactile_only('pickup_tactile_close', None)
+    assert _rgb_pickup_tactile_only('pickup_descend', [.42,.12,.41], descending=True)
+    for stage in ('pickup_descend','airborne_power_wrap','thread_send'):
+        assert not _rgb_pickup_tactile_only(stage, [.42,.12,.41])
+
+
+def test_r47_capture_height_uses_the_measured_jaw_drop_and_never_descends_on_contact():
+    import numpy as np
+    from dh116.rl.routing import _rgb_closure_height, _rgb_verified_carry_q
+
+    # Nominal capture is too high for this open jaw arrangement.
+    first = _rgb_closure_height(.440,.440,.332,.300,0.)
+    assert .438 <= first < .440
+    assert _rgb_closure_height(.440,.440,.332,.300,.45) >= .440
+    assert _rgb_closure_height(.400,.420,.303,.300,0.) >= .421
+    q = np.array([.397,.039,.741,.028,.028,.028])
+    nominal = _rgb_verified_carry_q(q,q,[1.25,1.3],.7)
+    ready = _rgb_verified_carry_q(q,q,[1.25,1.3],.7,handoff=True)
+    np.testing.assert_array_equal(nominal,q)
+    assert np.all(ready[1:3]>q[1:3])
+    assert _rgb_verified_carry_q(ready,q,[1.7,4.0],.8,handoff=True)[2]<ready[2]
+
+
+def test_r47_autonomous_send_velocity_reduces_when_the_measured_pinch_weakens():
+    import numpy as np
+    from dh116.rl.routing import _bounded_rgb_send_action
+
+    action = np.ones(24)*.8
+    axis = np.array([0.,1.,0.])
+    normal = _bounded_rgb_send_action(action,axis,(1.52,1.38))
+    weak = _bounded_rgb_send_action(action,axis,(.13,1.38))
+    np.testing.assert_array_equal(weak[:12],action[:12])
+    assert 0. < normal[16] <= .26
+    assert weak[16] == 0. and weak[13] == 0.
+    assert np.linalg.norm(normal[21:24]) <= .09
+    assert np.linalg.norm(weak[21:24]) == 0.
+    np.testing.assert_array_equal(action,np.full(24,.8))
+
+    import torch
+    batch = torch.as_tensor(np.tile(action,(2,8,1)))
+    projected = _bounded_rgb_send_action(batch,torch.as_tensor(axis),(.13,1.38))
+    np.testing.assert_allclose(projected[1,7].numpy(),weak,atol=1.e-10)
+
+
+def test_r47_projected_escape_forecasts_the_limited_action():
+    import numpy as np
+    from dh116.rl.routing import _bounded_rgb_send_action
+    from dh116.rl.routing_skills import guided_shield_primitives
+
+    axis = np.array([0.,1.,0.])
+    s = np.linspace(0.,1.,81)
+    cable = np.column_stack((np.full_like(s,.524),s-.55,np.full_like(s,.575)))
+    projected = tuple(guided_shield_primitives(
+        np.zeros(12),cable,np.zeros_like(cable),s,left_grasp_s=.42,right_grasp_s=.93,
+        bore_center=np.array([.515,.48,.575]),bore_axis=axis,wrist_step_m=.004,
+        project_action=lambda cmd:_bounded_rgb_send_action(cmd,axis,(.18,.21)),
+    ))
+    assert any(np.linalg.norm(cmd[15:18])>0. for _,cmd,_ in projected)
+    for _,cmd,forecast in projected:
+        np.testing.assert_allclose(forecast[-1,-1]-cable[-1],.004*cmd[15:18],atol=1.e-10)
+
+
+def test_r47_palm_approach_lifts_before_crossing_the_cable():
+    import numpy as np
+    from dh116.rl.routing import _rgb_palm_approach
+
+    approach = np.array([.62,-.07,.37])
+    start = np.array([.75,-.10,.38])
+    first, phase = _rgb_palm_approach(start,approach,0)
+    assert phase == 0 and first[2] > start[2]
+    np.testing.assert_array_equal(first[:2],start[:2])
+    raised = np.array([.75,-.10,.44])
+    across, phase = _rgb_palm_approach(raised,approach,phase)
+    assert phase == 1 and across[0] < raised[0] and across[2] >= raised[2]
+    aligned = np.array([.621,-.070,.44])
+    touch, phase = _rgb_palm_approach(aligned,approach,phase)
+    assert phase == 2 and approach[2] < touch[2] < aligned[2]
+
+
+def test_r47_early_rgb_send_requires_the_optical_tip_to_be_near_the_bore():
+    import numpy as np
+    from dh116.rl.routing import _rgb_air_send_ready
+
+    origin = np.array([.51,.48,.57])
+    axis = np.array([0.,1.,0.])
+    assert _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(1.,1.))
+    assert not _rgb_air_send_ready(origin+[.040,-.018,.008],origin,axis,(1.,1.))
+    assert not _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(.02,1.))

@@ -4596,6 +4596,10 @@ class BandedRoutingWire:
         self.last_solver_ms = None
         self.visual_observation = None
         self.provisional_alignment = False
+        self.send_indices = None
+        self.send_exit_local = None
+        self.send_origin = None
+        self.send_last_grip_tick = -20
         self.fgn_prior_accepted = None
         self.fgn_prior_innovation_mm = None
 
@@ -4682,7 +4686,45 @@ class BandedRoutingWire:
             nodes[right_index:] = np.linspace(right,tip,self.nodes-right_index)
         return nodes, {'left':left_index,'right':right_index}, tip is None
 
-    def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None):
+    def _send_constraint(self, frame, grasps, tick):
+        """Keep the stationary material associations across brief load dropouts."""
+        spacing = self.initializer.step_m
+        if self.send_indices is None:
+            left = int(np.clip(np.rint(frame['left_station_m']/spacing),1,self.nodes-4))
+            right = int(np.clip(np.rint(frame['right_station_m']/spacing),left+2,self.nodes-2))
+            self.send_indices = {'left':left,'right':right}
+            # Register the outgoing direction once in the wrist frame. The
+            # selected bore defines the approach direction at stage entry.
+            self.send_exit_local = frame['right_rotation'].T@frame['exit_axis']
+        self.grasps = self.send_indices.copy()
+        if 'right' in grasps:
+            self.send_last_grip_tick = tick
+        if tick-self.send_last_grip_tick > 5:
+            return None
+        direction = .65*frame['exit_axis'] + .35*(frame['right_rotation']@self.send_exit_local)
+        direction /= max(1.e-9,np.linalg.norm(direction))
+        return frame['right_fk'], direction
+
+    def _send_distal_geometry(self, grip, direction, idx, tip):
+        """Recover the free stub with FK, a fixed material length and gated RGB."""
+        step = self.initializer.step_m
+        count = self.nodes-1-idx
+        span = count*step
+        accepted = False
+        if tip is not None:
+            rel = tip-grip
+            chord = float(np.linalg.norm(rel))
+            forward = float(rel@direction)
+            lateral = rel-forward*direction
+            if .50*span <= chord <= span+.015 and forward >= .88*chord:
+                # Only a limited angular innovation may bend the distal prior
+                # after stereo rays become grazing near the sleeve.
+                direction = direction + lateral*(min(1.,.009/max(np.linalg.norm(lateral),1.e-9))/span)
+                direction /= np.linalg.norm(direction)
+                accepted = True
+        return grip+np.arange(count+1)[:,None]*step*direction, accepted
+
+    def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None, send_frame=None):
         from time import perf_counter
 
         elapsed = tick-self.tick
@@ -4693,7 +4735,12 @@ class BandedRoutingWire:
         self.visual_observation = wire if fresh else None
         self.fgn_prior_accepted = None
         self.fgn_prior_innovation_mm = None
-        if not grasps and fresh:
+        entering_send = send_frame is not None and self.send_indices is None
+        if send_frame is None:
+            self.send_indices = self.send_exit_local = self.send_origin = None
+            self.send_last_grip_tick = -20
+        send_constraint = self._send_constraint(send_frame,grasps,tick) if send_frame is not None else None
+        if send_frame is None and not grasps and fresh:
             # Range bias and material motion are not observable without a
             # tactile anchor. Keep the native measurement as the public
             # observation and bootstrap only the internal material grid.
@@ -4714,7 +4761,7 @@ class BandedRoutingWire:
         prior = previous + self.state.velocities_m_s*min(elapsed/60., .05)
         dual = {'left', 'right'} <= grasps.keys()
         prior_alignment = None
-        if dual and (not {'left', 'right'} <= self.grasps.keys() or
+        if send_frame is None and dual and (not {'left', 'right'} <= self.grasps.keys() or
                      (self.provisional_alignment and fresh and wire.tip_valid)):
             prior_alignment = self._align_working_span(wire, prior, grasps)
             if prior_alignment is not None:
@@ -4726,7 +4773,8 @@ class BandedRoutingWire:
             if forecast.shape == prior.shape and np.isfinite(forecast).all():
                 error = np.linalg.norm(forecast[work:]-prior[work:],axis=-1)
                 self.fgn_prior_innovation_mm = 1000.*float(np.median(error))
-                if prior_alignment is None and self.fgn_prior_innovation_mm <= 18.:
+                if (not entering_send and prior_alignment is None and self.fgn_prior_innovation_mm <= 18.
+                        and (send_frame is None or error[-1] <= .025)):
                     prior = forecast
                     self.fgn_prior_accepted = True
         next_grasps = {}
@@ -4746,6 +4794,38 @@ class BandedRoutingWire:
                 support[idx] = .5*(support[idx]+p)
             else:
                 support[idx] = p
+        if send_frame is not None:
+            next_grasps = self.send_indices.copy()
+            support = {idx: np.asarray(grasps[name],dtype=float)
+                       for name, idx in next_grasps.items() if name in grasps}
+            if send_constraint is not None:
+                support[next_grasps['right']] = send_constraint[0]
+            if support:
+                stations = np.array(sorted(support),dtype=int)
+                delta = np.stack([support[idx]-prior[idx] for idx in stations])
+                correction = np.column_stack([
+                    np.interp(np.arange(self.nodes),stations,c) for c in delta.T
+                ])
+                prior = prior + correction
+            if self.send_origin is None:
+                self.send_origin = prior.copy()
+            left_idx = next_grasps['left']
+            hold = support.get(left_idx,previous[left_idx])
+            # The upstream tail has no right-hand inertial drive in this
+            # phase. Translate it with the upstream grasp without integrating
+            # a free model bias into its unobserved material coordinates.
+            prior[:left_idx] = self.send_origin[:left_idx]+hold-self.send_origin[left_idx]
+            right_idx = next_grasps['right']
+            indices = np.arange(left_idx,right_idx+1)
+            bounds = np.array([left_idx,right_idx],dtype=int)
+            end_shift = np.stack((prior[left_idx]-self.send_origin[left_idx],
+                                  prior[right_idx]-self.send_origin[right_idx]))
+            baseline = self.send_origin[indices]+np.column_stack([
+                np.interp(indices,bounds,component) for component in end_shift.T
+            ])
+            prior[indices] = baseline + np.clip(prior[indices]-baseline,-.032,.032)
+            if send_constraint is None:
+                prior[right_idx+1:] = previous[right_idx+1:]
         self.grasps = next_grasps
         self.gripped_overhang_m = ((self.nodes-1-next_grasps['right'])*self.initializer.step_m
                                   if 'right' in next_grasps else None)
@@ -4758,9 +4838,27 @@ class BandedRoutingWire:
                 # Weak evidence still has a nonzero gradient when it disagrees with
                 # the prediction. The robust factor controls innovation, not a gate.
                 influence = wire.confidence/(1.+(distances/.035)**2)
+                if send_frame is not None:
+                    influence = np.where(distances <= .040,influence,0.)
                 np.add.at(measured, idx, influence[:, None]*fragment)
                 np.add.at(votes, idx, influence)
         tip = _belief_tip_measurement(wire) if wire is not None and wire.tip_source != 'predicted' else None
+        distal = None
+        if send_constraint is not None:
+            idx = next_grasps['right']
+            distal, accepted = self._send_distal_geometry(*send_constraint,idx,tip)
+            self.tip_gate = 'stereo_stub_agreement' if accepted else 'fk_stub_prediction'
+            tip = None
+            prior[idx:] = distal
+            measured[idx:] = 0.
+            votes[idx:] = 0.
+        elif send_frame is not None:
+            accepted = False
+            self.tip_gate = 'distal_contact_unverified'
+            tip = None
+        else:
+            accepted = False
+            self.tip_gate = None
         if tip is not None and 'right' in next_grasps:
             overhang = self.gripped_overhang_m
             distance = np.linalg.norm(tip-np.asarray(grasps['right']))
@@ -4785,9 +4883,21 @@ class BandedRoutingWire:
             prior, measured, votes.clip(0., 2.), rays, support, self.initializer.step_m,
             previous_bias=self.bias, ei_nm2=ei_nm2, max_bias_m=.026,
         )
+        if distal is not None:
+            positions[idx:] = distal
+            observed[-1] = accepted
+        if send_frame is not None:
+            tail_end = next_grasps['left']
+            # Only observed tail points may depart from the transported
+            # shape. A fresh camera dropout cannot accumulate as motion.
+            positions[:tail_end] = np.where(observed[:tail_end,None],positions[:tail_end],prior[:tail_end])
+            if distal is None:
+                start_free = next_grasps['right']+1
+                positions[start_free:] = previous[start_free:]
         self.last_solver_ms = (perf_counter()-start)*1000.
         velocity = ((positions-previous)*(60./elapsed)).clip(-.5,.5)
-        self.state = RoutingWireBelief(tick, positions, velocity, np.where(observed,.006,.028), observed, tip is not None, 0)
+        self.state = RoutingWireBelief(tick, positions, velocity, np.where(observed,.006,.028),
+                                       observed, accepted or tip is not None, 0)
         return self.state
 
 

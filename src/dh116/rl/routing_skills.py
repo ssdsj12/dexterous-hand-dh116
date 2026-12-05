@@ -102,7 +102,7 @@ def guided_shield_primitives(
     dt_s=1. / 60., compact_rescue_only=False, stalled_recenter=False,
     right_wrist_pos=None, right_wrist_rot=None, right_anchor_rot=None, left_follow_scale=1.0,
     left_keepout=None, left_feed_direction=None, adapt_tip_axis=False, advance_seated_sleeve=False,
-    left_peg_support=None, allow_feed=True,
+    left_peg_support=None, allow_feed=True, project_action=None,
 ):
     """Build an ordered escape fan and one-step FP64 tube forecasts."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -117,6 +117,8 @@ def guided_shield_primitives(
         if left_peg_support is not None and not compact_rescue_only:
             action = hold.copy()
             action[12:15] = left_peg_support
+            if project_action is not None:
+                action = project_action(action)
             displacement = (1. - right_weight[:, None]) * wrist_step_m * action[12:15]
             yield 'guided_shield_support_peg', action, coast[None] + np.array([.5, 1.])[:, None, None] * displacement
         offset = coast - bore_center
@@ -286,11 +288,19 @@ def guided_shield_primitives(
             action = hold.copy()
             action[12:15] = left / wrist_step_m
             action[15:18] = right / wrist_step_m
-            displacement = left + right_weight[:, None] * (right - left)
-            if tilted_steps[index]:
+            tilted = tilted_steps[index]
+            if tilted:
                 action[21:24] = pitch_command
-                displacement += right_weight[:, None] * np.cross(pitch, coast - right_wrist_pos)
-            forecast = coast[None] + np.array([.5, 1.])[:, None, None] * displacement[None]
+            if project_action is not None:
+                action = project_action(action)
+                left,right = wrist_step_m*action[12:15],wrist_step_m*action[15:18]
+                if reason.startswith('guided_shield_progress') and right@axis <= 1.e-10:
+                    reason = 'guided_shield_recenter'
+            displacement = left + right_weight[:,None]*(right-left)
+            if tilted:
+                ratio = np.linalg.norm(action[21:24])/max(np.linalg.norm(pitch_command),1.e-12)
+                displacement += right_weight[:,None]*np.cross(ratio*pitch,coast-right_wrist_pos)
+            forecast = coast[None] + np.array([.5,1.])[:,None,None]*displacement[None]
             yield reason, action, forecast
     if not compact_rescue_only:
         yield 'guided_shield_hold', hold, coast[None]

@@ -95,10 +95,10 @@ R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的�
 桌面抓线交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，空中自主实用通过（橙线 / 黑线）为 **0/6 / 0/6**，端到端桌面自主实用通过为 **0/4 / 0/4**。GPU 占用、相机退出码及逐路原因见 R44 回执。
 紧致短板按已知夹具长度范围排除与板面无关的长结构。最终两路短板补测在柱心不可用时停止，保留 V8.1 作为默认路径。
 
-**R45 验收。** 双速率双目达到 8/10 夹具精度合格及 8/8 EI 锁定。桌面交接与空中穿孔未通过，详见 R45 回执。
+**R46 验收。** 夹具精度 8/10，EI 锁定 8/8，联合检出 827/859。桌面交接与空中穿孔未通过，详见 R46 回执。
 
-**R46 验收。** 开局扫描锁定 10/10 路，精度达标 8/10 路。859 帧离线联合检出 774 → 827，共享 GPU 0 的 RGB→3D P95 为 17.14–21.89 ms。
-桌面左掌交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，标准线 / 软线 EI 锁定为 **4/4 / 4/4**，空中实用通过（橙线 / 黑线）为 **0/6 / 0/6**。完整试次与退出码见 R46 回执。
+**R47 验收。** 开局扫描锁定 10/10 路，精度达标 8/10 路。859 帧离线联合检出 774 → 827，共享 GPU 2 的 RGB→3D P95 为 21.06–22.28 ms。
+桌面左掌交接（橙线 / 黑线 / 短板）为 **0/10 / 0/10 / 0/10**，标准线 / 软线 EI 锁定为 **4/4 / 4/4**。空中实用通过（橙线 / 黑线）为 **0/6 / 0/6**，送线线尖 MAE 为 **16.75 / 14.89 mm**，两类回退均为 0，策略动作实际下发 0 窗。桌面全流程因交接未达到独立试验启动条件而未运行。完整试次与退出码见 R47 回执。
 
 ### 未见线材、随机板型与多夹具
 
@@ -242,6 +242,7 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | R41 双目基准、原生闭环与几何对照 | `runs/routing-p5-learning/agy-r41/result.json` |
 | R45 双速率双目、双手 EI 与低力夹持验收 | `runs/routing-p5-learning/agy-r45/result.json` |
 | R46 触觉制动、尖端材料对齐与双手 EI 验收 | `runs/routing-p5-learning/agy-r46/result.json` |
+| R47 触觉接力与 FK 远端约束验收 | `runs/routing-p5-learning/agy-r47/result.json` |
 | R44 深度、融合、EI 与原生分阶段实测 | `runs/routing-p5-learning/agy-r44/result.json` |
 | R42 阶段硬验收与 RGB 封存索引 | `runs/routing-p5-learning/agy-r42/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
@@ -257,4 +258,4 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **597 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **610 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
