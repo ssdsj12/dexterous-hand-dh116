@@ -5,7 +5,7 @@
 当前验证覆盖一柱一孔长板 `one_peg_one_bore` 和紧致短板 `one_peg_one_bore_compact`。
 
 R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专家回退为 **0**。
-几何状态控制是已认证基线。V8.2 双目候选同时提供封存数据评测和原生 RGB 控制实验。
+几何状态控制提供已认证基线。原生 RGB 闭环默认使用 V8.1，按夹具扫描、桌面抓线和空中穿孔分阶段验收。
 训练使用示教和在线重标数据，运行时使用冻结检查点。
 
 ## 目录
@@ -28,7 +28,7 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 | 层 | 输入 | 输出与职责 | 主要模块 |
 |---|---|---|---|
 | 1. 物理与六轴腕部伺服 | 场景、线材参数、双腕六轴位姿及手指目标 | 双手关节、线缆节点、接触载荷、执行净空 | [场景](src/dh116/env/routing.py)、[腕手机构](src/dh116/hand/articulation.py)、[求解器](src/dh116/physics/solver.py) |
-| 2. 无标记双目 V8.2 候选 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
+| 2. 无标记双目 V8.1 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
 | 3. Cosserat-FGN v2 世界模型 | 线缆材料坐标与状态、手和治具图、候选动作 | 未来线形、线尖运动、接触与失败风险、不确定度 | [世界模型](src/dh116/rl/cosserat_fgn.py)、[MPC](src/dh116/rl/routing_mpc.py) |
 | 4. Physics-Guided Diffusion | 孔局部坐标、当前观测、送线子目标、物理代价 | 6D 腕部增量与进给动作块 | [分技能与扩散控制](src/dh116/rl/routing_skills.py) |
 | 5. FP64 保守安全护盾 | 候选动作、线缆及治具几何、关节限位 | 认证动作、几何避让或停止，以及阻断原因 | [保守扫掠](src/dh116/physics/bore.py)、[原生调度](src/dh116/rl/routing.py) |
@@ -76,10 +76,10 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 R27 独占卡重规划 P95 为 **13.99–15.81 ms**，低于 60 Hz 的 **16.67 ms** 预算。
 R31 双卡并发评测的决策 P95 为 **21.41–23.16 ms**。R31 与 R27 的总体通过数均为 8/10，软硬线分布各见回执。
 
-### 3. 无标记低对比双目 3D 感知 V8.2 候选
+### 3. 无标记低对比双目 3D 感知
 
-V8.2 沿用原生 **1280×720、16 cm** 平行校正与粗到精极线融合，以四域等量曝光和成对背景扰动微调。
-多实例 2D NMS 可按类别保留多个双目峰值。在线治具锁存要求极线一致、相关可信及无遮挡的因果历史。
+V8.1 采用原生 **1280×720、16 cm** 平行校正与粗到精极线融合。下表保留 V8.2 候选的离线对照。
+多实例 2D NMS 可按类别保留多个双目峰值。在线开局扫描采集 12 对双目帧并稳健锁定夹具中心，孔轴沿用安装方向先验。
 见[相机配置](configs/cameras/routing_wide_stereo.json)。
 
 | 原生留出域 | 中心线 MAE（mm） | 中心线 ≤10 mm | 线尖 MAE（mm） | 柱心 / 孔心 MAE（mm） | 四目标联合检出 | RGB→3D P95（ms） |
@@ -105,9 +105,9 @@ R41 台账列出五种方法。V8.2 的检出率与时延仍未达标，离线�
 
 回放显示，稀疏图像间隔与不完整触觉下，物理先验仍会偏离实际材料站位。融合线尖误差高于纯视觉，完整视觉与滤波串行运行也超过 60 Hz 预算。
 
-**原生 RGB 控制实验。** R41 桌面实用 **0/12**、严格 **0/12**，扩散接管窗 0，真值回退 0 窗、接管期间专家回退 0 窗。空中双目对照实用 0/2，仿真几何对照实用 0/2。
-每 3 个 60 Hz 仿真控制窗取一次原生 RGB。落盘回执分列 RGB→3D、重规划、含渲染控制时延与退出前数据。
-控制字段包含因果视觉重建和实测触觉。仿真几何用于独立验收与安全审计，几何对照单列。
+**R42 原生 RGB 硬验收。** 开局完整锁定 4/10 路。桌面抓线起抬交接（橙线 / 黑线 / 短板）为 **0/20 / 1/20 / 0/20**，空中实用自主（橙线 / 黑线）为 **0/8 / 0/8**。
+每 3 个 60 Hz 仿真控制窗取一次原生 RGB，记录各窗来源。可通过 `--stereo-qualification fixture_scan` 或 `pickup` 只运行对应资格阶段。
+几何基线的紧致短板软线为 1/4，低于 3/4 门槛。端到端桌面试验仍关闭。空中两域扩散接管为 0 窗，送线阶段的线尖 MAE 分别为 65.79 与 216.45 mm。
 
 ### 未见线材、随机板型与多夹具
 
@@ -243,7 +243,7 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | 三项创新与 SHA-256 总台账 | `runs/routing-p5-learning/agy-r31/core_innovations_ablation.json` |
 | 世界模型、软线 MPC 与反事实校准 | `runs/routing-p5-learning/agy-r31/innovation-1-evidence.json` |
 | R41 双目基准、原生闭环与几何对照 | `runs/routing-p5-learning/agy-r41/result.json` |
-| R39 原生双目闭环诊断及分域时延 | `runs/routing-p5-learning/agy-r39/result.json` |
+| R42 阶段硬验收与 RGB 封存索引 | `runs/routing-p5-learning/agy-r42/result.json` |
 | R40 低位双手接取与 SDF 脱困原生对照 | `runs/routing-p5-learning/agy-r40/result.json` |
 | R38 送线几何、两柱两孔与统计 | `runs/routing-p5-learning/agy-r38/result.json` |
 | R37 实用 / 严格与两柱两孔 | `runs/routing-p5-learning/agy-r37/result.json` |
@@ -257,4 +257,4 @@ GitHub 上的 [readiness.json](configs/runtime/readiness.json) 登记本地封�
 | V7 三法、四域感知对照 | `runs/routing-p4-perception/agy-r30/result.json` |
 | 操作视频与画质核查 | `runs/routing-p5-learning/agy-r31/videos/result.json` |
 
-全量 CPU 与 CUDA 回归记录为 **575 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。
+全量 CPU 与 CUDA 回归记录为 **581 passed，0 failed，0 skipped**。历史版本记录见 [CHANGELOG](CHANGELOG.md)。

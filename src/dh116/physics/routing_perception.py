@@ -2387,6 +2387,91 @@ def stereo_landmarks_occluded(points, measured_links, camera_centers, *, link_ra
                  & (distance_sq <= link_radius_m ** 2)).any())
 
 
+@dataclass(frozen=True)
+class RoutingFixtureLock:
+    bores: tuple[RoutingBoreEstimate, ...]
+    peg: RoutingPegEstimate | None
+
+
+class RoutingFixtureScan:
+    """Commit static geometry once from independently qualified, clear stereo frames."""
+
+    def __init__(self, bore_slots, *, min_samples=6):
+        self.bore_slots = tuple(bore_slots)
+        self.min_samples = min_samples
+        self.samples = {slot: [] for slot in (*self.bore_slots, None)}
+        self.calibration_sha = None
+        self.lock = None
+
+    def observe(self, estimate, *, occluded_fixtures=()):
+        if self.lock is not None:
+            return
+        if self.calibration_sha is None:
+            self.calibration_sha = estimate.calibration_sha256
+        if self.calibration_sha != estimate.calibration_sha256:
+            raise ValueError('fixture scan calibration changed')
+        for bore in estimate.bores:
+            if bore.slot in self.samples and bore.slot not in occluded_fixtures and bore.valid:
+                if (bore.center_m is not None and bore.axis_xyz is not None
+                        and self._supported(bore.confidence, bore.reprojection_rms_px, bore.stereo_support)):
+                    self.samples[bore.slot].append((bore.center_m[None], bore))
+        peg = estimate.peg
+        if (peg is not None and None not in occluded_fixtures and peg.valid and peg.endpoints_m is not None
+                and .035 <= peg.length_m <= .34
+                and self._supported(peg.confidence, peg.epipolar_error_px, peg.stereo_support)):
+            self.samples[None].append((peg.endpoints_m, peg))
+
+    @staticmethod
+    def _supported(confidence, error, support):
+        return confidence >= .70 and error is not None and 0. <= error <= 1.1 and support is not None and support >= .30
+
+    def _consensus(self, key):
+        readings = self.samples[key]
+        if len(readings) < self.min_samples:
+            return None
+        points = np.stack([pts for pts, _ in readings])
+        magnitude = np.linalg.norm(points[:, None] - points[None, :], axis=-1).max(axis=-1)
+        compatible = magnitude <= .012
+        candidates = compatible.sum(axis=1)
+        chosen = int(candidates.argmax())
+        ids = np.flatnonzero(compatible[chosen])
+        if len(ids) < self.min_samples or len(ids) * 2 <= len(readings):
+            return None
+        retained = points[ids]
+        confidence = np.array([readings[i][1].confidence * readings[i][1].stereo_support for i in ids])
+        center = np.median(retained, axis=0)
+        for _ in range(2):
+            error = np.linalg.norm(retained - center, axis=-1).max(axis=-1)
+            weights = confidence * np.minimum(1., .004 / error.clip(1.e-8))
+            center = np.average(retained, axis=0, weights=weights)
+        return center, [readings[i][1] for i in ids]
+
+    def seal(self):
+        if self.lock is not None:
+            return self.lock
+        bores = []
+        for slot in self.bore_slots:
+            fit = self._consensus(slot)
+            if fit is not None:
+                center, rows = fit
+                axis = np.median(np.stack([row.axis_xyz for row in rows]), axis=0)
+                norm = np.linalg.norm(axis)
+                if norm > 1.e-6:
+                    bores.append(replace(rows[0], center_m=center[0], axis_xyz=axis / norm, entry_m=None,
+                                         temporal_samples=len(rows), validation='locked'))
+        peg = None
+        fit = self._consensus(None)
+        if fit is not None:
+            endpoints, rows = fit
+            axis = endpoints[1] - endpoints[0]
+            length = np.linalg.norm(axis)
+            if .035 <= length <= .34:
+                peg = replace(rows[0], endpoints_m=endpoints, axis_xyz=axis / length,
+                              temporal_samples=len(rows), reason='locked_clear_view_scan')
+        self.lock = RoutingFixtureLock(tuple(bores), peg)
+        return self.lock
+
+
 class RoutingStereoTemporalFilter:
     """Fuse optical observations within one lane and reset on a new trial or calibration."""
 
@@ -3826,11 +3911,13 @@ class RoutingControlWire:
         self.last_visual_tick = -1
         self.grasps = {}
         self.tip_gate = None
+        self.gripped_overhang_m = None
 
     def update(self, wire, *, tick, grasps, tip_guard=False):
         if tick <= self.tick:
             raise ValueError('routing RGB control requires strictly increasing ticks')
         self.tip_gate = None
+        self.gripped_overhang_m = None
         elapsed_ticks = tick - self.tick
         self.tick = tick
         cloud = ()
@@ -3875,10 +3962,18 @@ class RoutingControlWire:
             # motion constrains the contact vicinity, not a rigid translation.
             influence = np.exp(-outside * self.initializer.step_m / .105)
             predicted += displacement * influence[:, None]
-            if tip_guard and 'right' in next_grasps:
-                index, _ = next_grasps['right']
-                if index in anchor_stations and (len(self.station)-1-index) * self.initializer.step_m <= .14:
-                    predicted[-1] = previous[-1] + anchor_motion[anchor_stations.index(index)]
+
+        grip = next_grasps.get('right') if tip_guard else None
+        if grip is not None:
+            index, position = grip
+            span_m = (len(self.station) - 1 - index) * self.initializer.step_m
+            self.gripped_overhang_m = float(span_m)
+            if index in anchor_stations:
+                move = anchor_motion[anchor_stations.index(index)]
+                # Preserve the estimated free end relative to the measured
+                # pinch while the stereoscopic tip is obscured by a finger.
+                prior = previous[-1] + move - position
+                predicted[-1] = position + prior * min(1., (span_m + .012) / max(np.linalg.norm(prior), 1.e-8))
 
         support = np.zeros(len(predicted), bool)
         corrections = np.zeros_like(predicted)
@@ -3903,6 +3998,8 @@ class RoutingControlWire:
                     self.tip_gate = 'foreground_grasp'
                 elif np.linalg.norm(tip - predicted[-1]) > .025:
                     self.tip_gate = 'tip_innovation'
+                elif grip is not None and np.linalg.norm(tip - grip[1]) > self.gripped_overhang_m + .012:
+                    self.tip_gate = 'tip_outside_gripped_span'
         accepted_tip = (tip is not None and self.tip_gate is None
                         and np.linalg.norm(tip - predicted[-1]) <= (.025 if tip_guard else .065))
         propagated_tip = predicted[-1].copy()
@@ -3924,6 +4021,13 @@ class RoutingControlWire:
         projected = _belief_project_lengths(predicted, support, self.initializer.step_m, iterations=2)
         if accepted_tip:
             projected[-1] = predicted[-1]
+            if grip is not None and wire.tip_tangent_xyz is not None:
+                tangent = np.asarray(wire.tip_tangent_xyz, dtype=float)
+                norm = np.linalg.norm(tangent)
+                prior_direction = projected[-1] - projected[-2]
+                if norm > 1.e-6 and float(tangent @ prior_direction) > .5 * norm * np.linalg.norm(prior_direction):
+                    prior_direction = .7 * prior_direction + .3 * tangent / norm * self.initializer.step_m
+                    projected[-2] = projected[-1] - prior_direction
         elif tip_guard:
             # Preserve motion of the last clean terminal estimate while
             # rejecting point-cloud depth pulled toward the foreground hand.

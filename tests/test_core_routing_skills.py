@@ -1527,3 +1527,48 @@ def test_r41_bypass_authority_waits_for_release_and_certified_retreat():
     assert _guided_wrist_authority(stage, expert, clear)
     expert.guided_owned_stage = stage
     assert _guided_wrist_authority(stage, expert, load)
+
+
+def test_r42_soft_single_board_uses_normal_tabletop_capture_height():
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    poses = np.array([[.72, -.06, .380, 1., 0., 0., 0.], [.72, .10, .456, 1., 0., 0., 0.]])
+    expert = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='tabletop', wire_length_m=1., wire_radius_m=.005,
+        anchor_poses_wxyz=poses, initial_q_active=np.zeros((2, 6)), origin_xyz=np.zeros(3),
+        routing_gate_mode='practical', soft_wire_lift_m=.024,
+    )
+    pads = {side: {'base_pos': poses[i, :3], 'base_rot': np.eye(3),
+                   'pocket': np.array([.60, -.06, .325])}
+            for i, side in enumerate(('left', 'right'))}
+    contacts = {'table_n': 1., 'left_total_n': 0., 'right_thumb_n': 1., 'right_index_n': 1.,
+                'right_thumb_station_m': .70, 'right_index_station_m': .70,
+                'left_station_m': None, 'fixture_loads_n': {}}
+    wire = np.column_stack((np.full(81, .60), np.linspace(-.5, .5, 81), np.full(81, .325)))
+    expert._enter('pickup_raise_for_power', 0., pads)
+    expert.step(2., wire, pads, contacts)
+    assert expert.stage == 'pickup_raise_for_power'
+    assert expert.cmd_pos[1, 2] > poses[1, 2] + .055
+    wire[:, 2] = .338
+    expert.step(2.02, wire, pads, contacts)
+    assert expert.stage == 'airborne_power_wrap'
+    assert 'tabletop_low_dual_capture' not in expert.events
+
+
+
+def test_r42_tactile_lift_recovers_after_lost_load_without_chasing_no_contact():
+    from dh116.rl.routing import _rgb_tactile_lift_step
+
+    rise, filtered = 0.012, .65
+    first, filtered = _rgb_tactile_lift_step(rise, filtered, .070, [.06, .75])
+    assert rise < first < .013
+    rise = first
+    for _ in range(20):
+        rise, filtered = _rgb_tactile_lift_step(rise, filtered, .070, [0., 0.])
+    stopped, _ = _rgb_tactile_lift_step(rise, filtered, .070, [0., 0.])
+    assert rise == stopped
+    for _ in range(40):
+        rise, filtered = _rgb_tactile_lift_step(rise, filtered, .070, [.55, .60])
+    assert stopped + .020 < rise <= .070

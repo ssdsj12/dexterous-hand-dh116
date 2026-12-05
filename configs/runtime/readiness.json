@@ -17938,5 +17938,181 @@
         "sha256": "12f69a4a6b43bd09cb0562686efea155de435483546d669cb1c9be2d6a46ad06"
       }
     }
+  },
+  "routing_r42_staged_native_rgb": {
+    "status": "staged_results",
+    "result": {
+      "path": "runs/routing-p5-learning/agy-r42/result.json",
+      "sha256": "21879b9146151b27acdb7054113fdc90b3d42425e8f424ed471cce25b255ff53"
+    },
+    "checkpoint": {
+      "path": "runs/routing-p4-perception/agy-r36/training/stereo.pt",
+      "sha256": "49c6c856779fb5f09216ec84ba9a6000661a62cc4674102a6c664f39a88fbca1"
+    },
+    "cpu_cuda_regression": {
+      "passed": 581,
+      "failed": 0,
+      "skipped": 0,
+      "physical_gpu": 0,
+      "log": {
+        "path": "runs/routing-p5-learning/agy-r42/pytest-release.log",
+        "sha256": "696ad757fddc500ec16d77db6e177a4b815b72516ab31056b6f50fb414f66c07"
+      }
+    },
+    "low_tabletop_capture_scope": "two_peg_two_bore",
+    "step1": {
+      "soft-noisy": {
+        "practical_pass": 1,
+        "strict_pass": 1,
+        "trials": 2,
+        "expected_trials": 2,
+        "practical_target": 1,
+        "gate_pass": true,
+        "failure_reasons": {
+          "guided_skill_failed:thread_tip_not_ready_for_handoff": 1
+        }
+      },
+      "compact_soft": {
+        "practical_pass": 1,
+        "strict_pass": 0,
+        "trials": 4,
+        "expected_trials": 4,
+        "practical_target": 3,
+        "gate_pass": false,
+        "failure_reasons": {
+          "tabletop_right_pinch_lost_during_power_entry": 2,
+          "guided_skill_failed:thread_tip_not_ready_for_handoff": 1
+        }
+      }
+    },
+    "step2": {
+      "status": "failed",
+      "ready_lanes": 4,
+      "offline_replay": {
+        "path": "runs/routing-p5-learning/agy-r42/step2-replay.json",
+        "sha256": "d89a54896425660869b754c5d564456a27e0718ed1afec3605f45d91ee13a658"
+      },
+      "bore_axis_scope": "known mount direction; not a visual axis estimate"
+    },
+    "step3": {
+      "status": "failed",
+      "groups": {
+        "orange": {
+          "expected": 20,
+          "trials": 20,
+          "passed": 0,
+          "strict_autonomous": 0,
+          "thread_send_tip_samples": 0,
+          "thread_send_tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "target": 17,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0,
+          "failure_counts": {
+            "tabletop_right_pinch_lost_during_power_entry": 7,
+            "insufficient_wire_height_for_power": 12,
+            "left_airborne_power_wrap_failed": 1
+          }
+        },
+        "black": {
+          "expected": 20,
+          "trials": 20,
+          "passed": 1,
+          "strict_autonomous": 0,
+          "thread_send_tip_samples": 0,
+          "thread_send_tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "target": 17,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0,
+          "failure_counts": {
+            "tabletop_right_pinch_lost_during_power_entry": 9,
+            "insufficient_wire_height_for_power": 9,
+            "tabletop_right_pickup_failed": 1
+          }
+        },
+        "compact": {
+          "expected": 20,
+          "trials": 20,
+          "passed": 0,
+          "strict_autonomous": 0,
+          "thread_send_tip_samples": 0,
+          "thread_send_tip_mae_mm": null,
+          "learner_applied_windows": 0,
+          "target": 17,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0,
+          "failure_counts": {
+            "insufficient_wire_height_for_power": 17,
+            "tabletop_right_pinch_lost_during_power_entry": 3
+          }
+        }
+      }
+    },
+    "step4": {
+      "status": "failed",
+      "groups": {
+        "airborne-orange": {
+          "expected": 8,
+          "trials": 8,
+          "passed": 0,
+          "strict_autonomous": 0,
+          "thread_send_tip_samples": 929,
+          "thread_send_tip_mae_mm": 65.79472901004665,
+          "learner_applied_windows": 0,
+          "target": 6,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0,
+          "failure_counts": {
+            "recovery_regrasp_timeout": 3,
+            "clear_view_fixture_scan_unavailable": 5
+          }
+        },
+        "airborne-black": {
+          "expected": 8,
+          "trials": 8,
+          "passed": 0,
+          "strict_autonomous": 0,
+          "thread_send_tip_samples": 1591,
+          "thread_send_tip_mae_mm": 216.44817735919912,
+          "learner_applied_windows": 0,
+          "target": 5,
+          "ground_truth_fallback_windows": 0,
+          "expert_fallback_windows": 0,
+          "failure_counts": {
+            "clear_view_fixture_scan_unavailable": 2,
+            "recovery_regrasp_timeout": 6
+          }
+        }
+      }
+    },
+    "step5": {
+      "status": "blocked_by_step1",
+      "reason": "compact_soft practical 1/4; required 3/4",
+      "blocked_by": [
+        "step1",
+        "step2",
+        "step3",
+        "step4"
+      ]
+    },
+    "process_exit_codes": {
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step2-fix/airborne-black/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step2-fix/airborne-orange/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step2-fix/black/run/process_exit.json": -9,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step2-fix/compact/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step2-fix/orange/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step3-native/black-00/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step3-native/compact-00/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step3-native/orange-00/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-black-00/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-black-01/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-black-02/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-black-03/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-00/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-01/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-02/run/process_exit.json": -11,
+      "/mnt/mydisk/xk/dh116/runs/routing-p5-learning/agy-r42/step4-native/airborne-orange-03/run/process_exit.json": -11
+    }
   }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## R42 staged native RGB qualification
+
+- Restore the archived V8.1 deployment default and keep low tabletop capture local to two-peg/two-bore relay.
+- Acquire a 12-frame native fixture scan with parked wrists. Lock a qualified bilateral consensus and retain parked RGB for independent replay.
+- Keep tactile feedback active through optical pickup and use measured pinch displacement and material overhang to constrain the tracked line tip.
+- Record 4/10 complete fixture locks, 0/20 / 1/20 / 0/20 for independent tabletop pickup, and 0/8 / 0/8 for airborne autonomous completion.
+- Keep the full tabletop stage gated. Archive native teardown failures and the 581-test CPU and CUDA run.
+
 ## R41 balanced wide stereo and causal RGB routing
 
 - Fine-tune the compatible wide stereo network on all four R34 appearance profiles with equal exposure and paired background perturbations. Add opt-in multi-peak 2D stereo association.

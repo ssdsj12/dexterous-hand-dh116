@@ -2463,3 +2463,88 @@ def test_r41_single_tactile_grasp_does_not_artificially_raise_the_unheld_span():
     raised = tracker.update(None, tick=2, grasps={'right': right + [0., 0., .020]})
     assert raised.nodes_m[51, 2] - base.nodes_m[51, 2] > .017
     assert abs(raised.nodes_m[35, 2] - base.nodes_m[35, 2]) < .006
+
+
+def test_r42_online_stereo_default_is_archived_v81_and_audit_is_explicit():
+    from pathlib import Path
+
+    from dh116.rl.routing import _routing_stereo_checkpoint
+
+    default = Path('runs/routing-p4-perception/agy-r36/training/stereo.pt')
+    assert _routing_stereo_checkpoint('stereo_closed_loop', None) == default
+    assert _routing_stereo_checkpoint('stereo_audit', None) is None
+    configured = Path('other/checkpoint.pt')
+    assert _routing_stereo_checkpoint('stereo_closed_loop', configured) == configured
+
+
+def test_r42_fixture_scan_excludes_occlusion_and_preserves_the_first_committed_geometry():
+    from dataclasses import replace
+    import numpy as np
+
+    from dh116.physics.routing_perception import (
+        RoutingBoreEstimate, RoutingFixtureScan, RoutingPegEstimate, RoutingStereoEstimate,
+    )
+
+    wire = _belief_wire(np.zeros((81, 3)), np.zeros(3))
+    endpoints = np.array([[.36, .17, .57], [.65, .17, .57]])
+    center = np.array([.51, .48, .58])
+    peg = RoutingPegEstimate(endpoints, np.array([1., 0., 0.]), valid=True, confidence=.99,
+                             epipolar_error_px=.2, stereo_support=.82)
+    bore = RoutingBoreEstimate('bore_0', center_m=center, axis_xyz=np.array([0., 1., 0.]),
+                               valid=True, confidence=.99, reprojection_rms_px=.2, stereo_support=.84)
+    clean = RoutingStereoEstimate(wire, (bore,), 'one-calibration', peg)
+    masked = replace(clean, bores=(replace(bore, center_m=center+[0., 0., .05]),),
+                     peg=replace(peg, endpoints_m=endpoints+[0., .04, 0.]))
+    scan = RoutingFixtureScan(('bore_0',))
+    for _ in range(4):
+        scan.observe(masked, occluded_fixtures={None, 'bore_0'})
+    for _ in range(7):
+        scan.observe(clean)
+    scan.observe(masked)
+    locked = scan.seal()
+    np.testing.assert_allclose(locked.bores[0].center_m, center)
+    np.testing.assert_allclose(locked.peg.center_m, endpoints.mean(0))
+    assert locked.bores[0].temporal_samples == locked.peg.temporal_samples == 7
+    scan.observe(masked)
+    assert scan.seal() is locked
+
+
+
+def test_r42_gripped_tip_advects_during_occlusion_and_rejects_impossible_overhang():
+    from dataclasses import replace
+
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingControlWire
+
+    y = np.linspace(-.5, .5, 81)
+    nodes = np.column_stack((np.full_like(y, .50), y, np.full_like(y, .52)))
+    wire = _belief_wire(nodes, nodes[-1])
+    tracker = RoutingControlWire(1., 81)
+    beginning = tracker.update(wire, tick=0, grasps={}, tip_guard=True)
+    grip = beginning.nodes_m[-15]
+    before = tracker.update(wire, tick=1, grasps={'right': grip}, tip_guard=True)
+    hidden = replace(wire, valid=False, tip_valid=False, points_m=np.empty((0, 3)), segment_ids=np.empty(0))
+    shift = np.array([.005, .012, .004])
+    after = tracker.update(hidden, tick=2, grasps={'right': grip + shift}, tip_guard=True)
+    np.testing.assert_allclose(after.tip_m - before.tip_m, shift, atol=.001)
+    # A short visual innovation can still exceed the available material span.
+    fake_tip = after.tip_m + np.array([0., .022, 0.])
+    rejected = tracker.update(replace(wire, tip_m=fake_tip), tick=3,
+                              grasps={'right': grip + shift}, tip_guard=True)
+    assert tracker.tip_gate == 'tip_outside_gripped_span'
+    assert not rejected.tip_accepted
+    assert np.linalg.norm(rejected.tip_m - after.tip_m) < .002
+
+
+def test_r42_rgb_expert_cannot_use_the_physics_reference_as_control_input():
+    import numpy as np
+    import pytest
+
+    from dh116.rl.routing import SingleLaneRoutingExpert
+
+    lane = object.__new__(SingleLaneRoutingExpert)
+    lane.done = False
+    lane.rgb_control = True
+    with pytest.raises(ValueError, match='independent optical wire'):
+        lane.step(0., np.zeros((81, 3)), {}, {})
