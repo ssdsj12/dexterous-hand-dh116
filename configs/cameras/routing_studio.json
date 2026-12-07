@@ -1,0 +1,33 @@
+{
+  "schema": "dh116-routing-rtx-perforated-studio-v2",
+  "table_rgb": [
+    0.044,
+    0.06,
+    0.072
+  ],
+  "table_roughness": 0.85,
+  "board_finish_rgb": [
+    0.21,
+    0.28,
+    0.34
+  ],
+  "board_finish_roughness": 0.56,
+  "wall_rgb": [
+    0.39,
+    0.42,
+    0.45
+  ],
+  "wall_roughness": 0.89,
+  "key_intensity": 2200.0,
+  "fill_intensity": 340.0,
+  "dark_cable_rgb": [
+    0.014,
+    0.015,
+    0.016
+  ],
+  "orange_cable_rgb": [
+    0.64,
+    0.18,
+    0.037
+  ]
+}

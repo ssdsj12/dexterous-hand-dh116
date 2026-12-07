@@ -952,12 +952,13 @@ def estimate_suspended_ei(span_m, sag_m, gravity_load_n, *, forecast_residual=No
 
     F is the distributed gravity load on the observed span. A cantilever
     uses the distal deflection coefficient 1/8. A span between two supports
-    uses the pinned-end midspan coefficient 5/384 as its physical initializer.
+    uses the equivalent clamped midspan coefficient 1/384, recovered from
+    the force-dependent quartic term separately from the end moments.
     """
     length, sag, force = np.broadcast_arrays(np.asarray(span_m, dtype=float), np.asarray(sag_m, dtype=float),
                                               np.asarray(gravity_load_n, dtype=float))
     if support == 'bimanual':
-        lower, upper, minimum_sag, coefficient = .180, .550, .0006, 5./384.
+        lower, upper, minimum_sag, coefficient = .180, .550, .0006, 1./384.
     elif support == 'cantilever':
         lower, upper, minimum_sag, coefficient = .060, .320, .001, 1./8.
     else:

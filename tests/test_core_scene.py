@@ -878,3 +878,101 @@ def test_multibore_uses_the_low_palm_gate_before_beginning_dual_capture():
     assert expert.stage == 'airborne_power_wrap'
     assert expert.events['tabletop_low_dual_capture'] == 2.01
     assert expert.cmd_pos[1, 2] <= positions[1, 2] + .055 + 1e-9
+
+def test_routing_stereo_evidence_archives_camera_order_and_capture_identity(tmp_path):
+    from PIL import Image
+    import torch
+
+    from dh116.env.routing_evidence import RoutingStereoEvidence
+
+    archive = RoutingStereoEvidence(tmp_path / 'stereo_evidence')
+    left = torch.zeros((3, 720, 1280), dtype=torch.uint8)
+    right = torch.zeros_like(left)
+    left[0].fill_(222)
+    right[2].fill_(185)
+    identity = dict(trial=0, lane=1, policy_tick=6, sdk_step=48, capture_id=7,
+                    calibration_sha256='a' * 64, sim_time_s=0.1)
+    assert archive.submit(left, right, identity)
+    left.zero_()
+    right.zero_()
+    result = archive.finish()
+    assert archive.finish() == result
+    assert result['archived'] == result['requested'] == 1
+    assert result['dropped'] == 0
+    log = archive.directory / 'frames.jsonl'
+    record = json.loads(log.read_text())
+    assert all(record[name] == expected for name, expected in identity.items())
+    data = archive.directory / record['file']
+    assert record['sha256'] == hashlib.sha256(data.read_bytes()).hexdigest()
+    panel = np.asarray(Image.open(data))
+    assert panel.shape == (720, 640, 3)
+    assert panel[100, 100, 0] > 200 and panel[100, 100, 2] < 20
+    assert panel[500, 100, 2] > 160 and panel[500, 100, 0] < 20
+
+
+def test_routing_stereo_evidence_drops_instead_of_waiting_for_encoder(tmp_path, monkeypatch):
+    from threading import Event
+
+    import torch
+
+    from dh116.env.routing_evidence import RoutingStereoEvidence
+
+    release, busy = Event(), Event()
+    archive = RoutingStereoEvidence(tmp_path / 'stereo_evidence', queue_size=1)
+    write = archive._write_frame
+
+    def delayed(pair, record):
+        busy.set()
+        assert release.wait(10)
+        return write(pair, record)
+
+    monkeypatch.setattr(archive, '_write_frame', delayed)
+    rgb = torch.zeros((3, 4, 4), dtype=torch.uint8)
+    identity = dict(trial=0, lane=0, sdk_step=3, calibration_sha256='a' * 64, sim_time_s=0.)
+    try:
+        assert archive.submit(rgb, rgb, dict(identity, policy_tick=0, capture_id=1))
+        assert busy.wait(10)
+        assert archive.submit(rgb, rgb, dict(identity, policy_tick=1, capture_id=2))
+        assert not archive.submit(rgb, rgb, dict(identity, policy_tick=2, capture_id=3))
+    finally:
+        release.set()
+    result = archive.finish()
+    assert result['requested'] == 3 and result['archived'] == 2 and result['dropped'] == 1
+    records = [json.loads(line) for line in (archive.directory / 'frames.jsonl').read_text().splitlines()]
+    dropped = next(record for record in records if record['policy_tick'] == 2)
+    assert dropped['status'] == 'queue_full' and 'file' not in dropped
+
+
+def test_r58_airborne_reset_places_right_hand_at_the_configured_material_station():
+    import json
+    import numpy as np
+
+    from dh116.env.contracts import PROJECT_ROOT
+    from dh116.env.routing import airborne_reference_grip
+
+    reference = json.loads((PROJECT_ROOT/'configs/tasks/routing.json').read_bytes())['airborne_ready_reference']
+    nodes = np.array(reference['wire_nodes_by_resolution_mujoco']['81'])
+    for ei, expected in ((.009, .100), (.025, .100), (.005, .0875), (.001, .075)):
+        shift, station = airborne_reference_grip(reference, nodes, 1., ei)
+        original = np.array([np.interp(.928, np.linspace(0., 1., 81), nodes[:, j]) for j in range(3)])
+        np.testing.assert_allclose(original + shift, nodes[round(station*80)], atol=1e-10)
+        assert 1.-station == pytest.approx(expected)
+
+
+def test_r60_multi_lane_studio_lights_link_only_local_visuals():
+    import pytest
+    pytest.importorskip('pxr.Usd')
+    from pxr import Usd, UsdLux
+    from dh116.env.routing import _author_routing_studio_set
+
+    stage = Usd.Stage.CreateInMemory()
+    targets = (('/World/Lane0',), ('/World/Lane1',))
+    _author_routing_studio_set(stage, '/World/Studio', [(0, 0, 0), (6, 0, 0)],
+                               None, None, lambda *_: None, {'key_intensity': 2200., 'fill_intensity': 340.},
+                               lane_targets=targets)
+    for lane in range(2):
+        group = f'/World/Studio/Studio{lane}'
+        api = UsdLux.LightAPI(stage.GetPrimAtPath(f'{group}/OverheadSoftbox'))
+        for links in (api.GetLightLinkCollectionAPI(), api.GetShadowLinkCollectionAPI()):
+            assert links.GetIncludeRootAttr().Get() is False
+            assert [str(path) for path in links.GetIncludesRel().GetTargets()] == [group, f'/World/Lane{lane}']

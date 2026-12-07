@@ -397,7 +397,7 @@ def test_spatial_guard_keeps_fingers_fixed_and_rechecks_native_bore(monkeypatch)
     guard = object.__new__(routing_mpc.NativeRightWristGuard)
     guard.centers = np.zeros((1, 3))
     guard.radii = np.zeros(1)
-    guard.fixtures = guard.bores = ()
+    guard.fixture_names = guard.fixtures = guard.bores = ()
     guard.table_top_m, guard.wire_radius_m = 0.3, 0.005
     nominal = np.zeros(24)
     action = nominal.copy()

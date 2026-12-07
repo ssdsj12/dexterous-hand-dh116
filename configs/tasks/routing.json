@@ -69,6 +69,13 @@
   "airborne_ready_reference": {
     "source": "deformx_static_elastica_calibrated_10mm_coaxial_v16_entry62",
     "right_inset_m": 0.072,
+    "upstream_grasp": {
+      "standard_overhang_m": 0.100,
+      "soft_overhang_m": 0.0875,
+      "fallback_overhang_m": 0.075,
+      "soft_ei_below_nm2": 0.008,
+      "fallback_ei_below_nm2": 0.003
+    },
     "wire_nodes_41_mujoco": [
       [
         0.082,

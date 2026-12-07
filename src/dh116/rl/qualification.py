@@ -19,6 +19,14 @@ def require_qualified_stereo_processing(verified_stereo, camera_config):
     if measured != actual['depth_estimator']:
         raise ValueError('formal matcher differs from verified raw stereo processing')
     return actual
+def require_routing_stereo_calibration(profile, calibration):
+    """Bind a wide routing capture or deployment to its authoring calibration."""
+    digest = calibration.sha256
+    if profile.get('calibration_sha256') != digest:
+        raise ValueError('routing stereo calibration differs from the selected rig profile')
+    return digest
+
+
 import json as stere_evalu__json
 import json as stere_promo__json
 import json as stere_train_linea__json
@@ -1290,3 +1298,8 @@ def current_producer_api(runner,source,command,*,stereo):
         raise ValueError("current exact external observer, capture API and worker command required")
     return ("dh116.env.cameras.TiledStereoCapture.capture" if stereo
         else "dh116.physics.runtime.NativeTensorPhysicsRuntime._notify_capture")
+
+
+def require_routing_studio_checkpoint(studio_sha, source_studios):
+    if tuple(source_studios) != (() if studio_sha is None else (studio_sha,)):
+        raise ValueError('routing stereo checkpoint studio profile differs from the live scene')

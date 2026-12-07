@@ -309,3 +309,108 @@ def test_wide_routing_calibration_keeps_parallel_views_and_correct_native_dispar
     assert framing['points'] == 2 and framing['inside_both'] == 1
     assert framing['maximum_vertical_residual_px'] == pytest.approx(0., abs=1.e-11)
     assert framing['disparity_px'] == pytest.approx([87.84844472522, 219.62111181305])
+
+
+def test_r58_candidate_c_camera_profile_is_fixed_and_calibrated():
+    import numpy as np
+
+    from dh116.env.cameras import measure_rectified_framing, routing_wide_stereo_calibration
+
+    calibration, profile = routing_wide_stereo_calibration()
+    left, right = calibration.T_world_left.numpy(), calibration.T_world_right.numpy()
+    np.testing.assert_allclose((left[:3, 3] + right[:3, 3])/2, [1.45, .05, 1.35])
+    aim = np.array([.48, .12, .46]) - np.array([1.45, .05, 1.35])
+    np.testing.assert_allclose(left[:3, 2], aim/np.linalg.norm(aim))
+    np.testing.assert_allclose(left[:3, :3], right[:3, :3])
+    assert (calibration.width, calibration.height, calibration.baseline_m) == (1280, 720, .16)
+    assert profile['calibration_sha256'] == calibration.sha256
+    report = measure_rectified_framing(np.array([[.48, .12, .46], [.43, -.35, .305], [.515, .48, .575]]),
+        np.stack((calibration.K_left.numpy(), calibration.K_right.numpy())),
+        np.stack((left, right)), width=1280, height=720)
+    assert report['inside_both'] == 3
+    assert report['maximum_vertical_residual_px'] < 1e-10
+
+
+def test_r59_studio_has_a_separate_stable_photometric_identity():
+    from dh116.env.cameras import routing_wide_stereo_calibration
+    from dh116.env.routing import routing_studio_profile
+
+    config, sha = routing_studio_profile()
+    changed = {**config, 'table_roughness': .90}
+    assert .80 <= config['table_roughness'] <= .90
+    assert len(sha) == 64 and routing_studio_profile() == (config, sha)
+    assert routing_studio_profile(changed)[1] != sha
+    calibration, profile = routing_wide_stereo_calibration()
+    assert profile['calibration_sha256'] == calibration.sha256 != sha
+
+
+def test_r59_studio_checkpoint_binding_needs_exact_photometric_domain():
+    from dh116.rl.qualification import require_routing_studio_checkpoint
+
+    require_routing_studio_checkpoint('a' * 64, ('a' * 64,))
+    with pytest.raises(ValueError, match='studio'):
+        require_routing_studio_checkpoint('a' * 64, ('b' * 64,))
+    with pytest.raises(ValueError, match='studio'):
+        require_routing_studio_checkpoint(None, ('a' * 64,))
+
+
+def test_r59_live_main_image_is_sealed_under_the_same_stereo_identity(tmp_path):
+    import hashlib
+    import json
+
+    from dh116.env.routing_evidence import RoutingStereoEvidence
+
+    recorder = RoutingStereoEvidence(tmp_path / 'capture')
+    eye = torch.zeros((3, 8, 8), dtype=torch.uint8)
+    main = torch.full((3, 8, 8), 120, dtype=torch.uint8)
+    identity = dict(trial=0, lane=0, policy_tick=3, sdk_step=12, capture_id=1,
+                    main_render_frame_number=9, stereo_render_frame_number=9)
+    assert recorder.submit(eye, eye, identity, main=main)
+    receipt = recorder.finish()
+    row = json.loads((recorder.directory / 'frames.jsonl').read_text())
+    assert receipt['matched_native_main_frames'] == 1 and row['sdk_step'] == 12
+    assert row['main_render_frame_number'] == row['stereo_render_frame_number']
+    assert hashlib.sha256((recorder.directory / row['main_file']).read_bytes()).hexdigest() == row['main_sha256']
+
+
+def test_r59b_studio_binds_the_full_visual_recipe_to_its_digest():
+    from dh116.env.routing import routing_studio_profile
+
+    config, sha = routing_studio_profile()
+    assert config['schema'] == 'dh116-routing-rtx-perforated-studio-v2'
+    assert config['board_finish_rgb'] == [.21, .28, .34]
+    assert config['table_rgb'] == [.044, .060, .072]
+    assert .80 <= config['table_roughness'] <= .88
+    assert routing_studio_profile({**config, 'board_finish_roughness': .86})[1] != sha
+
+
+def test_r60_studio_isolates_lanes_and_shares_verified_renderer_settings():
+    import pytest
+    from dh116.env.lifecycle import scene_lanes
+    from dh116.env.routing import configure_routing_studio_renderer, ROUTING_STUDIO_LANE_SPACING_M
+
+    lanes = scene_lanes(2, (.8, 1.2, .1), min_spacing_m=ROUTING_STUDIO_LANE_SPACING_M)
+    shift = lanes[1][1][0]
+    assert shift > 4.
+    assert shift-.35-.0175 > 1.45
+    assert .75+2. < shift+.75-2.
+    assert 1.35+1.70 < shift+1.35-1.70
+
+    class Settings(dict):
+        def set(self, path, value):
+            self[path] = value
+
+    settings = Settings()
+    receipt = configure_routing_studio_renderer(settings)
+    assert receipt['settings']['/rtx/rendermode'] == 'RayTracedLighting'
+    assert receipt['settings']['/rtx/post/aa/op'] == 0
+    assert receipt['settings']['/rtx/post/motionblur/enabled'] is False
+    assert receipt['clip_m'] == [.08, 15.]
+
+    class IgnoredSettings(Settings):
+        def set(self, path, value):
+            if not path.endswith('/aa/op'):
+                super().set(path, value)
+
+    with pytest.raises(RuntimeError, match='readback'):
+        configure_routing_studio_renderer(IgnoredSettings())

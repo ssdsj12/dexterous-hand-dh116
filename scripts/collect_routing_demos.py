@@ -51,6 +51,15 @@ def main(argv=None):
     assemble.add_argument('--input', type=Path, action='append', required=True, metavar='CAPTURE',
                           help='Capture tree or episode sidecar. Repeat to combine native runs.')
 
+    replay = commands.add_parser('replay-stereo', help='Render archived native poses with the calibrated stereo rig.')
+    replay.add_argument('--output', type=Path, required=True)
+    replay.add_argument('--source', type=Path, required=True, help='Sealed native capture run')
+    replay.add_argument('--gpu', type=int, choices=(0, 2), required=True)
+    replay.add_argument('--frames', type=int, required=True)
+    replay.add_argument('--long-overhang-samples', type=int, default=0)
+    replay.add_argument('--studio', action='store_true')
+    replay.add_argument('--studio-precheck', action='store_true')
+
     verify = commands.add_parser('verify', help='Verify a dataset and its referenced compressed episodes.')
     verify.add_argument('manifest', type=Path)
     args = parser.parse_args(argv)
@@ -62,6 +71,14 @@ def main(argv=None):
         output = PATHS.output(args.output)
         if output.exists():
             raise FileExistsError(f'dataset output already exists: {output}')
+        if args.command == 'replay-stereo':
+            from dh116.env.routing_stereo_replay import capture_archived_stereo
+
+            return capture_archived_stereo(
+                PATHS.file(args.source / 'attempt.json').parent, output, gpu=args.gpu,
+                frames=args.frames, long_overhang_samples=args.long_overhang_samples,
+                studio=args.studio, precheck=args.studio_precheck,
+            )
         if args.command == 'collect':
             from dh116.rl.routing import run_routing_main
 

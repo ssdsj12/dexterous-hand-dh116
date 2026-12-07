@@ -149,6 +149,47 @@ def bore_sweep_sample_clear(nodes, predicted, bores, radius_m, *, penetration_li
     return possible
 
 
+def _bore_separation_clear(nodes, future, bore, radius_m, limit):
+    """Prove an entrance-half separating sweep without raising the collision cap."""
+    start = certify_bore_sweep(nodes,bore,wire_radius_m=radius_m,penetration_limit_m=limit)
+    if start['max_penetration_upper_bound_m'] > limit:
+        return False
+    bound = certify_bore_sweep(
+        future,bore,previous_nodes_world=nodes,wire_radius_m=radius_m,
+        penetration_limit_m=min(limit,start['sampled_max_penetration_m']),threshold_only=True,
+    )
+    if bound['max_penetration_upper_bound_m'] <= min(limit,start['sampled_max_penetration_m']):
+        return True
+    # On the entrance half the aperture widens upstream. For points
+    # interior to the throat radius, shrinking radius and withdrawing away
+    # from the midplane cannot decrease distance to the bushing.
+    profile = np.asarray(bore.profile_stations())
+    before_midplane = profile[profile[:,0] < 0.]
+    radii = np.r_[before_midplane[:,1],np.interp(0.,profile[:,0],profile[:,1])]
+    if np.any(np.diff(radii) > 1.e-12):
+        return False
+    current = (nodes-bore.center_m)@bore.frame
+    proposed = (future-bore.center_m)@bore.frame
+    displacement = proposed-current
+    er = proposed[:,[0,2]]
+    dr = displacement[:,[0,2]]
+    entrance = (current[:,1] <= 0.) & (displacement[:,1] <= 1.e-12)
+    in_throat = np.linalg.norm(current[:,[0,2]],axis=1) <= profile[:,1].min()
+    # The dot product at the end of the sweep bounds its time derivative
+    # earlier too; the four endpoint pairs bound every segment coordinate.
+    radial_derivative = np.maximum.reduce([np.sum(er[a]*dr[b],axis=1)
+        for a in (slice(None,-1),slice(1,None)) for b in (slice(None,-1),slice(1,None))])
+    monotone = (entrance[:-1]&entrance[1:]&in_throat[:-1]&in_throat[1:]
+                &(radial_derivative <= 1.e-15))
+    for idx in np.flatnonzero(~monotone):
+        segment = slice(idx,idx+2)
+        cert = certify_bore_sweep(future[segment],bore,previous_nodes_world=nodes[segment],
+                                 wire_radius_m=radius_m,penetration_limit_m=limit,threshold_only=True)
+        if cert['max_penetration_upper_bound_m'] > min(limit,start['sampled_max_penetration_m']):
+            return False
+    return bool(monotone.any())
+
+
 def predict_bore_motion_clear(
     nodes: np.ndarray,
     predicted: np.ndarray,
@@ -156,6 +197,7 @@ def predict_bore_motion_clear(
     radius_m: float,
     *,
     penetration_limit_m: float = 0.00015,
+    separating: bool = False,
 ) -> bool:
     """Check the first swept interval for each proposed ensemble member."""
     nodes = np.asarray(nodes, dtype=np.float64)
@@ -163,8 +205,12 @@ def predict_bore_motion_clear(
     if predicted.ndim == 2:
         predicted = predicted[None]
     if (predicted.ndim != 3 or not len(predicted) or predicted.shape[1:] != nodes.shape
-            or not np.isfinite(predicted).all()):
+            or not np.isfinite(predicted).all() or not np.isfinite(nodes).all()):
         return False
+    if separating:
+        limit = min(.00015, penetration_limit_m)
+        return all(_bore_separation_clear(nodes,future,bore,radius_m,limit)
+                   for bore in bores for future in predicted)
     if len(predicted) > 1:
         return all(certify_bore_ensemble_clear(nodes, predicted, bore, radius_m, penetration_limit_m) for bore in bores)
     return all(
@@ -256,6 +302,9 @@ class NativeRightWristGuard:
             exact = analytic_board_sdf if fixture.get('name') == 'pegboard' else None
             cache.append((np.asarray(pos), Rotation.from_quat(quat).as_matrix(), values, origin, high, spacing, exact))
         self.fixtures = tuple(cache)
+        self.fixture_names = tuple(mesh.get('name', str(i)) for i, mesh in enumerate(fixture_meshes))
+        self.link_names = tuple(mesh.get('name', str(i)) for i, mesh in enumerate(hand_meshes))
+        self.last_fixture_blocker = None
         self.bores = tuple(bores)
         self.wire_radius_m = float(wire_radius_m)
         self.table_top_m = float(table_top_m)
@@ -284,9 +333,10 @@ class NativeRightWristGuard:
         self, candidate, predicted, *, nominal, nodes, right_mesh_poses, q, pos, angles,
         q_low, q_high, anchor_pos, anchor_rot, mount_limit, wrist_rate, angular_limit, bore_axis,
         dt_s=1.0 / 60.0, spatial=False, _skip_shared_wire=False, bore_margin_m=0.0,
-        diagnose_margin=True, penetration_limit_m=None, allow_fixture_escape=False,
+        diagnose_margin=True, penetration_limit_m=None, allow_fixture_escape=False, bore_escape=False,
     ) -> str | None:
         """Check command bounds and conservative clearance before applying the residual."""
+        self.last_fixture_blocker = None
         action = np.asarray(candidate).reshape(24)
         delta = action - nominal
         if type(spatial) is not bool or not np.isfinite(action).all() or np.abs(action).max() > 1.0:
@@ -322,7 +372,7 @@ class NativeRightWristGuard:
         margin = self.radii + motion_budget + 1e-6
         if np.any(centers[:, 2] - self.table_top_m - margin < 0.0021):
             return 'native_table_sdf'
-        for fixture in self.fixtures:
+        for fixture_name, fixture in zip(self.fixture_names, self.fixtures, strict=True):
             broad = _fixture_clearance_bound(centers, fixture) - margin
             for link in np.flatnonzero(broad <= 0.0):
                 if self.link_covers:
@@ -336,6 +386,8 @@ class NativeRightWristGuard:
                         world, subradii, clearance, fixture, shift, deformation_budget,
                     )
                 ):
+                    self.last_fixture_blocker = dict(fixture=fixture_name, link=self.link_names[link],
+                                                     clearance_mm=float(1000.*clearance.min()))
                     return 'native_fixture_sdf'
         if not _skip_shared_wire:
             if predicted is None:
@@ -346,6 +398,10 @@ class NativeRightWristGuard:
             if not 0. <= limit <= .0015:
                 raise ValueError('invalid native sweep limit')
             limits = {'penetration_limit_m': limit} if limit != .00015 else {}
+            if bore_escape:
+                if float(action[RIGHT_TRANSLATION]@bore_axis) > 1.e-9:
+                    return 'native_bore_sweep'
+                limits['separating'] = True
             if not predict_bore_motion_clear(nodes, predicted, self.bores,
                                              self.wire_radius_m + (bore_margin_m if padded else 0.0),
                                               **limits):
@@ -373,6 +429,64 @@ class RoutingChoice:
     @property
     def applied(self) -> bool:
         return self.reason == 'applied'
+
+
+class Route1RimRecovery:
+    """A measured retract followed by a bounded radial search at the bore entrance."""
+
+    def __init__(self):
+        self.trim = np.zeros(3)
+        self.origin = None
+        self.probe = None
+        self.phase = None
+        self.attempts = 0
+        self.windows = 0
+        self.stall = 0
+        self.stall_origin = None
+
+    def step(self, wrist, axis, *, rejected, rim_n, supported):
+        wrist = np.asarray(wrist)
+        if not supported:
+            self.phase = self.stall_origin = None
+            self.stall = 0
+            return None
+        if self.phase is None:
+            required = rejected and rim_n >= .10
+            if not required:
+                self.stall = 0
+                return None
+            if self.stall == 0 or float((wrist-self.stall_origin)@axis) > .001:
+                self.stall_origin = wrist.copy()
+                self.stall = 0
+            self.stall += 1
+            if self.stall < 8 or self.attempts >= 5:
+                return None
+            up = np.array([0.,0.,1.])-axis[2]*axis
+            up /= max(np.linalg.norm(up), 1.e-9)
+            across = np.cross(axis,up)
+            self.probe = (.004*up, .007*up, .004*across, -.004*across, -.004*up)[self.attempts]
+            self.origin = wrist.copy()
+            self.phase = 'retract'
+            self.attempts += 1
+            self.windows = 0
+        self.windows += 1
+        retract_target = self.origin-.005*axis
+        if self.phase == 'retract' and float((wrist-retract_target)@axis) <= .00035:
+            self.phase = 'recenter'
+        target = retract_target if self.phase == 'retract' else retract_target+self.probe-self.trim
+        shift = target-wrist
+        shift -= max(0.,float(shift@axis))*axis
+        remaining = np.linalg.norm(shift)
+        if self.phase == 'recenter' and remaining <= .00035:
+            self.trim = self.probe.copy()
+            self.phase = self.stall_origin = None
+            self.stall = 0
+            return np.zeros(3)
+        if self.windows >= 40:
+            self.phase = self.stall_origin = None
+            self.stall = 0
+            return None
+        return shift*min(1.,.0008/max(remaining,1.e-9))
 
 
 @dataclass

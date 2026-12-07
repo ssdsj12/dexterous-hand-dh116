@@ -2546,6 +2546,7 @@ def test_r42_rgb_expert_cannot_use_the_physics_reference_as_control_input():
     lane = object.__new__(SingleLaneRoutingExpert)
     lane.done = False
     lane.rgb_control = True
+    lane.rgb_route1 = False
     lane.rgb_descend_s = None
     lane.stage = 'pickup_descend'
     lane.rgb_pickup_wrist_goal = None
@@ -2854,6 +2855,15 @@ def test_r47_send_preserves_material_registration_through_a_short_contact_gap():
         assert track.grasps=={'left':34,'right':74}
         np.testing.assert_allclose(np.linalg.norm(np.diff(result.nodes_m[74:],axis=0),axis=1),.0125,atol=1.e-8)
 
+    # Planned regrasp changes the material anchor even if a send frame never goes missing.
+    right = curve[72]
+    frame.update(anchor_epoch=1, right_station_m=.900, right_fk=right)
+    result = track.update(wire, tick=6, grasps={'left':left,'right':right}, send_frame=frame)
+    assert track.grasps['right'] == 72
+    np.testing.assert_allclose(result.nodes_m[-1],tip,atol=.019)
+    assert np.linalg.norm(np.diff(result.nodes_m[72:],axis=0),axis=1).sum() == pytest.approx(.100)
+
+
 
 def test_r47_send_free_tail_does_not_integrate_the_same_forecast_drift():
     import numpy as np
@@ -3113,3 +3123,789 @@ def test_r50_distal_endpoint_without_visible_arc_needs_stereo_and_wrist_comotion
         else:
             assert track.effective_overhang_m is None
             assert track.bore_calibrated_exposure_m is None
+
+
+def test_r51_right_guide_requires_fresh_optical_crossing_and_counts_only_measured_transfer():
+    from dataclasses import replace
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingGuideEvidence
+
+    evidence = RoutingGuideEvidence()
+    axis = np.array([0., 1., 0.])
+    center = np.zeros(3)
+    grip = -.042*axis
+    left = -.26*axis
+
+    def sample(depth):
+        tip = depth*axis
+        return replace(_belief_wire(np.linspace(grip, tip, 24), tip),
+                       tip_source='bilateral_supported_tip_landmark')
+
+    def update(tick, wire, *, guiding=False, bore_load=.05):
+        return evidence.update(wire, tick=tick, center=center, axis=axis, half_thickness=.002,
+                               radial_clearance=.003, bore_load=bore_load, left=left, right=grip, guiding=guiding)
+
+    isolated = replace(sample(.012), points_m=np.linspace(grip, -.007*axis, 12), segment_ids=np.zeros(12))
+    for tick in range(1, 5):
+        update(tick, isolated)
+    assert not evidence.crossing_ready
+    for tick in range(5, 8):
+        update(tick, sample(.012))
+    assert evidence.crossing_ready and 0. < evidence.exposure_m <= .010
+    for tick in range(8, 12):
+        update(tick, sample(.012), guiding=True)
+    assert evidence.transfer_m == 0.
+    for tick in range(12, 18):
+        update(tick, sample(.027), guiding=True)
+    assert .011 <= evidence.transfer_m <= .01501
+    assert evidence.exposure_m <= .025
+    for tick in range(18, 22):
+        update(tick, sample(.011), guiding=True)
+    assert evidence.rollback
+    update(22, sample(.027), guiding=True, bore_load=.31)
+    assert not evidence.crossing_ready
+
+
+def test_r51_calibrated_occluded_entry_allows_only_a_bounded_probe():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingGuideEvidence
+    from dh116.rl.routing import _RgbGuidePush
+
+    evidence = RoutingGuideEvidence()
+    guide = _RgbGuidePush(admission_reason='fixture_lookahead')
+    center = np.zeros(3)
+    axis = np.array([0., 1., 0.])
+    left = -.25*axis
+    right = -.043*axis
+    wire = _belief_wire(np.linspace(-.13*axis,-.05*axis,18), None)
+    for tick in range(1,4):
+        evidence.update(wire,tick=tick,center=center,axis=axis,half_thickness=.002,
+                        radial_clearance=.003,bore_load=.03,left=left,right=right,
+                        guiding=False,calibrated_stub=(right,axis,.046,.0025))
+        assert evidence.entry_ready == (tick == 3)
+        assert not evidence.crossing_ready
+        assert evidence.exposure_m is None
+    assert guide.step(left,axis,axis,.08,(.9,.9),left_supported=True,rim_load=.03,
+                      peg_intact=True,pad_axial=-.043,evidence=evidence)
+    assert guide.occluded_probe
+    assert guide.budget_m == .004
+    assert evidence.transfer_m == 0.
+
+
+def test_r51_virtual_guard_uses_current_and_projected_envelope_without_authorizing_motion():
+    from dh116.rl.routing import _rgb_guide_fixture_limit
+
+    assert _rgb_guide_fixture_limit([.00066,.00037,.00081])
+    assert not _rgb_guide_fixture_limit([.00120,.00097,.00072])
+    assert not _rgb_guide_fixture_limit([-.00002,.00014,.00030])
+    assert not _rgb_guide_fixture_limit([.0002,float('nan'),.00025])
+    assert not _rgb_guide_fixture_limit(None)
+
+
+def test_r52_guide_detects_debounced_fixture_limit_and_only_real_feed_stalls():
+    import numpy as np
+
+    from dh116.rl.routing import _RgbGuidePush
+
+    guide = _RgbGuidePush()
+    near = np.array([.0008, .0006, .0005])
+    far = np.array([.0033, .0031, .00255])
+    assert guide.observe_right_feed(near, -.044, .0004, None) is None
+    assert guide.observe_right_feed(far, -.0439, .0004, None) is None
+    assert guide.observe_right_feed(near, -.0438, .0004, None) == 'fixture_lookahead'
+    guide = _RgbGuidePush()
+    for i in range(12):
+        assert guide.observe_right_feed(far, -.044, 0., 'native_fixture_sdf') is None
+    for i in range(8):
+        assert guide.observe_right_feed(far, -.044+i*.00004, .0004, 'native_fixture_sdf') is None
+    assert guide.observe_right_feed(far, -.04368, .0004, 'native_fixture_sdf') == 'positive_feed_stall'
+    assert guide.observe_right_feed(far, -.045, -.0004, 'native_fixture_sdf') is None
+
+
+def test_r52_guide_probe_regrips_and_exits_without_reusing_blind_budget():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dh116.rl.routing import _RgbGuidePush
+
+    axis = np.array([0., 1., 0.])
+    wrist = -.2*axis
+    guide = _RgbGuidePush(admission_reason='fixture_lookahead')
+    evidence = SimpleNamespace(entry_ready=True, crossing_ready=False, rollback=False,
+                               entry_source='optical_stub', transfer_m=0., source=None)
+
+    def step(displacement, forces=(.9,.9)):
+        return guide.step(wrist+displacement*axis, axis, axis, .08, forces, left_supported=True,
+                          rim_load=.03, peg_intact=True, pad_axial=-.044, evidence=evidence)
+
+    assert step(0.) and guide.budget_m == .004
+    assert step(.0008) and step(.0008)
+    assert step(.004)
+    for _ in range(6):
+        assert step(.004)
+    assert guide.phase == 'regrip'
+    assert guide.abort_reason == 'occluded_probe_no_independent_material_motion'
+    assert not step(.004)
+    assert guide.phase is None and not guide.sliding
+    for _ in range(15):
+        assert not step(.004)
+
+
+def test_r52_guide_cannot_resume_forward_feed_after_unconfirmed_regrip():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dh116.rl.routing import _RgbGuidePush
+
+    axis = np.array([0., 1., 0.])
+    guide = _RgbGuidePush(phase='regrip', attempted=True, regrip_windows=35)
+    evidence = SimpleNamespace()
+    assert not guide.step(np.zeros(3), axis, axis, .08, (.55, .61), left_supported=True,
+                          rim_load=.04, peg_intact=True, pad_axial=-.044, evidence=evidence)
+    assert guide.phase is None
+    assert guide.recovery_required
+    assert guide.abort_reason == 'right_regrip_timeout'
+
+
+def test_r52_guide_short_occlusion_does_not_credit_exposure_or_survive_contradiction():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingGuideEvidence
+
+    evidence = RoutingGuideEvidence()
+    axis = np.array([0., 1., 0.])
+    right = -.043*axis
+    wire = _belief_wire(np.linspace(-.13*axis,-.05*axis,18), None)
+    options = dict(center=np.zeros(3), axis=axis, half_thickness=.002, radial_clearance=.003,
+                   bore_load=.02, left=-.25*axis, right=right, guiding=True,
+                   calibrated_stub=(right,axis,.046,.0025))
+    for tick in range(3):
+        evidence.update(wire, tick=tick, **options)
+    assert evidence.entry_ready
+    evidence.update(None, tick=8, **options)
+    assert evidence.entry_ready and evidence.exposure_m is None
+    evidence.update(None, tick=9, **options)
+    assert not evidence.entry_ready
+    for tick in range(10,13):
+        evidence.update(wire, tick=tick, **options)
+    assert evidence.entry_ready
+    evidence.update(None, tick=13, **dict(options,bore_load=.31))
+    assert not evidence.entry_ready
+
+
+def test_r53_shadow_admission_reports_full_overlap_without_advancing_primitives():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from dh116.rl.routing import _RgbGuidePush
+
+    axis = np.array([0., 1., 0.])
+    guide = _RgbGuidePush(admission_reason="fixture_lookahead")
+    evidence = SimpleNamespace(entry_ready=True, crossing_ready=False, rollback=False,
+                               entry_source="optical_stub", source=None)
+    gates = dict(left_supported=True, rim_load=.03, peg_intact=True, pad_axial=-.044, evidence=evidence)
+    assert guide.audit_candidate(axis, axis, .08, (.9, .9), **gates)
+    assert guide.candidate_ready and all(guide.candidate_gates.values())
+    assert not guide.attempted and guide.phase is None
+    assert np.count_nonzero(guide.increment) == 0
+    evidence.entry_ready = False
+    for _ in range(3):
+        guide.observe_right_feed(np.array([.00078,.00060,.00060]), -.044, 0., 'native_fixture_sdf')
+    assert not guide.audit_candidate(axis, axis, .08, (.9, .9), **gates)
+    assert guide.candidate_gates['wrist_blocked'] and not guide.candidate_gates['optical_entry']
+    evidence.entry_ready = True
+    gates["left_supported"] = False
+    assert not guide.audit_candidate(axis, axis, .08, (.9, .9), **gates)
+    assert not guide.candidate_gates["left_supported"]
+    assert not guide.step(-.2*axis, axis, axis, .08, (.9, .9), **gates)
+
+
+def test_route1_bore_approach_uses_independent_jaws_for_weak_and_overloaded_grip(monkeypatch):
+    import numpy as np
+
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    poses = np.array([[.72, -.06, .60, 1., 0., 0., 0.], [.72, .25, .69, 1., 0., 0., 0.]])
+    q = np.array([.45, .265, .838, .15, .15, .15])
+    lane = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='airborne', wire_length_m=1., wire_radius_m=.005,
+        anchor_poses_wxyz=poses, initial_q_active=np.broadcast_to(q, (2, 6)).copy(), origin_xyz=np.zeros(3),
+    )
+    lane.rgb_control = lane.rgb_route1 = True
+    lane.subgoal_idx = 1
+    lane.stage = 'thread_send'
+    lane.stage_enter_s = 1.
+    lane.ledger.set_initial_anchors(.425, .900)
+    lane.rgb_initial_air_pivot = np.zeros(3)
+    lane.right_pinch_close_rad = q.copy()
+    pads = {
+        side: {'base_pos': pose[:3], 'base_rot': np.eye(3), 'active_q_rad': q,
+               'pocket': pose[:3], 'pinch_mid': pose[:3],
+               'thumb': pose[:3] + [.010, 0., 0.], 'index': pose[:3] - [.010, 0., 0.]}
+        for side, pose in zip(('left', 'right'), poses)
+    }
+    contacts = {'fixture_loads_n': {}, 'left_total_n': .8, 'right_thumb_n': .58, 'right_index_n': .62}
+    wire = np.column_stack((np.full(81, .70), np.linspace(-.60, .40, 81), np.full(81, .60)))
+    monkeypatch.setattr(lane, '_bore_staging_pockets',
+                        lambda *args, **kwargs: (np.array([.65, .30, .57]), np.array([.7, -.06, .60])))
+
+    pads['right']['pinch_mid'] = poses[1,:3] + [0., .004, -.009]
+    lane.cmd_pos[1] += [0., -.040, .050]
+    loaded_contacts = dict(contacts, right_thumb_n=1.55, right_index_n=1.55)
+    start_pos, _, _ = lane.step(1.0, wire, pads, loaded_contacts,
+                                observed_nodes=wire, observed_bores=lane.bores_by_id)
+    np.testing.assert_allclose(start_pos[1], poses[1,:3], atol=1.e-10)
+    np.testing.assert_allclose(lane.rgb_send_contact_pivot, [0., .004, -.009], atol=1.e-10)
+
+    pos, _, target = lane.step(1.30, wire, pads, contacts, observed_nodes=wire, observed_bores=lane.bores_by_id)
+    assert lane.stage == 'thread_send'
+    assert pos[1, 2] < poses[1, 2]
+    measured_center = poses[1,:3] + lane.rgb_send_contact_pivot
+    commanded_center = pos[1]+lane.cmd_rot[1]@lane.rgb_send_contact_pivot
+    assert np.linalg.norm(commanded_center-measured_center) <= .0012*.58 + 1.e-10
+    np.testing.assert_allclose(target[1, 1:3]-q[1:3], [.00125,.00165])
+    previous = target[1].copy()
+    contacts['right_thumb_n'] = 1.88
+    contacts['right_index_n'] = 6.
+    _, _, target = lane.step(1.30+1./60., wire, pads, contacts,
+                             observed_nodes=wire, observed_bores=lane.bores_by_id)
+    assert target[1, 1] == pytest.approx(previous[1])
+    assert previous[2]-target[1, 2] == pytest.approx(.00132)
+
+    from dh116.rl.routing import _route1_air_regrasp_station
+
+    assert _route1_air_regrasp_station(1., .0125, .044, False) == pytest.approx(.925)
+    assert _route1_air_regrasp_station(1., .0125, .005, True) == pytest.approx(.9125)
+    lane.rgb_air_regrasp_pivot = np.array([.01, .02, .03])
+    lane.ledger.right_station_m = _route1_air_regrasp_station(1., .0125, .009, True)
+    lane.completed_pegs = ['peg_0']
+    lane._enter('thread_send', 1.4, pads)
+    lane.step(1.70, wire, pads, contacts, observed_nodes=wire, observed_bores=lane.bores_by_id,
+              observed_pegs=lane.pegs_by_id)
+    assert lane._registered_send_station() == pytest.approx(.900)
+    assert lane.send_approach_by_bore['bore_0']['free_tail_m'] == pytest.approx(.100)
+    assert lane.send_peg_lower_s is None  # The tabletop coplanar stage never ran.
+
+
+def test_route1_planned_air_regrasp_commits_tactile_station_before_send():
+    import numpy as np
+    from dh116.env.routing import preset_routing_boards
+    from dh116.rl.routing import SingleLaneRoutingExpert, plan_board_route
+
+    board = preset_routing_boards()['one_peg_one_bore']
+    wire = np.column_stack((np.full(81, .51), np.linspace(-.53, .47, 81), np.full(81, .56)))
+    poses = np.array([np.r_[wire[34], 1.,0.,0.,0.], np.r_[wire[72], 1.,0.,0.,0.]])
+    q = np.array([.45,.265,.838,.15,.15,.15])
+    lane = SingleLaneRoutingExpert(
+        0, board, plan_board_route(board), start_mode='airborne', wire_length_m=1., wire_radius_m=.005,
+        anchor_poses_wxyz=poses, initial_q_active=np.broadcast_to(q,(2,6)).copy(), origin_xyz=np.zeros(3),
+    )
+    lane.rgb_control = lane.rgb_route1 = True
+    lane.rest_material_s = np.linspace(0.,1.,81)
+    lane.rgb_ei_nm2, lane.ledger.left_station_m, lane.ledger.right_station_m = .009, .425, .925
+    lane.subgoal_idx = 1
+    lane.completed_pegs = ['peg_0']
+    lane.rgb_air_regrasp_plan = {'status':'active', 'tip_before_m':wire[-1].copy()}
+    pads = {
+        side: {'base_pos': pose[:3], 'base_rot': np.eye(3), 'active_q_rad':q,
+               'pocket': pose[:3], 'pinch_mid':pose[:3],
+               'thumb':pose[:3]+[.01,0.,0.], 'index':pose[:3]-[.01,0.,0.]}
+        for side,pose in zip(('left','right'),poses)
+    }
+    contacts = {'fixture_loads_n':{'peg_0':.11}, 'left_total_n':2.0,
+                'right_thumb_n':1.65, 'right_index_n':1.62}
+    lane._enter('regrasp_and_recover', 1., pads)
+    for tick in range(8):
+        now=3.2+tick/60.
+        lane.rgb_air_arc_evidence=(now,True)
+        lane.rgb_air_peg_observation=(now,True)
+        lane.step(now, wire, pads, contacts, observed_nodes=wire, observed_bores=lane.bores_by_id,
+                  observed_pegs=lane.pegs_by_id)
+    assert lane.stage == 'thread_send'
+    event=lane.ledger.handoff_events[-1]
+    assert event['kind'] == 'planned_air_upstream_regrasp'
+    assert event['pre_right_station_m'] == pytest.approx(.925)
+    assert event['post_right_station_m'] == pytest.approx(.900)
+    assert lane._registered_send_station() == pytest.approx(.900)
+    assert lane.rgb_air_regrasp_plan['anchor_epoch'] == 1
+    np.testing.assert_allclose(lane.rgb_air_regrasp_pivot, np.zeros(3))
+
+
+def test_r58_qualification_rejects_legacy_camera_for_candidate_c_weights():
+    from dh116.env.cameras import routing_wide_stereo_calibration
+    from dh116.rl.qualification import require_routing_stereo_calibration
+
+    calibration, profile = routing_wide_stereo_calibration()
+    assert require_routing_stereo_calibration(profile, calibration) == calibration.sha256
+    with pytest.raises(ValueError, match='calibration'):
+        require_routing_stereo_calibration(dict(profile, calibration_sha256='0'*64), calibration)
+
+
+
+def test_r58_replay_capture_balances_rare_manipulation_phases():
+    import numpy as np
+    from dh116.env.routing_stereo_replay import replay_ticks
+
+    stages = np.array(['pickup_descend']*120 + ['airborne_power_wrap']*120
+                      + ['route_peg']*80 + ['thread_send']*30 + ['thread_bypass']*14
+                      + ['thread_receive']*10)
+    selected = replay_ticks(stages, 24)
+    assert len(selected) == len(set(selected)) == 24
+    assert set(np.unique(stages[selected], return_counts=True)[1]) == {4}
+
+
+
+def test_r58_clear_view_peg_fuses_cylinder_axial_extent_and_optical_transverse_center():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingFixtureScan, RoutingPegEstimate, RoutingStereoEstimate
+
+    scan = RoutingFixtureScan(('bore_0',), fuse_peg_transverse=True)
+    dense = RoutingPegEstimate(np.array([[.26,.161,.572],[.57,.161,.572]]),
+                               np.array([1.,0.,0.]), True, confidence=.9,
+                               epipolar_error_px=0., stereo_support=.8)
+    optical = RoutingPegEstimate(np.array([[.30,.177,.579],[.57,.177,.579]]),
+                                  np.array([1.,0.,0.]), True, confidence=.98,
+                                  epipolar_error_px=.6, stereo_support=.65)
+    scan.dense_frames.extend([(dense,)]*6)
+    for _ in range(6):
+        scan.observe(RoutingStereoEstimate(None, (), 'canonical-rig', optical))
+    locked = scan.seal()
+    np.testing.assert_allclose(locked.peg.endpoints_m, [[.26,.177,.579],[.57,.177,.579]])
+    assert locked.dense_pegs == (locked.peg,)
+
+
+
+def test_r58_scan_recovers_an_unsupported_bore_from_one_bilateral_exposure():
+    from dataclasses import replace
+
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingBoreEstimate, RoutingFixtureScan
+
+    raw = RoutingBoreEstimate('bore_0', center_m=np.array([.51,.48,.575]),
+                              axis_xyz=np.array([0.,1.,0.]), valid=True, confidence=.95,
+                              reprojection_rms_px=.4, stereo_support=0.)
+    gained = replace(raw, stereo_support=.60)
+    assert RoutingFixtureScan.supports_bore(gained)
+    assert not RoutingFixtureScan.supports_bore(raw)
+    recovered, = RoutingFixtureScan.prefer_supported_bores((raw,), (gained,))
+    assert recovered is gained
+    kept, = RoutingFixtureScan.prefer_supported_bores((gained,), (replace(gained, stereo_support=.80),))
+    assert kept is gained
+    missing, = RoutingFixtureScan.prefer_supported_bores((raw,), (replace(gained, reprojection_rms_px=1.2),))
+    assert missing is raw
+
+
+
+def test_r58_short_peg_can_lock_from_repeatable_bilateral_endpoints_without_dense_consensus():
+    import numpy as np
+
+    from dh116.physics.routing_perception import RoutingFixtureScan, RoutingPegEstimate, RoutingStereoEstimate
+
+    scan = RoutingFixtureScan(('bore_0',), allow_short_optical_peg=True)
+    scan.dense_frames.extend([(), (), ()])
+    peg = RoutingPegEstimate(np.array([[.421,.175,.579],[.519,.175,.579]]),
+                              np.array([1.,0.,0.]), True,confidence=.97,
+                              epipolar_error_px=.4, stereo_support=.63)
+    for _ in range(10):
+        scan.observe(RoutingStereoEstimate(None, (), 'canonical-rig', peg))
+    lock = scan.seal()
+    assert lock.pegs_ready(1, require_dense=True)
+    assert not lock.pegs_ready(2, require_dense=True)
+    assert lock.peg.reason == 'locked_short_optical_peg_consensus'
+    assert lock.dense_pegs == ()
+
+
+def test_r59_independent_front_plane_survives_an_empty_peg_fit():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingFixtureScan
+
+    scan = RoutingFixtureScan(())
+    for x in (.421, .422, .420, .423, .419, .61):
+        scan.observe_front_plane(x)
+    locked = scan.seal()
+    assert locked.dense_pegs == ()
+    assert .425 <= locked.board_front_x_m <= .432
+
+
+def test_r60_front_plane_uses_the_full_visible_face_beneath_a_top_strip():
+    import numpy as np
+
+    from dh116.physics.routing_perception import fit_routing_fixture_cloud
+
+    rng = np.random.default_rng(60)
+    def cloud(x, y, z, count):
+        return rng.uniform((x[0], y[0], z[0]), (x[1], y[1], z[1]), (count, 3))
+
+    points = np.concatenate((
+        cloud((.2,.9),(-.5,.6),(.299,.301),1800),
+        cloud((.418,.422),(-.31,.61),(.42,.77),750),
+        cloud((.271,.277),(-.35,.67),(.79,.84),450),
+    ))
+    front = []
+    diagnostic = {}
+    fit_routing_fixture_cloud(points, max_pegs=1, max_peg_length_m=.14,
+                              bore_centers=[np.array([.49,.48,.575])],
+                              front_plane=front.append, visible_face=True, plane_diagnostic=diagnostic)
+    assert len(front) == 1 and abs(front[0]-.420) < .004
+    assert diagnostic['status'] == 'accepted'
+    assert diagnostic['height_m'] > .23
+
+
+def test_r60_ribbon_preserves_transverse_evidence_under_a_depth_spike():
+    import numpy as np
+
+    from dh116.physics.routing_perception import solve_routing_wire_banded
+
+    prior = np.column_stack((np.zeros(21), np.arange(21)*.01, np.ones(21)))
+    vision = prior.copy()
+    vision[8:13, 0] += .008
+    vision[8:13, 2] += .040
+    rays = np.tile([0., 0., 1.], (21, 1))
+    anchor = {0: prior[0], 5: prior[5]}
+    position, _ = solve_routing_wire_banded(
+        prior, vision, np.ones(21), rays, anchor, .01,
+        axial_precision=np.full(21,.025),
+    )
+    assert np.allclose(position[[0,5]], prior[[0,5]])
+    assert position[10,0] > .004
+    assert abs(position[10,2]-1.) < .010
+
+
+def test_r60_ribbon_recaptures_coherent_depth_and_clears_on_unstable_grasp():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1., 81, np.array([-.2, 0., 0.]))
+    reference = np.array([.10, 0., 0.])
+    tip = np.array([.07, .002, 0.])
+    grip = np.zeros(3)
+    ray = tip - tracker.camera_origin
+    ray /= np.linalg.norm(ray)
+    for tick in (1, 2):
+        adjusted, mode = tracker._ribbon_tip(tip, reference, grip, .10, tick=tick)
+        assert mode == 'axial_outlier_downweighted'
+        assert np.linalg.norm(np.cross(adjusted - tip, ray)) < 1.e-10
+        assert abs((adjusted - reference) @ ray) < .004
+    adjusted, mode = tracker._ribbon_tip(tip, reference, grip, .10, tick=3)
+    assert mode == 'coherent_depth_reacquired'
+    assert np.array_equal(adjusted, tip)
+    tracker.update(None, tick=4, grasps={'left':grip, 'right':grip}, anchor_stable=False)
+    assert not tracker.ribbon_depth_innovations
+
+
+
+def test_r61_optical_peg_is_authoritative_despite_incompatible_dense_cylinder():
+    import numpy as np
+    from dataclasses import replace
+    from dh116.physics.routing_perception import RoutingFixtureScan, RoutingPegEstimate, RoutingStereoEstimate
+
+    axis = np.array([1., 0., 0.])
+    ends = np.array([[.42, .175, .578], [.52, .175, .578]])
+    optical = RoutingPegEstimate(ends, axis, True, reason='observed_markerless_v9',
+                                 confidence=.98, epipolar_error_px=.65, stereo_support=.82)
+    dense = replace(optical, endpoints_m=ends + [-.001, .02677, 0.], reason='dense_stereo_cylinder')
+    scan = RoutingFixtureScan(('bore_0',), fuse_peg_transverse=True)
+    scan.dense_frames.extend([(dense,)] * 6)
+    for _ in range(17):
+        scan.observe(RoutingStereoEstimate(None, (), 'r61', optical))
+    lock = scan.seal()
+    assert lock.peg.temporal_samples == 17
+    np.testing.assert_allclose(lock.peg.center_m, optical.center_m)
+    assert lock.pegs_ready(1, require_dense=True)
+    assert lock.pegs_for_control(1)[0] is lock.peg
+    np.testing.assert_allclose(lock.dense_pegs[0].center_m, dense.center_m)
+
+
+def test_r61_bore_lock_preserves_consensus_without_bilateral_rim_evidence():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingBoreEstimate, RoutingFixtureScan, RoutingStereoEstimate
+
+    center = np.array([.496, .48, .575])
+    bore = RoutingBoreEstimate('bore_0', center_m=center, axis_xyz=np.array([0., 1., 0.]),
+                              valid=True, confidence=.99, reprojection_rms_px=.24, stereo_support=.82)
+    scan = RoutingFixtureScan(('bore_0',))
+    empty = np.empty((0, 3))
+    for _ in range(6):
+        scan.observe(RoutingStereoEstimate(None, (bore,), 'r61'))
+        scan.observe_cloud(empty)
+    # One matching arc is not a multi-frame replacement for optical consensus.
+    scan.observe_bore_rim(bore, center + [-.009, 0., -.005])
+    np.testing.assert_allclose(scan.seal().bores[0].center_m, center)
+    confirmed = RoutingFixtureScan(('bore_0',))
+    refined = center + [.002, 0., -.001]
+    for _ in range(6):
+        confirmed.observe(RoutingStereoEstimate(None, (bore,), 'r61'))
+        confirmed.observe_bore_rim(bore, refined)
+    np.testing.assert_allclose(confirmed.seal().bores[0].center_m, refined)
+
+
+def test_r62_bore_matcher_accepts_an_asymmetric_fixture_without_shape_metadata():
+    import cv2
+    import numpy as np
+    from dh116.env.cameras import routing_wide_stereo_calibration
+    from dh116.physics.routing_perception import _RectifiedPair, refine_routing_bore_rim
+
+    calibration, _ = routing_wide_stereo_calibration()
+    pair = _RectifiedPair(calibration)
+    center = np.array([.515, .48, .575])
+    pixels = pair.project(center[None])[:, 0] - .5
+    y, x = np.mgrid[:30, :32]
+    mask = (((x > 3) & (x < 13) & (y > 5) & (y < 24))
+            | ((x > 12) & (y > 11) & (y < 19) & (x < 27)))
+    template = cv2.GaussianBlur((.08 + .48 * mask + .12 * mask * np.sin(.7*x+y)).astype(np.float32),
+                                (5, 5), .8)
+    images = [cv2.warpAffine(template, np.array([[1., 0., u-16], [0., 1., v-15]]), (1280, 720))
+              for u, v in pixels]
+    ray = center - pair.poses[0][:3, 3]
+    biased = center - .006 * ray / np.linalg.norm(ray)
+    refined = refine_routing_bore_rim(pair, images, biased)
+    assert refined is not None
+    assert np.linalg.norm(refined - center) < .003
+    assert refine_routing_bore_rim(pair, (images[0], np.zeros_like(images[1])), biased) is None
+
+
+def test_r62_clamped_span_ei_and_free_suspension_force_rejection():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingEIProbe
+    from dh116.rl.cosserat_fgn import estimate_suspended_ei
+
+    length, force = .43, .54
+    for ei in (.009, .003):
+        t = np.linspace(0., 1., 81)
+        sag = force * length**4 / (384. * ei)
+        nodes = np.column_stack((np.full_like(t, .48), length*t, .57 - sag*16.*(t*(1.-t))**2))
+        locked = estimate_suspended_ei(np.full(12, length), np.full(12, sag),
+                                      np.full(12, force*length), support='bimanual')
+        np.testing.assert_allclose(locked, ei, rtol=.01)
+        eye = np.array([1.4, -.05, 1.35])
+        probe = RoutingEIProbe(.30, .0125, wire_length_m=1., nominal_weight_n=force, camera_origin=eye,
+                               settle_windows=40)
+        noisy_depth = eye+(nodes-eye)*(1.0+.020*np.sin(12.*t[:, None]))
+        wire = _belief_wire(noisy_depth,noisy_depth[-1])
+        assert probe._bimanual_sample(wire, (nodes[0],nodes[-1]), (.2, 1.2), 0) is None
+        assert probe.reason == 'suspension_gravity_imbalance'
+        for tick in range(1, 40):
+            result = probe.observe(None, 71, None, tick=tick, left_index=36,
+                                   vertical_loads_n=(force/2., force/2.),
+                                   optical_wire=wire, anchors_m=(nodes[0], nodes[-1]))
+            assert result is None
+        for tick in range(40, 59):
+            result = probe.observe(None, 71, None, tick=tick, left_index=36,
+                                   vertical_loads_n=(force/2., force/2.),
+                                   optical_wire=wire, anchors_m=(nodes[0], nodes[-1]))
+        np.testing.assert_allclose(result, ei, rtol=.02)
+
+
+def test_r62_table_intersection_and_epipolar_fisher_limit_cases():
+    import numpy as np
+    from dh116.physics.routing_perception import project_routing_table_rays, routing_epipolar_information
+
+    eye = np.array([0., 0., 1.])
+    points = np.array([[.4, .2, .2], [.6, .2, .2]])
+    np.testing.assert_allclose(project_routing_table_rays(points, eye, .3), eye + .875*(points-eye))
+    tangent = np.array([[1., 0.], [1., 1.], [0., 1.]])
+    np.testing.assert_allclose(routing_epipolar_information(tangent), [0., .5, 1.])
+
+
+def test_r63_airborne_scan_rejects_opposite_endpoint_and_uses_visible_distal_arc():
+    import numpy as np
+    from dh116.physics.routing_perception import routing_airborne_scan_tip
+
+    points = np.column_stack((np.full(33, .5), np.linspace(-.40, .44, 33), np.full(33, .60)))
+    right = np.array([.5, .35, .60])
+    observed = _belief_wire(points, points[0])
+    ordered = routing_airborne_scan_tip(observed, right, [0., 1., 0.])
+    assert ordered.tip_valid and ordered.tip_source == 'stereo_distal_endpoint'
+    np.testing.assert_allclose(ordered.tip_m, points[-1])
+
+
+def test_r63_bore_refines_foreground_when_center_is_unmatchable():
+    import cv2
+    import numpy as np
+    from dh116.env.cameras import routing_wide_stereo_calibration
+    from dh116.physics.routing_perception import _RectifiedPair, refine_routing_bore_rim
+
+    pair = _RectifiedPair(routing_wide_stereo_calibration()[0])
+    center = np.array([.515, .48, .575])
+    pixels = pair.project(center[None])[:, 0] - .5
+    z, x = np.mgrid[-17:18, -17:18]
+    texture = 0.5 + 0.19*np.cos(.65*x + .36*z) + 0.17*np.sin(.85*z - .41*x)
+    opening = (abs(x) < 4) & (abs(z) < 5)
+    appearances = [cv2.GaussianBlur(np.where(opening, fill, texture).astype('float32'), (3, 3), .55)
+                   for fill in (.04, .09)]
+    images = [cv2.warpAffine(img, np.array([[1., 0., u-17], [0., 1., v-17]]), (1280, 720))
+              for img, (u, v) in zip(appearances, pixels)]
+    ray = center - pair.poses[0][:3, 3]
+    biased_center = center + .005*ray/np.linalg.norm(ray)
+    refined = refine_routing_bore_rim(pair, images, biased_center)
+    assert refined is not None
+    assert np.linalg.norm(refined - center) < .002
+
+
+def test_r64_hermite_gravity_fit_removes_nonzero_grasp_end_slopes():
+    import numpy as np
+    from dh116.physics.routing_perception import _fit_routing_gravity_sag
+
+    t = np.linspace(.15, .85, 31)
+    shape = 16.*(t*(1.-t))**2
+    left, right = -.10, .06
+    arch = .43*(left*t*(1.-t)**2-right*t**2*(1.-t))
+    for sag in (.0048, .0144):
+        inferred, residual = _fit_routing_gravity_sag(t, arch+sag*shape, .43, (left,right))
+        np.testing.assert_allclose(inferred, sag, rtol=1.e-8)
+        assert residual < 1.e-9
+
+
+def test_r64_closer_handoff_band_requires_a_grasp_connected_lifted_arc():
+    import numpy as np
+    from dh116.physics.routing_perception import routing_lifted_arc_support
+
+    grasp = np.array([.58,.14,.40])
+    y = np.array([.01,.015,.020,.025,.030,.04,.08,.12,.14])
+    ribbon = np.column_stack((np.full_like(y,.58), y, .35 + .05*(y-.01)/.13))
+    ids = np.zeros(len(y), dtype=int)
+    assert not routing_lifted_arc_support(ribbon, ids, grasp, -.02, .35).any()
+    assert routing_lifted_arc_support(ribbon, ids, grasp, .01, .35).sum() >= 4
+    ids[-2:] = 1
+    assert not routing_lifted_arc_support(ribbon, ids, grasp, .01, .35).any()
+
+
+def test_r64_settling_uses_robust_drift_instead_of_single_frame_peak_to_peak():
+    from dh116.physics.routing_perception import _routing_midspan_is_settled
+
+    noisy_hold = [.006, .0061, .0060, .0062, .0092, .0060, .0059, .0061, .0062, .0061]
+    assert _routing_midspan_is_settled(noisy_hold)
+    assert not _routing_midspan_is_settled([.005+.00024*i for i in range(10)])
+
+
+def test_r65_joint_fk_hermite_fit_uses_interior_arc_without_endpoint_derivatives():
+    import numpy as np
+    from dh116.physics.routing_perception import _fit_routing_fk_suspension, _routing_wrist_arch
+
+    t = np.linspace(.17, .83, 27)
+    length = .43
+    slopes = np.array([-.050, .050])
+    for sag in (.005, .015):
+        height = _routing_wrist_arch(t, length, slopes) + sag*16*(t*(1-t))**2
+        height[[0, 1, -2, -1]] += [-.004,.004,.004,-.004]
+        fit, residual, fitted = _fit_routing_fk_suspension(t,height,length,slopes)
+        assert abs(fit-sag) < .0008
+        assert residual < .0007
+        np.testing.assert_allclose(fitted, slopes, atol=.012)
+
+
+def test_r65_sparse_lifted_arc_registration_requires_visible_bracketing():
+    import numpy as np
+    from dh116.physics.routing_perception import routing_lifted_arc_support
+
+    ribbon = np.array([[.59,-.008,.353],[.59,.003,.361],[.59,.014,.367],
+                       [.59,.024,.373],[.59,.096,.395]])
+    ids = np.ones(len(ribbon),dtype=int)
+    grip = np.array([.59,.130,.400])
+    assert not routing_lifted_arc_support(ribbon,ids,grip,0.,.350).any()
+    result = routing_lifted_arc_support(ribbon,ids,grip,0.,.350,half_band_m=.026,bracket=True)
+    np.testing.assert_array_equal(result,[True,True,True,True,False])
+    assert not routing_lifted_arc_support(ribbon,ids,grip,-.012,.350,half_band_m=.026,bracket=True).any()
+
+
+def test_r68_distal_stub_droops_and_admits_nearby_fresh_optical_tip_height():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1.,81,[1.45,.05,1.35])
+    grip = np.array([.52,.09,.55])
+    direction = np.array([0.,1.,0.])
+    weights = dict(ei_nm2=.009, weight_per_m=.539)
+    predicted, accepted = tracker._send_distal_geometry(grip,direction,72,None,**weights)
+    assert not accepted
+    np.testing.assert_allclose(predicted[0],grip)
+    np.testing.assert_allclose(grip[2]-predicted[-1,2], .539*.100**4/(8*.009), atol=1.e-6)
+    optical = grip + [0.,.099,-.005]
+    observed, accepted = tracker._send_distal_geometry(grip,direction,72,optical,**weights)
+    assert accepted
+    assert abs(observed[-1,2]-optical[2]) < .001
+    _, accepted = tracker._send_distal_geometry(grip,direction,72,grip+[0.,.030,.036],**weights)
+    assert not accepted
+
+
+def test_r69_causal_continuation_caps_unverified_material_station():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1.,81,[1.45,.05,1.35])
+    center = np.zeros(3)
+    axis = np.array([0.,1.,0.])
+    old = np.array([.001,-.050,0.])+np.arange(14)[:,None]*.0125*axis
+    continuation = tracker._accept_bore_distal(old,center,axis,.007,None,verified_overhang_m=.1034)
+    assert continuation is not None
+    np.testing.assert_allclose(continuation[0],old[0])
+    np.testing.assert_allclose(tracker.bore_continuation_exposure_m,.0464,atol=1.e-9)
+    assert tracker.bore_continuation_lower_m <= tracker.bore_continuation_exposure_m
+    assert tracker.bore_continuation_lower_m >= .026
+
+
+def test_r69_capping_exit_exposure_preserves_the_registered_material_association():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1.,81,[1.45,.05,1.35])
+    frame = dict(left_station_m=.425,right_station_m=.837,right_fk=np.zeros(3),
+                 exit_axis=np.array([0.,1.,0.]),right_rotation=np.eye(3),
+                 verified_overhang_m=.1034,anchor_epoch=3)
+    tracker._send_constraint(frame,{'right':np.zeros(3)},31)
+    assert tracker.send_indices['right'] == 67
+
+
+def test_r71_bilateral_pixel_fit_corrects_a_downward_cantilever_and_rejects_one_eye():
+    import numpy as np
+    from dh116.physics.routing_cantilever import cantilever_curve, fit_bilateral_cantilever
+
+    grip = np.array([0.,0.,1.])
+    horizontal = np.array([0.,1.,0.])
+    k = np.array([[420.,0.,150.],[0.,420.,140.],[0.,0.,1.]])
+    projection = np.stack((np.c_[k,np.zeros(3)],np.c_[k,[-67.2,0.,0.]]))
+    expected = np.array([.10,.97,-.20]); expected /= np.linalg.norm(expected)
+    values = cantilever_curve(grip,expected,.10,np.linspace(.15,1.,50),.009,.54)
+    probabilities = np.zeros((2,300,320),np.uint8)
+    tips = np.zeros_like(probabilities)
+    yy,xx = np.ogrid[:300,:320]
+    for eye,p in enumerate(projection):
+        pixels = values@p[:,:3].T+p[:,3]
+        uv = pixels[:,:2]/pixels[:,2:]
+        for x,y in np.rint(uv).astype(int):
+            probabilities[eye,y-1:y+2,x-1:x+2] = 255
+        x,y = uv[-1]
+        tips[eye] = (255.*np.exp(-.5*((xx-x)**2+(yy-y)**2))).astype(np.uint8)
+    curve,angles,accepted = fit_bilateral_cantilever(
+        grip,horizontal,.10,.009,.54,projection,probabilities,count=8,tip_maps=tips)
+    assert accepted
+    assert np.linalg.norm(curve[-1]-values[-1]) < .004
+    no_right = probabilities.copy(); no_right[1] = 0
+    degraded,_,accepted = fit_bilateral_cantilever(
+        grip,horizontal,.10,.009,.54,projection,no_right,count=8)
+    assert not accepted
+    np.testing.assert_allclose(degraded,cantilever_curve(grip,horizontal,.10,np.linspace(0,1,9),.009,.54))
+
+
+def test_r71_upstream_tangent_and_rigid_tip_transport_preserve_the_short_stub():
+    import numpy as np
+    from scipy.spatial.transform import Rotation
+    from dh116.physics.routing_cantilever import cantilever_tangent, transport_cantilever
+
+    grip = np.array([.55,.35,.57])
+    upstream = grip - np.arange(1,6)[:,None]*[0.,.011,-.003]
+    tangent = cantilever_tangent(upstream[::-1],grip,[0.,1.,0.])
+    assert tangent[2] < -.18
+    previous = np.array([grip, grip+[0.,.08,-.02]])
+    rot = Rotation.from_euler('z',15,degrees=True).as_matrix()
+    moved = transport_cantilever(previous,grip,np.eye(3),grip+[.01,0.,0.],rot)
+    np.testing.assert_allclose(moved[0],grip+[.01,0.,0.])
+    np.testing.assert_allclose(moved[1]-moved[0],rot@(previous[1]-grip))

@@ -159,12 +159,12 @@ import weakref as simul_owner_clean__weakref
 import sys as stat_cache_relea__sys
 BOUNDARY_VERSION = 'dh116-pinch-import-boundary-v3'
 
-def scene_lanes(count, table_size):
+def scene_lanes(count, table_size, *, min_spacing_m=0.):
     size = np.asarray(table_size, dtype=float)
     if count not in (2, 32, 64, 128, 512, 1024, 2048, 4096) or size.shape != (3,) or (not np.isfinite(size).all()) or (size <= 0).any():
         raise ValueError('2, 32, 64, 128, 512, 1024, 2048 or 4096 lanes and a positive original table size required')
     columns = nativ_sessi__math.ceil(nativ_sessi__math.sqrt(count))
-    spacing = float(max(size[:2]) + 1.0)
+    spacing = max(float(max(size[:2]) + 1.0), float(min_spacing_m))
     width = max(3, len(str(count - 1)))
     return [(f'/World/DH116BatchAudit/lane_{i:0{width}d}', (spacing * (i % columns), spacing * (i // columns), 0.0)) for i in range(count)]
 
@@ -273,7 +273,7 @@ import types as stat_cache_relea__types
 import sys as nativ_owner__sys
 
 def run_native_session(project, archive, gpu, num_envs, output, *, max_sdk_step, author_and_exercise,
-                       owned_names, runtime_source_audit=True, enable_cameras=False):
+                       owned_names, runtime_source_audit=True, enable_cameras=False, min_lane_spacing_m=0.):
     _nativ_sessi_import__assert_clean_import_boundary = assert_clean_import_boundary
     _nativ_sessi_import__assert_clean_import_boundary()
     from isaaclab.app import AppLauncher
@@ -284,7 +284,8 @@ def run_native_session(project, archive, gpu, num_envs, output, *, max_sdk_step,
         # Its default selector maps the single visible CUDA UUID to Vulkan.
         experience = '' if enable_cameras else archive.experience
         app = AppLauncher(headless=True, device='cuda:0', enable_cameras=enable_cameras,
-                          fast_shutdown=False, experience=experience).app
+                          fast_shutdown=False, experience=experience,
+                          rendering_mode='performance' if min_lane_spacing_m > 0. else 'balanced').app
     finally:
         nativ_sessi__sys.argv = argv
     entered = False
@@ -326,7 +327,7 @@ def run_native_session(project, archive, gpu, num_envs, output, *, max_sdk_step,
             if source_audit is not None:
                 source_audit.check_startup()
             prepared = prepared_scene(archive.scene_inputs)
-            lanes = scene_lanes(num_envs, prepared['table']['size_m'])
+            lanes = scene_lanes(num_envs, prepared['table']['size_m'], min_spacing_m=min_lane_spacing_m)
             result = author_and_exercise(sim, owners, trace, project, prepared, archive, lanes, output, gpu, max_sdk_step)
             result['style'] = archive.style
             completed_step = result['sdk_step']

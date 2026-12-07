@@ -16,6 +16,9 @@ import numpy as np
 
 WIDTH, HEIGHT, FOCAL, BASELINE = 128, 96, 68.63159744158, .08
 STAGES = ('orange', 'black_on_dark', 'unseen_background', 'compact_markerless')
+_STUDIO_VALIDATION_PHASE = {'pickup_raise_for_power': 1, 'airborne_power_wrap': 1,
+                            'dual_handoff_lift': 1, 'thread_bypass': 2, 'thread_receive': 2,
+                            'thread_pull': 2}
 SEQ = 12
 
 
@@ -454,6 +457,34 @@ def _native_sources(args):
 
 
 
+def _verify_pose_replay_source(attempt, receipt, rows):
+    """Bind a fresh stereo render to original simulated poses without granting a live-run receipt."""
+    from dh116.env.routing_stereo_replay import REPLAY_BACKEND, REPLAY_SCHEMA
+
+    if receipt.get('schema') != REPLAY_SCHEMA or receipt.get('backend') != REPLAY_BACKEND:
+        raise ValueError('unsupported native pose replay schema')
+    if attempt.get('controller_executed') is not False or attempt.get('seed') != receipt.get('seed'):
+        raise ValueError('native pose replay must identify its archived seed and control scope')
+    for key in ('source_attempt', 'source_manifest', 'source_native_result', 'trajectory'):
+        path = Path(attempt[key])
+        if not path.is_file() or sha(path) != attempt[f'{key}_sha256']:
+            raise ValueError(f'native pose replay source digest mismatch: {key}')
+    original = json.loads(Path(attempt['source_manifest']).read_text())
+    archive = json.loads(Path(attempt['source_native_result']).read_text())
+    if archive.get('acquisition', {}).get('trajectory_lane0_sha256') != attempt['trajectory_sha256']:
+        raise ValueError('native pose replay did not use the sealed trajectory')
+    if (original.get('source_attempt_sha256') != attempt['source_attempt_sha256']
+            or original.get('seed') != receipt['seed']
+            or original.get('profile') != receipt['profile']
+            or original.get('split') != receipt['split']):
+        raise ValueError('native pose replay must preserve the archived seed, appearance, and split')
+    for row in rows:
+        if (row.get('physical_trajectory_sha256') != attempt['trajectory_sha256']
+                or row.get('calibration_sha256') != receipt['calibration_sha256']
+                or (receipt['split'] != 'train' and row.get('sample_kind') != 'unaltered_native_pose_replay')):
+            raise ValueError('native pose replay frame has foreign provenance or holdout augmentation')
+
+
 def _capture_completion(run_dir, attempt_file, manifest_file):
     """Admit sealed image data, with native qualification kept independent of capture validity."""
     exit_file = run_dir / 'process_exit.json'
@@ -514,6 +545,15 @@ def _verify_native_camera(receipt, size, baseline_m):
         raise ValueError('native rectified camera baseline is different from the requested baseline')
     if receipt.get('calibration_sha256') != calibration.sha256:
         raise ValueError('native calibration digest mismatch')
+    rig_profile = receipt.get('rig_profile') or {}
+    if rig_profile.get('profile') == 'routing_hd_wide_candidate_c_v2':
+        from dh116.env.cameras import routing_wide_stereo_calibration
+        from dh116.rl.qualification import require_routing_stereo_calibration
+
+        _, expected = routing_wide_stereo_calibration()
+        require_routing_stereo_calibration(expected, calibration)
+        if rig_profile != expected:
+            raise ValueError('native Candidate C rig profile metadata mismatch')
     return calibration.sha256
 
 
@@ -547,6 +587,7 @@ def import_native(args):
     scene_splits, scene_ids, capture_seeds, appearance_ids = {}, {}, {}, {}
     frames_seen = set()
     calibration_digests = set()
+    studio_digests = set()
     expected_baseline = getattr(args, 'stereo_baseline_m', None)
     reuse_fitted = getattr(args, 'reuse_fitted_from', None)
     w, h = args.native_size
@@ -566,15 +607,23 @@ def import_native(args):
         run_dir = data.parent.parent if data.parent.name == 'native' else run
         attempt_file = run_dir / 'attempt.json'
         capture_split = {'train': 'train', 'validation': 'val'}.get(split, 'test')
-        if (receipt.get('schema') != 'dh116-native-routing-stereo-v1'
-                or receipt.get('backend') != 'native_tiled_reader'
+        replay = receipt.get('schema') == 'dh116-isaac-routing-stereo-replay-v1'
+        native = (receipt.get('schema') == 'dh116-native-routing-stereo-v1'
+                  and receipt.get('backend') == 'native_tiled_reader')
+        if (not (replay or native)
                 or receipt.get('split') != capture_split
                 or not rows or receipt.get('frames') != len(rows)
                 or receipt.get('frames_sha256') != journal_digest
                 or not attempt_file.is_file() or receipt.get('source_attempt_sha256') != sha(attempt_file)):
             raise ValueError(f'unverified native capture metadata: {data}')
+        if replay:
+            _verify_pose_replay_source(json.loads(attempt_file.read_text()), receipt, rows)
         if expected_baseline is not None:
             calibration_digests.add(_verify_native_camera(receipt, (w, h), expected_baseline))
+        studio = receipt.get('studio_sha256')
+        if studio is not None and (len(studio) != 64 or any(c not in '0123456789abcdef' for c in studio)):
+            raise ValueError(f'invalid studio profile binding: {data}')
+        studio_digests.add(studio)
         seed = receipt['seed']
         profile = receipt.get('profile')
         if profile not in STAGES:
@@ -599,6 +648,10 @@ def import_native(args):
         receipts[split].append(dict(path=str(run_dir), manifest_sha256=sha(receipt_file),
                                     journal_sha256=journal_digest, metadata=receipt, **completion))
         for index, row in enumerate(rows):
+            if replay and row.get('sample_kind') == 'long_overhang_pose_replay' and row['stage'] != 'thread_send':
+                # Earlier preview captures translated the right wrist during
+                # receive. Keep only long-overhang send geometry for training.
+                continue
             scene = _native_trajectory_key(row, receipt, run_dir)
             if scene_splits.setdefault(scene, split) != split:
                 raise ValueError(f'physical trajectory is shared across splits: {scene}')
@@ -623,6 +676,9 @@ def import_native(args):
         jobs = {split: jobs[split] for split in ('train', 'validation')}
     if any(not values for values in jobs.values()):
         raise ValueError(f'native corpus misses required splits: {[split for split, values in jobs.items() if not values]}')
+    if len(studio_digests) > 1:
+        raise ValueError('native training requires one sealed photometric domain')
+    studio_corpus = None not in studio_digests
     base.mkdir(parents=True, exist_ok=True)
     manifest = dict(schema=NATIVE_SCHEMA, simulator='Isaac Sim RTX native stereo RGB',
                     array_pixel_coordinates='zero-based raster indices, continuous camera pixels minus 0.5',
@@ -631,6 +687,8 @@ def import_native(args):
                     tests=list(STAGES), appearance_profiles=list(STAGES), splits={})
     if expected_baseline is not None:
         manifest.update(stereo_baseline_m=expected_baseline, source_calibration_sha256=sorted(calibration_digests))
+    if studio_corpus:
+        manifest['source_studio_sha256'] = sorted(studio_digests)
     with ProcessPoolExecutor(max_workers=args.workers, initializer=lambda: cv2.setNumThreads(1)) as pool:
         for split, work in jobs.items():
             work.sort(key=lambda job: (job[1], job[2].get('window', job[2].get('frame', 0))))
@@ -650,6 +708,8 @@ def import_native(args):
             arrays = {}
             for i, row in enumerate(pool.map(_native_sample, work, chunksize=4)):
                 row['appearance_id'] = np.int8(appearance_ids[int(row['scene_id'])])
+                if studio_corpus:
+                    row['studio_phase'] = np.int8(_STUDIO_VALIDATION_PHASE.get(work[i][2].get('stage'), 0))
                 for name, value in row.items():
                     if name not in arrays:
                         arrays[name] = open_memmap(folder / f'{name}.npy', mode='w+', dtype=value.dtype,
@@ -1053,10 +1113,18 @@ def _v6_validation_profiles(output, original, extension):
     return profiles, descriptor
 
 
-def _hd_validation_profiles(output, original):
+def _hd_validation_profiles(output, original, *, studio=False):
     profiles = {name: [(original, np.flatnonzero(original['appearance_id'] == index))]
                 for index, name in enumerate(STAGES)}
     counts = {name: len(groups[0][1]) for name, groups in profiles.items()}
+    if studio:
+        phase = original['studio_phase']
+        for name, groups in tuple(profiles.items()):
+            ids = groups[0][1]
+            for code, label in ((1, 'wrap_arc'), (2, 'post_bore_tip')):
+                pool = ids[phase[ids] == code]
+                if len(pool):
+                    profiles[f'{name}/{label}'] = [(original, pool)]
     if not all(counts.values()):
         raise ValueError('V8 validation requires all four native appearance profiles')
     validation = validate_manifest(output)['splits']['validation']
@@ -1064,7 +1132,7 @@ def _hd_validation_profiles(output, original):
     return profiles, dict(profile_counts=counts, extension_source_sha256=sha256(scope).hexdigest())
 
 
-def _v6_landmark_geometry(xy, targets, *, validation=False, emphasize_occlusion=False):
+def _v6_landmark_geometry(xy, targets, *, validation=False, emphasize_occlusion=False, studio=False, v84=False):
     """Measure calibrated Euclidean and native-pixel disparity error on visible pairs."""
     import torch
     import torch.nn.functional as F
@@ -1097,11 +1165,32 @@ def _v6_landmark_geometry(xy, targets, *, validation=False, emphasize_occlusion=
         known = known * landmark_weight
         paired = paired * landmark_weight
     localization = (pixels * known).sum() / known.sum().clamp_min(1)
-    spatial = .25 * distance / .020 + .30 * disparity_loss + .12 * row_loss
+    disparity_weight = xy.new_tensor([1.4 if v84 else 1., 1., 1.7, 1.7, 1.]) if studio else 1.
+    spatial = .25 * distance / .020 + .30 * disparity_weight * disparity_loss + .12 * row_loss
     return .40 * localization + (spatial * paired).sum() / paired.sum().clamp_min(1)
 
 
-def _v6_loss(model, prediction, targets, *, validation=False):
+def _studio_peg_false_peak(logits, targets):
+    import torch
+    from torch.nn import functional as F
+
+    peg = logits[:, :, 1:3].flatten(-2)
+    height, width = logits.shape[-2:]
+    centers = targets['landmark_xy'][:, :, 1:3].round().long()
+    offset = centers.new_tensor([-21, -14, -7, 0, 7, 14, 21])
+    du, dv = torch.meshgrid(offset, offset, indexing='xy')
+    radius_sq = du.square() + dv.square()
+    ring = ((radius_sq >= 49) & (radius_sq <= 484)).flatten()
+    x = centers[..., 0, None] + du.flatten()[ring]
+    y = centers[..., 1, None] + dv.flatten()[ring]
+    valid = (x >= 0) & (x < width) & (y >= 0) & (y < height)
+    valid &= targets['landmark_valid'][:, :, 1:3, None]
+    index = y.clamp(0, height-1) * width + x.clamp(0, width-1)
+    distractor = peg.gather(-1, index).masked_fill(~valid, -100.).amax(-1)
+    return F.softplus(distractor).mean()
+
+
+def _v6_loss(model, prediction, targets, *, validation=False, studio=False, studio_phase=None, v84=False):
     import torch
     import torch.nn.functional as F
     from dh116.physics.stereo_dlo_net import stereo_dlo_loss
@@ -1113,7 +1202,7 @@ def _v6_loss(model, prediction, targets, *, validation=False):
     hd_hard_examples = model.version == 9
     if 'disparity' in prediction and 'disparity' in targets:
         wire_targets = {**targets, 'wire': targets['disparity_valid']}
-        depth_weight = .38 if hd_hard_examples else .25
+        depth_weight = .50 if v84 else .38 if hd_hard_examples else .25
         loss = loss + depth_weight * metric_wire_depth_loss(prediction['disparity'], wire_targets, calibrate_pixels=True)
     truth = targets['landmark_xy']
     coarse = inputs['landmark_xy'].detach()
@@ -1143,8 +1232,18 @@ def _v6_loss(model, prediction, targets, *, validation=False):
     else:
         native_classification = .18 * (positive + negative)
     center_weight = .58 if hd_hard_examples else .45
-    return (loss + native_classification + center_weight * native_wire_center_loss(inputs, targets)
-            + _v6_landmark_geometry(refined, targets, validation=validation, emphasize_occlusion=hd_hard_examples))
+    center_loss = native_wire_center_loss(inputs, targets)
+    geometry = _v6_landmark_geometry(refined, targets, validation=validation,
+                                     emphasize_occlusion=hd_hard_examples, studio=studio, v84=v84)
+    if studio and not validation:
+        geometry = geometry + .18 * _studio_peg_false_peak(logits, targets)
+    if studio_phase == 'wrap_arc':
+        return .40 * loss + 2. * center_loss
+    if studio_phase == 'post_bore_tip':
+        only_tip = targets['landmark_valid'].clone()
+        only_tip[..., 1:] = False
+        return _v6_landmark_geometry(refined, {**targets, 'landmark_valid': only_tip}, validation=True)
+    return loss + native_classification + center_weight * center_loss + geometry
 
 
 def _native_size(value):
@@ -1216,7 +1315,11 @@ def fit(args):
     v5_geometry = version in (5, 6, 7, 8, 9)
     v6_native = version in (6, 7, 8, 9)
     v7 = version >= 7
-    v82 = getattr(args, 'v82', False)
+    v84 = getattr(args, 'v84', False)
+    studio = getattr(args, 'v83', False) or v84
+    v82 = getattr(args, 'v82', False) or studio
+    if studio and not ds_manifest.get('source_studio_sha256'):
+        raise ValueError('V8.3 requires a sealed studio corpus')
     hd_hard_examples = (1., 1.16, 1., 1.23) if version == 9 and not v82 else None
     hd_wide = version in (8, 9)
     translation_limit = (56, 32) if hd_wide else (28, 18)
@@ -1224,7 +1327,7 @@ def fit(args):
     if hd_wide:
         if tuple(shape) != HD_NATIVE_SHAPE or ds_manifest.get('stereo_baseline_m') != HD_NATIVE_BASELINE_M:
             raise ValueError('V8 fit requires verified native 1280x720 RGB at the 0.16 m baseline')
-        validation_profiles, selection = _hd_validation_profiles(args.output, val_data)
+        validation_profiles, selection = _hd_validation_profiles(args.output, val_data, studio=studio)
     elif v6_native:
         if shape != [360, 480] or args.validation_extension is None:
             raise ValueError('V6/V7 fit requires native 480x360 RGB and the independent validation extension')
@@ -1277,7 +1380,17 @@ def fit(args):
                                   parameter_elements=sum(value.numel() for value in transferred.values()),
                                   factorized_epipolar_layers=factorized, current_dataset_only=True)
         optim = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=8e-5)
-        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optim, args.epochs, eta_min=args.lr / 12.)
+        if studio:
+            adaptation_epochs = min(3, args.epochs-1)
+            def rate(epoch):
+                if epoch < adaptation_epochs:
+                    return 1.
+                phase = (epoch-adaptation_epochs) / max(1, args.epochs-adaptation_epochs)
+                return .10 + .90 * .5 * (1. + math.cos(math.pi * phase))
+            schedule = torch.optim.lr_scheduler.LambdaLR(optim, rate)
+        else:
+            adaptation_epochs = 0
+            schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optim, args.epochs, eta_min=args.lr / 12.)
         dense_wire = v7 and use_epipolar
         batch_data = train_data
         if args.cache_train_on_device:
@@ -1308,7 +1421,7 @@ def fit(args):
                     prediction = model(rgb)
                 if v6_native:
                     with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and args.amp):
-                        loss = _v6_loss(model, prediction, targets)
+                        loss = _v6_loss(model, prediction, targets, studio=studio, v84=v84)
                 else:
                     loss = stereo_dlo_loss({key: value.float() for key, value in prediction.items()}, targets)
                     if isinstance(loss, dict):
@@ -1342,7 +1455,7 @@ def fit(args):
             if v6_native:
                 validation_scores = []
                 with torch.inference_mode():
-                    for groups in validation_profiles.values():
+                    for name, groups in validation_profiles.items():
                         sums = []
                         for corpus, indices in groups:
                             for k in range(0, len(indices), args.batch):
@@ -1350,7 +1463,8 @@ def fit(args):
                                                             native=True, v5_geometry=True, v6_native=True,
                                                             include_wire_disparity=dense_wire)
                                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16, enabled=cuda and args.amp):
-                                    score = _v6_loss(model, model(rgb), targets, validation=True)
+                                    score = _v6_loss(model, model(rgb), targets, validation=True, studio=studio,
+                                                     studio_phase=name.split('/')[-1] if '/' in name else None, v84=v84)
                                 sums.append((float(score), len(rgb)))
                         values, weights = zip(*sums, strict=True)
                         validation_scores.append(float(np.average(values, weights=weights)))
@@ -1394,12 +1508,16 @@ def fit(args):
                   *(validation_scores if v6_native else ()), flush=True)
             if not math.isfinite(score):
                 raise ValueError('nonfinite validation loss')
+            if studio and epoch + 1 <= adaptation_epochs:
+                continue
             if score < best or args.keep_validation_candidates:
                 metadata = dict(schema=model_schema, fuse_epipolar=use_epipolar, model=model.state_dict(),
                                 input_shape=shape, dataset_sha256=sha(args.output / 'dataset/manifest.json'),
                                 initialization=initialization)
                 if native:
-                    metadata.update(input_height=shape[0], input_width=shape[1], fit_scope_sha256=_native_fit_scope(ds_manifest))
+                    metadata.update(input_height=shape[0], input_width=shape[1],
+                                    fit_scope_sha256=_native_fit_scope(ds_manifest),
+                                    source_calibration_sha256=ds_manifest.get('source_calibration_sha256', []))
                 if version in (3, 4, 5, 6, 7, 8, 9):
                     metadata.update(inference_amp='bfloat16', best_epoch=epoch + 1,
                                     checkpoint_selection=('appearance-macro paired-visible metric validation' if balanced
@@ -1424,6 +1542,11 @@ def fit(args):
                 if v82:
                     metadata.update(appearance_exposure_multipliers=dict.fromkeys(STAGES, 1.),
                                     paired_background_clutter=True)
+                if studio:
+                    metadata.update(training_recipe='candidate-c-studio-v8.4' if v84 else 'candidate-c-studio-v8.3',
+                                    source_studio_sha256=ds_manifest['source_studio_sha256'],
+                                    checkpoint_selection='appearance macro with wrap-arc and post-bore-tip strata',
+                                    adaptation_epochs=adaptation_epochs)
                 if v7:
                     metadata.update(native_translation_xy_px=list(translation_limit), dense_wire_metric_supervised=dense_wire,
                                     training_device_cache=args.cache_train_on_device)
@@ -1751,6 +1874,9 @@ def _exact_state_holdout_scope(output, manifest, audit):
                 raise ValueError(f'native capture order cannot be verified: {journal}')
             for line in journal.read_text().splitlines():
                 row = json.loads(line)
+                if (capture['metadata'].get('schema') == 'dh116-isaac-routing-stereo-replay-v1'
+                        and row.get('sample_kind') == 'long_overhang_pose_replay' and row['stage'] != 'thread_send'):
+                    continue
                 key = _native_trajectory_key(row, capture['metadata'], run)
                 scene_id = scene_ids.setdefault(key, len(scene_ids) + 1)
                 scope.append((scene_id, int(row.get('window', row.get('frame', 0))), run.name, row))
@@ -2029,7 +2155,15 @@ def evaluate(args):
                                7: DLO_CHECKPOINT_SCHEMA_V7, 8: DLO_CHECKPOINT_SCHEMA_V8, 9: DLO_CHECKPOINT_SCHEMA_V9}[model_version]
         fit_proof = (state.get('fit_scope_sha256') == _native_fit_scope(manifest) if native
                      else state.get('dataset_sha256') == ds_sha)
-        if (state['schema'] != expected_schema or not fit_proof
+        # The archived comparisons above are SHA-verified legacy checkpoints.
+        # They are frozen cross-view baselines on a new calibration, not newly
+        # fitted Candidate C models. The new stereo model still needs fit proof.
+        replay_corpus = any(
+            capture['metadata'].get('schema') == 'dh116-isaac-routing-stereo-replay-v1'
+            for split in manifest['splits'].values() for capture in split.get('native_captures', ())
+        )
+        archived_cross_view = replay_corpus and args.model_version == 9 and kind != 'stereo'
+        if (state['schema'] != expected_schema or not (fit_proof or archived_cross_view)
                 or state['input_shape'] != shape or state['fuse_epipolar'] != fuse_epipolar):
             raise ValueError(f'incompatible {kind} training proof')
         models[kind] = load_stereo_dlo(checkpoint, device=args.device)
@@ -2418,7 +2552,14 @@ def main():
                         help='Equal four-profile exposure and paired background perturbations for V8.2.')
     parser.add_argument('--cuda-memory-limit-mib', type=int,
                         help='Optional PyTorch caching allocator ceiling for a shared CUDA card.')
+    parser.add_argument('--v83', action='store_true', help='Candidate C studio fit and validation strata.')
+    parser.add_argument('--v84', action='store_true', help='Warm-start studio fine-tune with stronger wire and tip disparity.')
     args = parser.parse_args()
+    if args.v84 and (args.model_version != 9 or args.command not in ('fit', 'evaluate')
+                     or (args.command == 'fit' and args.warm_checkpoints is None)):
+        parser.error('--v84 requires the version 9 architecture and warm-start weights for fit')
+    if args.v83 and (args.model_version != 9 or args.command not in ('fit', 'evaluate')):
+        parser.error('--v83 requires the version 9 architecture with fit or evaluate')
     if args.v82 and (args.model_version != 9 or args.command not in ('fit', 'evaluate')):
         parser.error('--v82 requires the V8.1-compatible architecture with fit or evaluate')
     if args.cuda_memory_limit_mib is not None:

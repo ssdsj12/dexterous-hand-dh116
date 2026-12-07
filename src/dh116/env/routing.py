@@ -520,7 +520,115 @@ class RoutingRealisticClip:
         return report
 
 
-def author_routing_stereo_dataset_visuals(stage, env_prefixes, origins, scope, profile, seed):
+def routing_studio_profile(config=None):
+    """Identify the photometric domain independently of camera calibration."""
+    if config is None:
+        config = json.loads((PROJECT_ROOT / 'configs/cameras/routing_studio.json').read_bytes())
+    encoded = json.dumps(config, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return config, hashlib.sha256(encoded).hexdigest()
+
+
+ROUTING_STUDIO_LANE_SPACING_M = 6.0
+ROUTING_STUDIO_CLIP_M = (.08, 15.)
+
+
+def configure_routing_studio_renderer(settings, cleanup=None):
+    """Apply the shared real-time RGB recipe and record active renderer readback."""
+    recipe = {
+        '/rtx/rendermode': 'RayTracedLighting',
+        '/rtx/post/aa/op': 0,
+        '/rtx/post/motionblur/enabled': False,
+        '/rtx/raytracing/cached/enabled': False,
+        '/rtx-transient/dlssg/enabled': False,
+        '/rtx-transient/dldenoiser/enabled': True,
+        '/rtx/post/tonemap/op': 6,
+        '/rtx/post/dlss/execMode': 0,
+        '/rtx/directLighting/sampledLighting/enabled': True,
+        '/rtx/directLighting/sampledLighting/samplesPerPixel': 2,
+        '/rtx/reflections/enabled': True,
+        '/rtx/indirectDiffuse/enabled': True,
+        '/rtx/indirectDiffuse/denoiser/enabled': True,
+        '/rtx/transient/resourcemanager/texturestreaming/enabled': True,
+    }
+    diagnostic_paths = (
+        '/rtx/post/tonemap/op', '/rtx/post/dlss/execMode', '/rtx/denoising/enabled',
+        '/rtx/denoiser/enabled', '/rtx/denoiser/temporalMode/enabled',
+        '/rtx/directLighting/sampledLighting/enabled', '/rtx/directLighting/sampledLighting/samplesPerPixel',
+        '/rtx/reflections/enabled', '/rtx/indirectDiffuse/enabled',
+    )
+    for path, requested in recipe.items():
+        previous = settings.get(path)
+        if cleanup is not None:
+            if previous is None:
+                cleanup.callback(settings.destroy_item, path)
+            else:
+                cleanup.callback(settings.set, path, previous)
+        settings.set(path, requested)
+    active = {path: settings.get(path) for path in (*recipe, *diagnostic_paths)}
+    if any(active[path] != value for path, value in recipe.items()):
+        raise RuntimeError(f'studio renderer readback differs from requested settings: {active}')
+    return {'settings': active, 'clip_m': list(ROUTING_STUDIO_CLIP_M)}
+
+
+def _author_routing_studio_set(stage, base, origins, wall, bench, bind, config, *, lane_targets=()):
+    from pxr import Gf, UsdGeom, UsdLux
+
+    props = (
+        ('EnclosureBack', (-.35, .15, 1.40), (.035, 8., 3.4), wall),
+        ('EnclosureReturn', (1.35, 2.35, 1.40), (3.40, .035, 3.4), wall),
+        ('LabFloor', (.75, .15, -.032), (4., 3.8, .060), bench),
+    )
+    for lane, origin in enumerate(origins):
+        lane_scope = f'{base}/Studio{lane}'
+        UsdGeom.Scope.Define(stage, lane_scope)
+        for name, center, size, material in props:
+            cube = UsdGeom.Cube.Define(stage, f'{lane_scope}/{name}')
+            cube.CreateSizeAttr(1.)
+            cube.AddTranslateOp().Set(Gf.Vec3d(*map(float, np.asarray(origin) + center)))
+            cube.AddScaleOp().Set(Gf.Vec3d(*size))
+            bind(cube.GetPrim(), material)
+        key = UsdLux.RectLight.Define(stage, f'{lane_scope}/OverheadSoftbox')
+        key.CreateWidthAttr(1.35)
+        key.CreateHeightAttr(.95)
+        key.CreateIntensityAttr(config['key_intensity'])
+        key.CreateColorAttr(Gf.Vec3f(.96, .98, 1.))
+        key.AddTranslateOp().Set(Gf.Vec3d(*map(float, np.asarray(origin) + [.57, .08, 1.65])))
+        if lane_targets:
+            light_api = UsdLux.LightAPI(key.GetPrim())
+            for collection in (light_api.GetLightLinkCollectionAPI(), light_api.GetShadowLinkCollectionAPI()):
+                collection.CreateIncludeRootAttr(False)
+                collection.CreateIncludesRel().SetTargets([lane_scope, *lane_targets[lane]])
+    fill = UsdLux.DomeLight.Define(stage, f'{base}/StudioFill')
+    fill.CreateIntensityAttr(config['fill_intensity'])
+
+
+def _routing_physics_visual_guard(stage, env_prefixes):
+    # Resolve instance proxies too: expanding a render-only subtree must leave
+    # every rigid body, collision setting and physics material relationship intact.
+    from pxr import Usd, UsdPhysics
+
+    result = {}
+    for prefix in env_prefixes:
+        root = stage.GetPrimAtPath(prefix)
+        if not root:
+            continue
+        for prim in Usd.PrimRange(root, Usd.TraverseInstanceProxies()):
+            if not (prim.HasAPI(UsdPhysics.CollisionAPI) or prim.HasAPI(UsdPhysics.RigidBodyAPI)):
+                continue
+            key = str(prim.GetPath())
+            attributes = tuple(sorted((a.GetName(), str(a.Get())) for a in prim.GetAttributes()
+                                      if a.GetName().startswith(('physics:', 'physx'))))
+            bindings = tuple(sorted((r.GetName(), tuple(str(t) for t in r.GetTargets()))
+                                    for r in prim.GetRelationships()
+                                    if r.GetName().startswith(('physics:', 'physx', 'material:binding:physics'))))
+            physical_schemas = tuple(name for name in prim.GetAppliedSchemas()
+                                     if name.lower().startswith(('physics','physx')))
+            result[key] = (physical_schemas, attributes, bindings)
+    return result
+
+
+def author_routing_stereo_dataset_visuals(stage, env_prefixes, origins, scope, profile, seed, *,
+                                          studio=False, board=None, fixture_offset=None):
     """Change visible appearance for supervised native RGB capture without altering physics."""
     from pxr import Gf, Sdf, UsdGeom, UsdLux, UsdShade
 
@@ -554,22 +662,52 @@ def author_routing_stereo_dataset_visuals(stage, env_prefixes, origins, scope, p
         cable = palette[int(rng.integers(len(palette)))] * rng.uniform(.80, 1.2)
         bench = np.array([.075, .084, .092]) * rng.uniform(.65, 1.45)
 
-    table_material = surface('MatteTable', bench, .84)
-    fixture_material = surface('NeutralFixture', [.22, .235, .248], .48)
+    config, studio_sha = routing_studio_profile() if studio else ({}, None)
+    if studio:
+        if board is None:
+            raise ValueError('studio dressing needs the routed fixture layout')
+        bench = np.asarray(config['table_rgb'])
+        if profile == 'black_on_dark':
+            cable = np.asarray(config['dark_cable_rgb'])
+        elif profile in ('orange', 'compact_markerless'):
+            cable = np.asarray(config['orange_cable_rgb'])
+        original_physics = _routing_physics_visual_guard(stage, env_prefixes)
+        wall = surface('StudioWall', config['wall_rgb'], config['wall_roughness'])
+        floor = surface('StudioFloor', [.09, .11, .13], .86)
+        lane_targets = tuple((prefix, f'{base}/Lane{lane}', f'{scope}/Wire_{lane}')
+                             for lane, prefix in enumerate(env_prefixes)) if len(env_prefixes) > 1 else ()
+        _author_routing_studio_set(stage, base, origins, wall, floor, bind, config, lane_targets=lane_targets)
+    else:
+        table_material = surface('MatteTable', bench, .84)
+        fixture_material = surface('NeutralFixture', [.22, .235, .248], .48)
     props = [surface(f'Prop{i}', rng.uniform(.055, .35, 3), .84) for i in range(6)] if profile == 'unseen_background' else ()
     for lane, (prefix, origin) in enumerate(zip(env_prefixes, origins, strict=True)):
-        for suffix, material in (('Table', table_material), ('RoutingFixtures', fixture_material)):
-            prim = stage.GetPrimAtPath(f'{prefix}/{suffix}')
-            if prim:
-                bind(prim, material)
+        if studio:
+            lane_scope = f'{base}/Lane{lane}'
+            UsdGeom.Scope.Define(stage, lane_scope)
+            author_routing_realistic_visuals(
+                stage, prefix, origin, board, lane_scope, studio_config=config, fixture_offset=fixture_offset)
+        else:
+            for suffix, material in (('Table', table_material), ('RoutingFixtures', fixture_material)):
+                prim = stage.GetPrimAtPath(f'{prefix}/{suffix}')
+                if prim:
+                    bind(prim, material)
         for i in range(12 if props else 0):
             # Place props beyond the working table on the rear and lateral sides of the camera view.
             offset = np.array([rng.uniform(-.32, .08), rng.uniform(-.9, .9), rng.uniform(.08, .55)])
-            prop = UsdGeom.Cube.Define(stage, f'{base}/Lane{lane}Prop{i}')
+            prop_path = f'{lane_scope}/Prop{i}' if studio else f'{base}/Lane{lane}Prop{i}'
+            prop = UsdGeom.Cube.Define(stage, prop_path)
             prop.CreateSizeAttr(1.)
             prop.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + offset)))
             prop.AddScaleOp().Set(Gf.Vec3d(*rng.uniform([.03, .035, .06], [.14, .16, .29])))
             bind(prop.GetPrim(), props[i % len(props)])
+    if studio:
+        if _routing_physics_visual_guard(stage, env_prefixes) != original_physics:
+            raise RuntimeError('full studio dressing changed physical USD properties')
+        return dict(cable_rgb=cable.tolist(), bench_rgb=bench.tolist(), studio_sha256=studio_sha,
+                    dressed_lanes=len(env_prefixes), preserved_physics_prims=len(original_physics),
+                    background_props_per_lane=12 if props else 0, colored_markers=False, seed=seed,
+                    wire_material=surface('StudioCable', cable, .67 if profile == 'black_on_dark' else .59))
     key = UsdLux.DistantLight.Define(stage, f'{base}/AngledKey')
     light_rotation = rng.uniform([-53., -25., -35.], [-12., 25., 35.])
     key.AddRotateXYZOp().Set(Gf.Vec3f(*light_rotation))
@@ -581,12 +719,15 @@ def author_routing_stereo_dataset_visuals(stage, env_prefixes, origins, scope, p
             'colored_markers': False, 'seed': seed}
 
 
-def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBoardSpec, scope):
-    """Decorate the first lane for the hero camera with USD render-purpose opinions."""
+def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBoardSpec, scope, *,
+                                     studio_config=None, fixture_offset=None):
+    # Shared hero and stereo dressing. Only the legacy hero owns its lighting here.
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
     from dh116.physics.geometry import DISTAL_PAD_LINKS
 
     origin = np.asarray(origin, dtype=float)
+    config = studio_config or {}
+    fixture_origin = origin if fixture_offset is None else origin + np.asarray(fixture_offset,dtype=float)
     base = f'{scope}/Realistic'
     UsdGeom.Scope.Define(stage, base)
 
@@ -623,18 +764,13 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
         item.CreateFaceVertexIndicesAttr([i for face in faces for i in face])
         bind(item.GetPrim(), mat)
 
-    def cube(name, local_center, size, mat):
-        item = UsdGeom.Cube.Define(stage, f'{base}/{name}')
-        item.CreateSizeAttr(1.)
-        item.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + local_center)))
-        item.AddScaleOp().Set(Gf.Vec3d(*size))
-        bind(item.GetPrim(), mat)
-
-    bench = material('AntistaticBench', (0.044, 0.060, 0.072), 0.76)
+    bench = material('AntistaticBench',config.get('table_rgb',(.044,.060,.072)),
+                     config.get('table_roughness',.76))
     steel = material('SatinSteel', (0.44, 0.49, 0.52), 0.33, 0.87)
     wall = material('LabWall', (0.39, 0.42, 0.45), 0.87)
     hand_shell = material('SatinAnodizedHand', (0.32, 0.35, 0.38), 0.44, 0.58)
-    aluminum = material('AnodizedFrame', (0.21, 0.28, 0.34), 0.38, 0.68)
+    aluminum = material('AnodizedFrame',config.get('board_finish_rgb',(.21,.28,.34)),
+                        config.get('board_finish_roughness',.38),.68)
     recess = material('PerforationShadow', (0.011, 0.016, 0.020), 0.85)
     scale = material('GridEtching', (0.50, 0.63, 0.67), 0.48, 0.25)
     nylon = material('Nylon', (0.085, 0.095, 0.102), 0.58)
@@ -664,7 +800,8 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
             if visible_surface:
                 parts = set(prim.GetPath().pathString.split('/'))
                 visual_only = surface == hand_shell and 'visuals' in parts
-                bind(prim, rubber if parts.intersection(DISTAL_PAD_LINKS) else surface, strong=visual_only)
+                if surface != hand_shell or visual_only or studio_config is None:
+                    bind(prim, rubber if parts.intersection(DISTAL_PAD_LINKS) else surface, strong=visual_only)
 
     fixtures = f'{env_prefix}/RoutingFixtures'
     if board.board_center_m is not None:
@@ -680,14 +817,14 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
         angles = np.arange(16) * (2 * np.pi / 16)
         discs = [
             np.column_stack((np.full(16, front + 0.0003),
-                             y + 0.0042 * np.cos(angles), z + 0.0042 * np.sin(angles))) + origin
+                             y + 0.0042 * np.cos(angles), z + 0.0042 * np.sin(angles))) + fixture_origin
             for y in y_cells for z in z_cells
         ]
         mesh('RecessedPerforations', np.concatenate(discs), [tuple(range(16 * i, 16 * (i + 1)))
              for i in range(len(discs))], recess)
         etch = np.array(((0, -0.001, 0), (0, 0.001, 0), (0, 0.001, 0.007), (0, -0.001, 0.007)))
         mesh('Etched50mmTicks', np.concatenate([
-            etch + origin + [front + 0.0004, y, lower_z + 0.011] for y in y_cells
+            etch + fixture_origin + [front + 0.0004, y, lower_z + 0.011] for y in y_cells
         ]), [tuple(range(4 * i, 4 * (i + 1))) for i in range(len(y_cells))], scale)
         # Two beveled feet support the board visually, outside the fixture namespace.
         outline = np.array(((-.050, -.028), (.062, -.028), (.072, -.018), (.072, .018),
@@ -695,7 +832,7 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
         for i, y in enumerate((by - 0.38 * sy, by + 0.38 * sy)):
             height = max(0.018, lower_z - 0.300 + 0.015)
             xy = outline + [bx, y]
-            points = np.vstack((np.c_[xy, np.full(8, .300)], np.c_[xy, np.full(8, .300 + height)])) + origin
+            points = np.vstack((np.c_[xy, np.full(8, .300)], np.c_[xy, np.full(8, .300 + height)])) + fixture_origin
             faces = [(j, (j + 1) % 8, (j + 1) % 8 + 8, j + 8) for j in range(8)]
             mesh(f'BeveledFoot_{i}', points, faces + [tuple(range(8)), tuple(range(8, 16))], steel)
 
@@ -707,7 +844,7 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
         flange.CreateAxisAttr('X')
         flange.CreateRadiusAttr(peg.radius_m + 0.008)
         flange.CreateHeightAttr(0.012)
-        flange.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + peg.center_m
+        flange.AddTranslateOp().Set(Gf.Vec3d(*map(float, fixture_origin + peg.center_m
                                                 + [-peg.half_length_m + 0.006, 0., 0.])))
         bind(flange.GetPrim(), steel)
 
@@ -732,20 +869,11 @@ def author_routing_realistic_visuals(stage, env_prefix, origin, board: RoutingBo
         faces = [(i * sides + j, i * sides + (j + 1) % sides,
                   ((i + 1) % len(radial)) * sides + (j + 1) % sides, ((i + 1) % len(radial)) * sides + j)
                  for i in range(len(radial)) for j in range(sides)]
-        mesh(f'{item.slot}_NylonBushing', rings @ bore.frame.T + origin + bore.center_m, faces, nylon)
+        mesh(f'{item.slot}_NylonBushing', rings @ bore.frame.T + fixture_origin + bore.center_m, faces, nylon)
 
-    # Ground, enclosure and diffused studio key remain independent of the simulated table.
-    cube('EnclosureBack', np.array([-.35, .15, 1.40]), (.035, 8., 3.4), wall)
-    cube('EnclosureReturn', np.array([1.35, 2.35, 1.40]), (3.40, .035, 3.4), wall)
-    cube('LabFloor', np.array([.75, .15, -.032]), (4., 3.8, .060), bench)
-    key = UsdLux.RectLight.Define(stage, f'{base}/OverheadSoftbox')
-    key.CreateWidthAttr(1.35)
-    key.CreateHeightAttr(.95)
-    key.CreateIntensityAttr(3900.)
-    key.CreateColorAttr(Gf.Vec3f(0.96, 0.98, 1.0))
-    key.AddTranslateOp().Set(Gf.Vec3d(*map(float, origin + [.57, .08, 1.65])))
-    fill = UsdLux.DomeLight.Define(stage, f'{base}/StudioFill')
-    fill.CreateIntensityAttr(450.)
+    if studio_config is None:
+        _author_routing_studio_set(stage, base, (origin,), wall, bench, bind,
+                                   {'key_intensity': 3900., 'fill_intensity': 450.})
     return pvc
 
 
@@ -884,6 +1012,39 @@ def _bake_board_sdf(size_m: tuple[float, float, float], *, spacing_m: float = 0.
     }
 
 
+def airborne_reference_grip(reference, nodes, length_m, ei_nm2):
+    """Translate the reset wrist along the authored rod, preserving its pinch geometry."""
+    profile = reference['upstream_grasp']
+    old_station_m = length_m - reference['right_inset_m']
+    if ei_nm2 < profile['fallback_ei_below_nm2']:
+        overhang_m = profile['fallback_overhang_m']
+    elif ei_nm2 < profile['soft_ei_below_nm2']:
+        overhang_m = profile['soft_overhang_m']
+    else:
+        overhang_m = profile['standard_overhang_m']
+    stations = np.linspace(0., length_m, len(nodes))
+    if length_m <= overhang_m:
+        raise ValueError('airborne cable is shorter than the configured overhang')
+    station_m = float(stations[np.argmin(abs(stations - (length_m - overhang_m)))])
+    original = np.array([np.interp(old_station_m, stations, col) for col in nodes.T])
+    target = np.array([np.interp(station_m, stations, col) for col in nodes.T])
+    return target - original, station_m
+
+
+def _airborne_reset_grip_rotation(nodes, length_m, old_station, new_station):
+    """Transport the wrist frame between two material tangents in the reset."""
+    from scipy.spatial.transform import Rotation
+
+    stations = np.linspace(0., length_m, len(nodes))
+    step = stations[1]
+    def tangent(station):
+        points = np.array([np.interp([station-step, station+step], stations, col)
+                           for col in nodes.T])
+        direction = points[:, 1] - points[:, 0]
+        return direction / np.linalg.norm(direction)
+    return Rotation.align_vectors(tangent(new_station)[None], tangent(old_station)[None])[0]
+
+
 def build_routing_task_bundle(
     board_spec: RoutingBoardSpec,
     *,
@@ -895,6 +1056,7 @@ def build_routing_task_bundle(
     node_count: int = ROUTING_NODE_COUNT,
     start_mode: str = 'airborne',
     routing_cfg: dict | None = None,
+    free_suspension_reset: bool = False,
 ) -> tuple[SimpleNamespace, dict, dict]:
     """Assemble a support-free routing bundle for Isaac.
 
@@ -1026,6 +1188,7 @@ def build_routing_task_bundle(
     ox, oy, oz = MUJOCO_TO_ISAAC_TRANSLATION_M
     offset_vec = np.array([ox, oy, oz], dtype=np.float64)
 
+    airborne_right_station_m = None
     if start_mode == 'airborne':
         ref_state = routing_cfg['airborne_ready_reference']
         by_res = ref_state.get('wire_nodes_by_resolution_mujoco', {})
@@ -1044,8 +1207,34 @@ def build_routing_task_bundle(
         # Anchor roots centered so full bore send/bypass/receive/pull stays well inside ±0.20 m!
         left_pos = np.asarray(left_ref['base_pos_mujoco'], dtype=np.float64) + offset_vec
         right_pos = np.asarray(right_ref['base_pos_mujoco'], dtype=np.float64) + offset_vec
+        if board_spec.name in ('one_peg_one_bore', 'one_peg_one_bore_compact'):
+            shift, airborne_right_station_m = airborne_reference_grip(
+                ref_state, rod_nodes, wire_length_m, wire_ei_n_m2,
+            )
+            right_pos += shift
         left_quat = np.asarray(left_ref['base_quat_wxyz'], dtype=np.float64)
         right_quat = np.asarray(right_ref['base_quat_wxyz'], dtype=np.float64)
+        if free_suspension_reset and airborne_right_station_m is not None:
+            from scipy.spatial.transform import Rotation
+
+            old_station = wire_length_m - ref_state['right_inset_m']
+            twist = _airborne_reset_grip_rotation(rod_nodes, wire_length_m, old_station, airborne_right_station_m)
+            stations = np.linspace(0., wire_length_m, len(rod_nodes))
+            pivot = np.array([np.interp(airborne_right_station_m, stations, col) for col in rod_nodes.T])
+            right_pos = pivot + twist.apply(right_pos-pivot)
+            right_quat = np.roll((twist * Rotation.from_quat(np.roll(right_quat, -1))).as_quat(), 1)
+            # The authored pre-routing curve may already overlap the peg.
+            # Lift the entire reset together, keeping hand-to-wire contact.
+            clearance = 0.
+            for peg in board_spec.pegs:
+                center = np.asarray(peg.center_m)
+                near = (abs(rod_nodes[:, 0]-center[0]) <= peg.half_length_m + wire_radius_m
+                        ) & (abs(rod_nodes[:, 1]-center[1]) <= peg.radius_m + 2.*wire_radius_m)
+                if near.any():
+                    clearance = max(clearance, center[2]+peg.radius_m+wire_radius_m+.018-rod_nodes[near, 2].min())
+            rod_nodes[:, 2] += clearance
+            left_pos[2] += clearance
+            right_pos[2] += clearance
         left_active = np.minimum(np.asarray(left_ref['active_fingers_rad'], dtype=np.float64), [1.55, 1.00, 1.20, 1.20, 1.20, 1.20])
         right_active = np.asarray(right_ref['active_fingers_rad'], dtype=np.float64)
         left_anchor = left_pos.copy()
@@ -1178,6 +1367,9 @@ def build_routing_task_bundle(
         'material_density_kg_m3': float(linear_density_kg_m / cross_section_m2),
         'nominal_segment_spacing_m': float(wire_length_m / (node_count - 1)),
         'initial_centerline_length_m': initial_centerline_length_m,
+        **({'airborne_reset_right_station_m': airborne_right_station_m,
+            'airborne_reset_right_overhang_m': wire_length_m-airborne_right_station_m}
+           if airborne_right_station_m is not None else {}),
         'initial_segment_spacing_min_m': float(rest_lengths.min()),
         'initial_segment_spacing_max_m': float(rest_lengths.max()),
         'initial_rod_mass_kg': float(linear_density_kg_m * initial_centerline_length_m),

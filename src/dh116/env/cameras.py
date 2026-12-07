@@ -298,6 +298,24 @@ def parallel_stereo_rig(base, eye, target, *, baseline_m):
     return stere_camer__StereoCalibration.from_dict(data)
 
 
+def routing_wide_stereo_calibration():
+    """Return the authoritative native calibration and its sealed pose profile."""
+    from dh116.env.contracts import PROJECT_ROOT, runti_io__file_sha256 as file_sha256
+    from dh116.physics.vision import StereoCalibration, stere_calib__rerender_calibration
+
+    path = PROJECT_ROOT / 'configs/cameras/routing_wide_stereo.json'
+    profile = depth_camer_probe__json.loads(path.read_text(encoding='utf-8'))
+    base = StereoCalibration.from_json(PROJECT_ROOT / 'configs/cameras/student_stereo.json')
+    rig = parallel_stereo_rig(base, profile['eye_m'], profile['target_m'],
+                              baseline_m=profile['baseline_m'])
+    calibrated = stere_calib__rerender_calibration(
+        rig, profile['width'], profile['height'],
+        horizontal_fov_degrees=profile['horizontal_fov_degrees'],
+    )
+    return calibrated, dict(profile, profile_sha256=file_sha256(path),
+                            calibration_sha256=calibrated.sha256)
+
+
 def measure_rectified_framing(points, intrinsics, transforms, *, width, height):
     """Measure common image coverage and vertical residual from camera readback."""
     np = depth_camer_probe__np
@@ -1221,7 +1239,7 @@ class SequentialNativeStereoReader:
     pose_backend = 'usd_camera_prim_isaac45'
 
     def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, side='left',
-                 rig_path=tiled_stere_nativ__RIG_PATH, include_depth=False):
+                 rig_path=tiled_stere_nativ__RIG_PATH, include_depth=False, clip_m=(.01, 10.)):
         try:
             self.resources = tiled_stere_nativ__TiledResources(rig_path=rig_path)
             self.sensor = None
@@ -1277,7 +1295,7 @@ class SequentialNativeStereoReader:
                     camera.CreateFocalLengthAttr(focal)
                     camera.CreateHorizontalApertureAttr(c.width * focal / float(c.K_left[0, 0]))
                     camera.CreateVerticalApertureAttr(c.height * focal / float(c.K_left[1, 1]))
-                    camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 10.0))
+                    camera.CreateClippingRangeAttr(Gf.Vec2f(*clip_m))
                 path_expr = path if self.n == 1 else rig_path + '/env_.*/Camera'
                 data_types = ['rgb', 'distance_to_image_plane'] if include_depth else ['rgb']
                 cfg = TiledCameraCfg(prim_path=path_expr, spawn=None, width=c.width, height=c.height,
@@ -1441,7 +1459,8 @@ class TiledNativeStereoReader:
     """Two fixed camera prims, two render products, one external render boundary."""
     pose_backend = 'two_fixed_usd_cameras_isaac45'
 
-    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, include_depth=False):
+    def __init__(self, sim, origins, calibration, device, *, max_readback_bytes=1024 ** 3, include_depth=False,
+                 clip_m=(.01, 10.)):
         self.cameras = {}
         self.include_depth = include_depth
         self._closed = False
@@ -1452,7 +1471,8 @@ class TiledNativeStereoReader:
             for side in ('left', 'right'):
                 self.cameras[side] = FixedNativeCameraReader(
                     sim, origins, calibration, device, max_readback_bytes=max_readback_bytes // 2,
-                    side=side, rig_path=tiled_stere_nativ__RIG_PATH + '_' + side.title(), include_depth=include_depth,
+                    side=side, rig_path=tiled_stere_nativ__RIG_PATH + '_' + side.title(),
+                    include_depth=include_depth, clip_m=clip_m,
                 )
         except BaseException:
             self.close()
@@ -1533,7 +1553,7 @@ class TiledStereoCapture:
     def from_native(cls, sim, origins, calibration, snapshot, *, width=640, height=480,
                     horizontal_fov_degrees=75.0, device='cuda:0', render_setting=None,
                     max_render_attempts=4, max_readback_bytes=1024 ** 3, initial_reset_clock=False,
-                    include_depth=False):
+                    include_depth=False, clip_m=(.01, 10.)):
         try:
             _tiled_stere_captu_import__TiledNativeStereoReader = TiledNativeStereoReader
             if not callable(snapshot):
@@ -1545,7 +1565,8 @@ class TiledStereoCapture:
             if any((not callable(getattr(setting, n, None)) for n in ('get', 'set'))) or type(setting.get()) is not bool:
                 raise ValueError('readable boolean render setting required')
             reader = _tiled_stere_captu_import__TiledNativeStereoReader(
-                sim, origins, cal, device, max_readback_bytes=max_readback_bytes, include_depth=include_depth,
+                sim, origins, cal, device, max_readback_bytes=max_readback_bytes,
+                include_depth=include_depth, clip_m=clip_m,
             )
             try:
                 return cls(sim, reader, cal, snapshot, render_setting=setting, origins=origins,

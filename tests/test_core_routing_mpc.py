@@ -227,7 +227,7 @@ def test_spatial_guard_certifies_shared_wire_once_and_still_checks_left_pose(mon
     guard = object.__new__(routing_mpc.NativeRightWristGuard)
     guard.centers = np.zeros((1, 3))
     guard.radii = np.zeros(1)
-    guard.fixtures = ()
+    guard.fixture_names = guard.fixtures = ()
     guard.bores = tuple(slot.bore for slot in preset_routing_boards()['horizontal_single_bore'].bores)
     guard.table_top_m, guard.wire_radius_m = 0.3, 0.005
     spec = guard.bores[0]
