@@ -1,7 +1,6 @@
 """Current six-key Teacher queries and independent offline Student updates."""
 import copy
 import importlib
-import importlib.util
 import pytest
 import torch
 from test_core_student import history
@@ -132,67 +131,6 @@ def test_dataset_expert_admission_and_batch_binding_remain_fail_closed():
     with pytest.raises(ValueError, match='differs'):
         StereoBCTrainer(make_stereo_actor(NETWORK), schema_only=True).step(batch)
 
-def test_current_offline_bc_state_fit_and_shared_adapter(tmp_path):
-    assert importlib.util.find_spec(PREFIX + 'rl.training'), 'pure current Student API is missing'
-    api = importlib.import_module(PREFIX + 'rl.training')
-    data = dataset()
-    report = api.train_bc(data, NETWORK, {}, output=tmp_path / 'bc', steps=1, batch_size=1, schema_only=True)
-    assert report['steps'] == 1 and report['schema_only'] and (report['native_task_qualified'] is False)
-    state = api.fit_state(data, NETWORK, output=tmp_path / 'state', steps=1, batch_size=1, schema_only=True)
-    assert state['steps'] == 1 and state['native_task_qualified'] is False
-    assert state['updates'][0]['losses']['state'] > 0
-    assert state['updates'][0]['gradient_norms']['state'] > 0
-    runtime = Runtime()
-    adapter = api.SharedStudentCollector(runtime, sensor_history=lambda before: before.sensor_history, teacher_inputs=teacher_inputs)
-    sample = adapter.collect(Student(), Teacher(), steps=1, schema_only=True)
-    assert runtime.tick == 1 and sample[0]['action_owner'] == ['student']
-    with pytest.raises(ValueError):
-        api.train_bc(data, NETWORK, {}, output=tmp_path / 'formal', steps=1)
-    assert not (tmp_path / 'formal').exists()
-
-def test_current_production_ppo_and_collection_require_existing_qualifications():
-    api = importlib.import_module(PREFIX + 'rl.training')
-    with pytest.raises(ValueError, match='qualified Teacher'):
-        api.make_student_trainer(dict(network=NETWORK), num_envs=1)
-    runtime = Runtime()
-    adapter = api.SharedStudentCollector(runtime, sensor_history=lambda before: before.sensor_history, teacher_inputs=teacher_inputs)
-    with pytest.raises(ValueError, match='qualified Teacher'):
-        adapter.collect(Student(), Teacher(), steps=1)
-    assert not runtime.actions
-
-def test_state_fit_rejects_completely_unobserved_labels(tmp_path):
-    api = importlib.import_module(PREFIX + 'rl.training')
-    data = dataset()
-    data['rows'][0]['label_validity']['geometry'].zero_()
-    with pytest.raises(ValueError, match='observed label'):
-        api.fit_state(data, NETWORK, output=tmp_path / 'empty', steps=1, schema_only=True)
-    assert not (tmp_path / 'empty').exists()
-
-def test_state_fit_selects_masked_heldout_state_loss_without_reading_action_head(tmp_path, monkeypatch):
-    api = importlib.import_module(PREFIX + 'rl.training')
-    from dh116.rl.student_model import StereoStudentActor as StereoStudentActor
-    from dh116.rl.student_data import batch_dataset as batch_dataset
-    from dh116.rl.student_data import StereoEstimationLoss as StereoEstimationLoss
-    data = dataset()
-    heldout = copy.deepcopy(data['rows'][0])
-    for name in ('identity', 'privileged_identity'):
-        heldout[name].update(env_id=1, physical_initial_condition_sha256='b' * 64, source_episode_group='heldout-b')
-    heldout['extra_labels']['geometry'].fill_(0.8)
-    data['rows'].append(heldout)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError('state-only validation must not read untrained action head')
-    monkeypatch.setattr(StereoStudentActor, 'deterministic', forbidden)
-    result = api.fit_state(data, NETWORK, output=tmp_path / 'heldout', steps=2, batch_size=1, heldout_initial_sha256=['b' * 64], schema_only=True)
-    assert result['selection'] == 'lowest_heldout_state_loss'
-    scores = [row['validation_state_loss'] for row in result['updates']]
-    assert all((score is not None and score > 0 for score in scores))
-    actor = api.load_deployment_actor(tmp_path / 'heldout/stereo_bc_actor.pt')
-    batch = batch_dataset(data, [1])
-    with torch.no_grad():
-        actual = StereoEstimationLoss()(actor.estimator(batch['history']), batch['targets'], batch['validity'])['total']
-    assert float(actual) == pytest.approx(min(scores), abs=1e-07)
-
 def test_second_snapshot_cannot_drop_a_valid_environment_before_execution():
     from dh116.rl.student_model import StereoHistoryBatch as StereoHistoryBatch
     runtime = Runtime()
@@ -222,8 +160,7 @@ def test_second_snapshot_cannot_drop_a_valid_environment_before_execution():
         collect_step(runtime, Student(), teacher, teacher_probability=0.0, schema_only=True, teacher_inputs=inputs)
 
 def test_teacher_checkpoint_binding_refuses_different_or_changed_weights(tmp_path):
-    api = importlib.import_module(PREFIX + 'rl.training')
-    assert hasattr(api, 'bind_frozen_teacher'), 'actual checkpoint/model binding required'
+    from dh116.rl.student_data import bind_frozen_teacher
     from dh116.rl.teacher import TensorNativeTeacher
     from dh116.rl.teacher import initialize_native_network
     from dh116.env.contracts import stere_contr__file_sha256 as file_sha256
@@ -232,7 +169,7 @@ def test_teacher_checkpoint_binding_refuses_different_or_changed_weights(tmp_pat
     path = tmp_path / 'teacher.pt'
     torch.save(dict(version='dh116-tensor-native-checkpoint-v2', identity={'model': teacher.model_identity}, policy=copy.deepcopy(teacher.state_dict())), path)
     sha = file_sha256(path)
-    binding = api.bind_frozen_teacher(teacher, path, expected_sha256=sha)
+    binding = bind_frozen_teacher(teacher, path, expected_sha256=sha)
     binding.verify(teacher, sha)
     assert not teacher.training and (not any((parameter.requires_grad for parameter in teacher.parameters())))
     wrong = copy.deepcopy(teacher)
@@ -242,11 +179,11 @@ def test_teacher_checkpoint_binding_refuses_different_or_changed_weights(tmp_pat
     with pytest.raises(ValueError, match='weight|state|changed|version'):
         binding.verify(teacher, sha)
     with pytest.raises(ValueError, match='state|weight|checkpoint'):
-        api.bind_frozen_teacher(teacher, path, expected_sha256=sha)
+        bind_frozen_teacher(teacher, path, expected_sha256=sha)
 
 @pytest.mark.parametrize('when', ['query', 'step'])
 def test_bound_teacher_changes_during_collection_do_not_publish_labels(tmp_path, when):
-    api = importlib.import_module(PREFIX + 'rl.training')
+    from dh116.rl.student_data import bind_frozen_teacher
     from dh116.rl.teacher import TensorNativeTeacher
     from dh116.rl.teacher import initialize_native_network
     from dh116.env.contracts import stere_contr__file_sha256 as file_sha256
@@ -255,7 +192,7 @@ def test_bound_teacher_changes_during_collection_do_not_publish_labels(tmp_path,
     path = tmp_path / 'teacher.pt'
     torch.save(dict(version='dh116-tensor-native-checkpoint-v2', identity={'model': teacher.model_identity}, policy=copy.deepcopy(teacher.state_dict())), path)
     sha = file_sha256(path)
-    binding = api.bind_frozen_teacher(teacher, path, expected_sha256=sha)
+    binding = bind_frozen_teacher(teacher, path, expected_sha256=sha)
     teacher.deterministic = lambda inputs: torch.full((len(inputs['common371']), 24), 0.2)
     teacher.latent_mean = lambda inputs: torch.zeros(len(inputs['common371']), 24)
     runtime = Runtime()

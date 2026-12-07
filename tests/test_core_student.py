@@ -23,7 +23,7 @@ def history(batch=1):
     return store.update(frame)
 
 def test_student_imports_are_pure_current_dependencies():
-    code = "import importlib,json,sys;[importlib.import_module('" + PREFIX + "'+n) for n in ['rl.training']];print(json.dumps(sorted(sys.modules)))"
+    code = "import importlib,json,sys;[importlib.import_module('" + PREFIX + "'+n) for n in ['rl.student_model', 'rl.student_data']];print(json.dumps(sorted(sys.modules)))"
     result = subprocess.run([sys.executable, '-B', '-c', code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     names = json.loads(result.stdout)

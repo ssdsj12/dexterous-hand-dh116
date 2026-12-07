@@ -206,7 +206,6 @@ def test_preview_mesh_uses_all_measured_node_centres_and_the_contact_radius():
 
 def test_student_replay_carrier_retains_native_camera_clock_and_sensor_fields():
     from dh116.env import cameras
-    from dh116.rl.training import RAW_FIELDS
 
     cap, _, _, _, _ = harness()
     packet = cap.capture()
@@ -228,7 +227,8 @@ def test_student_replay_carrier_retains_native_camera_clock_and_sensor_fields():
     for clock in clocks:
         clock['simulation_time'] = render_time
     raw = cameras.student_rgb_frame(packet, proprio)
-    assert raw.keys() == RAW_FIELDS
+    assert raw.keys() == {'left_rgb', 'right_rgb', 'proprio', 'left_timestamp_s',
+                          'right_timestamp_s', 'frame_id', 'now_timestamp_s'}
     assert raw['frame_id'] == packet['render_timing']['raw_left_clock']['render_frame_number']
     assert raw['left_timestamp_s'] == raw['right_timestamp_s'] == raw['now_timestamp_s'] == render_time
     assert torch.equal(raw['proprio'], proprio)
@@ -238,54 +238,6 @@ def test_student_replay_carrier_retains_native_camera_clock_and_sensor_fields():
     packet['render_timing']['raw_right_clock']['render_frame_number'] -= 1
     with pytest.raises(ValueError, match='shared render'):
         cameras.student_rgb_frame(packet, raw['proprio'])
-
-
-@pytest.mark.parametrize('checkpoint_lanes', [2, 512, 1024, 2048])
-def test_replay_rebinds_only_actor_batch_and_rejects_another_action_contract(checkpoint_lanes):
-    from dh116.env.contracts import action_sha256, runti_io__digest
-    from scripts import train_teacher
-
-    def identity(lanes, action):
-        fields = dict(parent_num_envs=lanes, action_contract_sha256=action, grasp='pinch')
-        return dict(fields, model_identity_sha256=runti_io__digest(fields))
-
-    actor_names = ('actor', 'actor_rod', 'actor_context', 'actor_head')
-    modules = {name: torch.nn.Linear(1, 1) for name in (*actor_names, 'critic')}
-    model = torch.nn.ModuleDict(modules)
-    model.model_identity = identity(2, action_sha256())
-    checkpoint_model = identity(checkpoint_lanes, action_sha256())
-    policy = {
-        f'{name}.{field}': torch.ones_like(value)
-        for name in actor_names
-        for field, value in model[name].state_dict().items()
-    }
-    policy['_extra_state'] = checkpoint_model
-    critic_before = model['critic'].weight.detach().clone()
-    train_teacher.freeze_replay_actor(model, policy, checkpoint_model)
-    assert all((model[name].weight == 1).all() for name in actor_names)
-    assert torch.equal(model['critic'].weight, critic_before)
-    assert not model.training and not any(p.requires_grad for p in model.parameters())
-
-    invalid = identity(checkpoint_lanes, 'f' * 64)
-    with pytest.raises(ValueError, match='action'):
-        train_teacher.freeze_replay_actor(model, dict(policy, _extra_state=invalid), invalid)
-
-
-def test_preview_peak_lift_excludes_extra_link_contact_and_clamped_reaction():
-    from dh116.rl.reward import TensorTrainingReward
-    from scripts import train_teacher
-
-    reward = TensorTrainingReward.__new__(TensorTrainingReward)
-    yes, no = torch.ones(3, dtype=torch.bool), torch.zeros(3, dtype=torch.bool)
-    values = dict(coverage_left=yes.float(), coverage_right=yes.float(),
-                  opposed_left=yes, opposed_right=yes, bilateral_support=yes, off_table=yes,
-                  no_external_support=yes, prohibited_support=no, constraint_failure=no, numerical_health=yes,
-                  soft_non_target_contact=torch.tensor([0.0, 0.25, 0.0]),
-                  soft_reaction_force=torch.tensor([0.99, 0.2, 1.0]))
-    raw_lift = torch.tensor([0.02, 0.03, 0.04])
-    qualified = train_teacher.replay_detached_lift(reward, values, raw_lift)
-    torch.testing.assert_close(qualified, torch.tensor([0.02, 0.0, 0.0]))
-    torch.testing.assert_close(raw_lift, torch.tensor([0.02, 0.03, 0.04]))
 
 
 def test_wide_routing_calibration_keeps_parallel_views_and_correct_native_disparity():

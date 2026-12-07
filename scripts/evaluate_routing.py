@@ -1,4 +1,4 @@
-"""Paired native evaluation and collection for the five routing skill policies."""
+"""Run and summarize paired native routing evaluations."""
 
 from argparse import ArgumentParser
 from collections import Counter
@@ -12,10 +12,10 @@ import subprocess
 import sys
 
 from dh116.env.contracts import PROJECT_ROOT, ProjectPaths
-from dh116.rl.routing import ROUTING_FGN_DIFFUSION_POLICIES, ROUTING_SKILL_POLICIES, _wilson_95_ci
+from dh116.rl.routing import ROUTING_CHECKPOINT_POLICIES, ROUTING_POLICIES, _wilson_95_ci
 
 
-POLICIES = ROUTING_SKILL_POLICIES
+POLICIES = ROUTING_POLICIES
 SPLITS = ('train', 'in_distribution', 'unseen_board', 'unseen_material', 'recovery')
 SAFE_ID = re.compile(r'[a-zA-Z0-9_-]+\Z')
 
@@ -102,6 +102,16 @@ def read_evaluation_attempt(directory):
     lanes = acq['lane_episodes']
     control = acq['routing_control']
     skills = acq.get('routing_skills') or {}
+    perception = acq.get('perception') or {}
+    if attempt['routing_policy'] == 'visuotactile':
+        sources = perception.get('control_sources') or {}
+        if (control['policy'] != 'visuotactile' or control['applied_windows'] != 0
+                or sources.get('ground_truth') != 0 or sources.get('ground_truth_fallback') != 0
+                or skills.get('expert_action_used_in_safety_projection') is not False
+                or any((lane.get('visuotactile_shield') or {}).get(key) != 0
+                       for lane in lanes for key in ('expert_fallback_windows', 'diffusion_windows'))):
+            row['status'] = 'invalid_receipt'
+            return row
     row.update(
         status='verified', receipt=str(receipt), receipt_sha256=_sha(receipt),
         actual_case={key: attempt[key] for key in (
@@ -109,7 +119,9 @@ def read_evaluation_attempt(directory):
             'skill_disturbance_mm', 'routing_policy', 'routing_checkpoint_sha256',
             'skill_fgn_checkpoint_sha256', 'board_spec_sha256',
             'max_windows', 'nodes', 'num_envs', 'trials', 'ppo_updates',
-        )} | _case_conditions(attempt),
+        )} | _case_conditions(attempt) | {key: attempt.get(key) for key in (
+            'stereo_dlo_checkpoint_sha256', 'routing_depth_checkpoint_sha256',
+        )} | {'stereo_appearance': perception.get('appearance')},
         source_sha256=sha256(json.dumps(attempt['source_sha256'], sort_keys=True).encode()).hexdigest(),
         segment_manifest_sha256=(attempt.get('segment_contact_candidate') or {}).get('manifest_sha256'),
         actual_ei=binding['wire_spec']['bend_stiffness_n_m2'],
@@ -157,7 +169,7 @@ def _case_key(case):
 
 def _validate(plan):
     cases, policies = plan['cases'], plan['policies']
-    if not cases or not policies or not set(policies) <= set((*POLICIES, 'expert')):
+    if not cases or not policies or not set(policies) <= set(POLICIES):
         raise ValueError('supply known routing policies and one or more cases')
     ids, groups, micro_boards, micro_profiles = set(), {}, {}, {}
     for case in cases:
@@ -197,13 +209,20 @@ def _validate(plan):
     if any({'train', 'unseen_board'} <= splits for splits in micro_boards.values()):
         raise ValueError('an unseen board pose also occurs in training')
     for name, weights in policies.items():
-        if name == 'expert':
-            if weights is not None:
-                raise ValueError('expert cannot load learned parameters')
-        elif not isinstance(weights, str):
-            raise ValueError(f'{name} needs its own checkpoint file')
-    if set(policies).intersection(ROUTING_FGN_DIFFUSION_POLICIES) and 'fgn_checkpoint' not in plan:
-        raise ValueError('physics-ranked diffusion requires an explicit residual FGN checkpoint')
+        if name in ROUTING_CHECKPOINT_POLICIES:
+            if not isinstance(weights, str):
+                raise ValueError(f'{name} needs its own checkpoint file')
+        elif weights is not None:
+            raise ValueError(f'{name} cannot use a policy checkpoint')
+    if 'visuotactile' in policies:
+        required = ('stereo_dlo_checkpoint', 'routing_depth_checkpoint', 'fgn_checkpoint')
+        if any(not isinstance(plan.get(name), str) for name in required):
+            raise ValueError('visuotactile needs stereo, depth and FGN checkpoints')
+        if any(case.get('stereo_appearance') not in ('orange', 'black_on_dark', 'compact_markerless')
+               for case in cases):
+            raise ValueError('visuotactile needs an explicit stereo appearance for each case')
+        if any(case.get('disturbance_mm', 0.) for case in cases):
+            raise ValueError('visuotactile does not accept injected disturbances')
 
 
 def _case_manifest(plan, case):
@@ -212,7 +231,7 @@ def _case_manifest(plan, case):
     return case.get('segment_contact_manifest', plan.get('segment_contact_manifest'))
 
 
-def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mib=None):
+def _run_job(job, gpu, plan, *, collect, output, gpu_min_free_mib=None):
     case, policy = job
     directory = output / case['id'] / policy
     if directory.exists():
@@ -243,14 +262,19 @@ def _run_job(job, gpu, plan, *, collect, stereo_collect, output, gpu_min_free_mi
     manifest = _case_manifest(plan, case)
     if manifest:
         argv.extend(('--segment-contact-manifest', str(Path(manifest).resolve(strict=True))))
-    if policy in POLICIES:
+    if policy in ROUTING_CHECKPOINT_POLICIES:
         argv.extend(('--routing-checkpoint', str(Path(plan['policies'][policy]).resolve(strict=True))))
-    if policy in ROUTING_FGN_DIFFUSION_POLICIES:
-        argv.extend(('--skill-fgn-checkpoint', str(Path(plan['fgn_checkpoint']).resolve(strict=True))))
+    if policy == 'visuotactile':
+        argv.extend(('--perception-mode', 'stereo_closed_loop', '--stereo-dlo-size', '1280x720',
+                     '--stereo-baseline-m', '0.16', '--stereo-appearance', case['stereo_appearance']))
+        for option, key in (('--stereo-dlo-checkpoint', 'stereo_dlo_checkpoint'),
+                            ('--routing-depth-checkpoint', 'routing_depth_checkpoint'),
+                            ('--skill-fgn-checkpoint', 'fgn_checkpoint')):
+            argv.extend((option, str(Path(plan[key]).resolve(strict=True))))
+        if plan.get('routing_studio', False):
+            argv.append('--routing-studio')
     if collect:
         argv.append('--collect-routing-data')
-    if stereo_collect:
-        argv.append('--collect-stereo-skills')
     print(f'Start {case["id"]} / {policy} on physical GPU {gpu}', flush=True)
     result = subprocess.run(argv, cwd=PROJECT_ROOT, check=False)
     print(f'End {case["id"]} / {policy} wrapper={result.returncode}', flush=True)
@@ -274,8 +298,14 @@ def _summarize(plan, output):
                                 skill_disturbance_mm=disturbance, routing_policy=policy,
                                 routing_checkpoint_sha256=_sha(Path(weights)) if weights else None,
                                 skill_fgn_checkpoint_sha256=(_sha(Path(plan['fgn_checkpoint']))
-                                    if policy in ROUTING_FGN_DIFFUSION_POLICIES else None),
+                                    if policy == 'visuotactile' else None),
                                 nodes=81, num_envs=2, trials=1, ppo_updates=0, **_case_conditions(case))
+                if policy == 'visuotactile':
+                    expected.update(
+                        stereo_dlo_checkpoint_sha256=_sha(Path(plan['stereo_dlo_checkpoint'])),
+                        routing_depth_checkpoint_sha256=_sha(Path(plan['routing_depth_checkpoint'])),
+                        stereo_appearance=case['stereo_appearance'],
+                    )
                 if case.get('max_windows') is not None:
                     expected['max_windows'] = case['max_windows']
                 identity = row['actual_case']
@@ -343,9 +373,8 @@ def main(argv=None):
     parser.add_argument('--gpus', nargs='+', choices=(0, 2), type=int, default=[0, 2])
     parser.add_argument('--gpu-min-free-mib', type=int, help='Require this much free memory for each locked GPU')
     parser.add_argument('--case', action='append', help='Run a subset while keeping a common plan')
-    parser.add_argument('--policy', action='append', choices=(*POLICIES, 'expert'))
+    parser.add_argument('--policy', action='append', choices=POLICIES)
     parser.add_argument('--collect-routing-data', action='store_true')
-    parser.add_argument('--collect-stereo-skills', action='store_true')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--summarize-only', action='store_true')
     mode.add_argument('--runs-only', action='store_true')
@@ -361,13 +390,13 @@ def main(argv=None):
                 if (not args.case or case['id'] in args.case) and (not args.policy or policy in args.policy)]
         if not jobs or len(set(args.gpus)) != len(args.gpus):
             parser.error('select existing jobs and unique GPU indices')
-        if (args.collect_routing_data or args.collect_stereo_skills) and any(
+        if args.collect_routing_data and any(
                 case['split'] != 'train' for case, _ in jobs):
             parser.error('aggregation data may only be collected on training groups')
         def queue(gpu, subset):
             for job in subset:
                 _run_job(job, gpu, plan, collect=args.collect_routing_data,
-                         stereo_collect=args.collect_stereo_skills, output=output,
+                         output=output,
                          gpu_min_free_mib=args.gpu_min_free_mib)
         with ThreadPoolExecutor(max_workers=len(args.gpus)) as pool:
             futures = [pool.submit(queue, gpu, jobs[i::len(args.gpus)]) for i, gpu in enumerate(args.gpus)]
@@ -377,21 +406,9 @@ def main(argv=None):
         rows, groups = _summarize(plan, output)
         policy_hashes = {name: _sha(Path(path)) if path is not None else None
                          for name, path in plan['policies'].items()}
-        training_reports = {
-            key: {'path': str(Path(path).resolve()), 'sha256': _sha(Path(path)), 'metrics': _load(Path(path))}
-            for key, path in plan.get('training_reports', {}).items()
-        }
-        unseen_board_seeds = {case['micro_seed'] for case in plan['cases'] if case['split'] == 'unseen_board'}
-        unseen_ei = {_case_key(case)[1] for case in plan['cases'] if case['split'] == 'unseen_material'}
-        for policy, report in training_reports.items():
-            metrics = report['metrics']
-            if (metrics['variants'][policy]['checkpoint_sha256'] != policy_hashes[policy]
-                    or not unseen_board_seeds <= set(metrics['heldout_board_seeds'])
-                    or not unseen_ei <= set(metrics['training_ei_excluded'])):
-                raise ValueError(f'training evidence for {policy} differs from the checkpoint or holdout plan')
         _write(output / 'result.json', {
             'schema': 'dh116-routing-skill-native-evaluation-v1', 'plan_sha256': _sha(args.plan),
-            'policy_checkpoint_sha256': policy_hashes, 'training_reports': training_reports,
+            'policy_checkpoint_sha256': policy_hashes,
             'fgn_checkpoint_sha256': _sha(Path(plan['fgn_checkpoint'])) if 'fgn_checkpoint' in plan else None,
             'cases': rows, 'by_split_and_policy': groups,
         })

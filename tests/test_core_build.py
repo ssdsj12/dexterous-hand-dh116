@@ -38,21 +38,19 @@ def test_project_outputs_reject_escape_and_symlink(tmp_path):
     with pytest.raises(ValueError):
         paths.file(outside / 'input')
 
-def test_native_options_reject_invalid_readback_before_creating_app(monkeypatch):
-    import dh116.rl.training as teacher_training
-    monkeypatch.setenv('DH116_NATIVE_READBACK_BACKEND', 'cached')
-    with pytest.raises(ValueError, match='official_cache'):
-        teacher_training.validate_native_options()
-    monkeypatch.setenv('DH116_NATIVE_READBACK_BACKEND', 'official_cache')
-    assert teacher_training.validate_native_options() is None
 
-def test_scene_build_mode_rejected_before_app_launch(monkeypatch):
-    import dh116.rl.training as teacher_training
-    monkeypatch.setenv('DH116_SCENE_BUILD_MODE', 'typo')
-    with pytest.raises(ValueError, match='scene build'):
-        teacher_training.validate_native_options()
+def test_native_routing_loader_reuses_only_the_selected_binary(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
 
-def test_unqualified_replication_cannot_enter_training():
-    import dh116.rl.training as teacher_training
-    with pytest.raises(ValueError, match='diagnostic'):
-        teacher_training.validate_native_options('replicated', training=True)
+    from dh116.rl.routing import _load_candidate
+
+    binary = tmp_path / 'candidate.so'
+    other = tmp_path / 'other.so'
+    binary.touch()
+    other.touch()
+    loaded = SimpleNamespace(__file__=str(binary))
+    monkeypatch.setitem(sys.modules, 'ropesim._ropesim', loaded)
+    assert _load_candidate(SimpleNamespace(binary_path=binary)) is loaded
+    with pytest.raises(RuntimeError, match='another native ropesim binary already loaded'):
+        _load_candidate(SimpleNamespace(binary_path=other))

@@ -4,1100 +4,6 @@ import torch
 from scipy.spatial.transform import Rotation
 
 
-def test_fixture_coordinates_match_after_board_yaw_and_translation():
-    from dh116.rl.routing_skills import fixture_to_world_action, world_to_fixture_action, world_to_fixture_frame
-
-    axis = np.array([1.0, 1.0, 0.4])
-    rotation = Rotation.from_euler('z', 35, degrees=True).as_matrix()
-    command = np.linspace(-0.8, 0.8, 24)
-    moved = command.copy()
-    moved[12:18] = (command[12:18].reshape(2, 3) @ rotation.T).ravel()
-    frame = world_to_fixture_frame([0.0, 0.0, 0.0], axis)
-    moved_frame = world_to_fixture_frame([2.0, -1.0, 0.7], rotation @ axis)
-    local = world_to_fixture_action(command, frame)
-    np.testing.assert_allclose(local, world_to_fixture_action(moved, moved_frame), atol=1e-7)
-    np.testing.assert_allclose(fixture_to_world_action(local, frame), command, atol=1e-7)
-    np.testing.assert_allclose(frame[:, 1], axis / np.linalg.norm(axis), atol=1e-7)
-    assert np.linalg.det(frame) == pytest.approx(1.0)
-
-
-def test_stereo_deploy_contract_rejects_privileged_inputs():
-    from dh116.rl.routing_skills import RoutingStereoStudent
-
-    actor = RoutingStereoStudent().eval()
-    rgb = torch.zeros(1, 3, 32, 32, dtype=torch.uint8)
-    sensors = dict(
-        left_rgb=rgb, right_rgb=rgb, image_valid=torch.ones(1, 2, dtype=torch.bool),
-        intrinsics=torch.eye(3).repeat(1, 2, 1, 1), world_from_camera=torch.eye(4).repeat(1, 2, 1, 1),
-        proprio=torch.zeros(1, 30), subgoal=torch.zeros(1, 5), wire=torch.zeros(1, 13),
-    )
-    with torch.inference_mode():
-        action, contact = actor(sensors)
-    assert action.shape == (1, 1, 24) and torch.isfinite(action).all()
-    assert contact.shape == (1, 12)
-    for field in ('contact_target', 'nodes_xyz', 'fixture_truth', 'per_finger_n'):
-        with pytest.raises(ValueError, match='privileged'):
-            actor(dict(sensors, **{field: torch.ones(1, 12)}))
-
-
-def test_ddim_proposals_are_eager_deterministic_and_multimodal_given_seed():
-    from dh116.rl.routing_skills import RoutingDDIM, SKILL_CONDITION_SIZE
-
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(7)
-        model = RoutingDDIM().eval()
-    condition = torch.zeros(1, SKILL_CONDITION_SIZE)
-    first = model.propose(condition, generator=torch.Generator().manual_seed(42))
-    second = model.propose(condition, generator=torch.Generator().manual_seed(42))
-    assert first.shape == (8, 8, 24)
-    torch.testing.assert_close(first, second)
-    assert not torch.equal(first[0], first[1])
-    assert torch.isfinite(first).all()
-    assert first.abs().max() <= 2
-    assert (first.abs() > 1.95).float().mean() < 0.30
-
-
-@pytest.mark.parametrize('noisy', (False, True))
-def test_diffusion_window_staging_preserves_the_per_field_float32_inputs(noisy):
-    from dh116.rl.routing import _stage_diffusion_inputs
-    from dh116.rl.cosserat_fgn import perturb_routing_observation
-    from dh116.rl.routing_skills import apply_routing_residual, skill_condition, world_to_fixture_frame
-
-    nodes = np.linspace(-.3, .5, 41 * 6).reshape(41, 6)[:, ::2]
-    nodes[0, 0] = -0.
-    values = dict(
-        nodes_xyz=nodes, nodes_vel=nodes / 60., wrist_pos=nodes[:2],
-        wrist_rot=np.tile([1., 0., 0., 0.], (2, 1)), active_q=np.full((2, 6), .3),
-        wrist_angular_vel=np.zeros((2, 3)), per_finger_n=np.full((2, 5), .7),
-        palm_n=np.zeros(2), material=np.array([.005, .25, .009, 0., .05], dtype=np.float32),
-    )
-    fixtures = np.zeros((6, 13))
-    fixtures[:, 6] = -1.
-    fixtures[4, :7] = [.3, .1, .5, 0., 1., 0., 2.]
-    observation = values
-    if noisy:
-        sampled = perturb_routing_observation(
-            {key: torch.as_tensor(value, dtype=torch.float32)[None]
-             for key, value in dict(values, fixtures=fixtures).items()},
-            generator=torch.Generator().manual_seed(17),
-        )
-        observation = {key: value[0].numpy() for key, value in sampled.items()}
-    bore = observation.get('fixtures', fixtures)[4]
-    condition = skill_condition(observation, center_m=bore[:3], axis_xyz=bore[3:6], stage='thread_send')
-    values.update(fixtures=fixtures, rest_material_s=np.linspace(0., 1., 41),
-                  pad_poses=np.zeros((2, 6, 7)), contact_normal=np.zeros((2, 6, 3)),
-                  anchor_s=np.float64(.678), anchor_xyz=np.array([.3, .01, .25]))
-    nominal = np.linspace(-.6, .6, 24)
-    wrist, anchor = Rotation.from_euler('xyz', [[.2, -.1, .15], [0., .3, -.2]]).as_matrix()
-    controls = (condition, nominal, world_to_fixture_frame(bore[:3], bore[3:6]), wrist, anchor, fixtures[4, 3:6])
-
-    fgn_state, staged = _stage_diffusion_inputs(values, observation, controls, device='cpu')
-    previous = {key: torch.as_tensor(value, dtype=torch.float32)[None] for key, value in values.items()}
-    if noisy:
-        previous.update({key: torch.as_tensor(value, dtype=torch.float32)[None]
-                         for key, value in observation.items()})
-    host_inputs = tuple(torch.as_tensor(value, dtype=torch.float32) for value in controls)
-    assert fgn_state.keys() == previous.keys()
-    for actual, expected in zip((*fgn_state.values(), *staged), (*previous.values(), *host_inputs), strict=True):
-        assert actual.untyped_storage().data_ptr() == staged[0].untyped_storage().data_ptr()
-        assert torch.equal(actual.contiguous().view(torch.int32), expected.contiguous().view(torch.int32))
-    residual = torch.linspace(-.1, .1, 8 * 8 * 7).reshape(8, 8, 7)
-    original = apply_routing_residual(residual, *controls[1:5])
-    decoded = apply_routing_residual(residual, *staged[1:5])
-    assert torch.equal(decoded.view(torch.int32), original.view(torch.int32))
-
-
-@pytest.mark.parametrize('architecture', ('v1', 'v2'))
-def test_diffusion_rank_executes_certified_control_and_preserves_nominal_if_rejected(monkeypatch, architecture):
-    from dh116.rl import cosserat_fgn, routing_skills
-    from dh116.rl.routing_skills import RoutingDDIM, SKILL_CONDITION_SIZE, choose_diffusion
-    from dh116.rl.cosserat_fgn import CosseratFGN
-    from dh116.rl.routing_mpc import RoutingMPC
-
-    n = 41
-    center = torch.zeros(1, n, 3)
-    center[0, :, 1] = torch.linspace(-1.0, -0.1, n)
-    frame = torch.zeros(1, 6, 13)
-    frame[:, :, 6] = -1
-    frame[:, 4, 4] = 1
-    frame[:, 4, 6] = 2
-    frame[:, 4, 8:11] = torch.tensor([0.008, 0.03, 0.002])
-    state = {
-        'nodes_xyz': center, 'nodes_vel': torch.zeros_like(center), 'rest_material_s': torch.linspace(0, 1, n)[None],
-        'wrist_pos': torch.zeros(1, 2, 3), 'wrist_rot': torch.tensor([[[1., 0., 0., 0.]]]).expand(1,2,4),
-        'wrist_angular_vel': torch.zeros(1,2,3), 'active_q': torch.zeros(1,2,6), 'pad_poses': torch.zeros(1,2,6,7),
-        'per_finger_n': torch.zeros(1,2,5), 'palm_n': torch.zeros(1,2), 'contact_normal': torch.zeros(1,2,6,3),
-        'fixtures': frame, 'material': torch.tensor([[0.005, 0.25, 0.009, 0., 0.05]]),
-        'anchor_s': torch.tensor([-1.]), 'anchor_xyz': torch.zeros(1,3),
-    }
-    model = RoutingDDIM().eval()
-    mpc = RoutingMPC(CosseratFGN(position_model="cv_residual", action_chunk=True, architecture=architecture).eval(),
-                     risk_aware=False, latency_limit_ms=5000.)
-    if architecture == 'v2':
-        original_scores = mpc._scores
-
-        def score_with_safer_expert(*args, **kwargs):
-            score, risk, spread, future = original_scores(*args, **kwargs)
-            assert len(score) == 7
-            score[-1] = -10.
-            return score, risk, spread, future
-
-        monkeypatch.setattr(mpc, '_scores', score_with_safer_expert)
-    nominal = np.zeros(24)
-    calls = []
-    def check(action, prediction):
-        assert prediction.shape == (4, n, 3)
-        calls.append(action)
-        return 'native_fixture_sdf'
-    fixture_sdf = cosserat_fgn.fixture_signed_distance
-    sdf_shapes = []
-
-    def record_sdf(positions, fixtures):
-        sdf_shapes.append(positions.shape)
-        return fixture_sdf(positions, fixtures)
-
-    monkeypatch.setattr(cosserat_fgn, 'fixture_signed_distance', record_sdf)
-    monkeypatch.setattr(routing_skills, 'fixture_signed_distance', record_sdf)
-    result = choose_diffusion(model, torch.zeros(1, SKILL_CONDITION_SIZE), np.eye(3), mpc, state, nominal,
-        stage='thread_send', bore_index=0, guard=check, generator=torch.Generator().manual_seed(2),
-        deadline_ms=5000.)
-    assert sdf_shapes == [((7 if architecture == 'v2' else 8), 8, n, 3)], sdf_shapes
-    if architecture == 'v2':
-        assert not calls and result.reason == 'expert_lower_cost'
-    else:
-        assert calls and result.reason == 'native_fixture_sdf'
-    np.testing.assert_array_equal(result.action, nominal)
-
-
-def test_recovery_target_survives_the_masked_action_boundary():
-    from scripts.train_routing_skills import prepare_skill_windows
-
-    samples = {
-        'stage': ['thread_send', 'regrasp_and_recover'],
-        'subgoal': [{'fixture_id': 'bore_0', 'center_xyz_m': [0, 0, 0], 'bore_axis_xyz': [0, 1, 0]}] * 2,
-        'fixtures': [{'poses': {}, 'axes': {}}] * 2,
-        'nodes_xyz': np.zeros((2, 17, 3)), 'nodes_vel': np.zeros((2, 17, 3)),
-        'wrist_pos': np.zeros((2, 2, 3)), 'wrist_rot': np.broadcast_to([1, 0, 0, 0], (2, 2, 4)),
-        'active_q': np.zeros((2, 2, 6)), 'per_finger_n': np.zeros((2, 2, 5)), 'palm_n': np.zeros((2, 2)),
-        'expert_action': np.zeros((2, 24)), 'action_24d': np.zeros((2, 24)),
-        'recovery': [None, ['replan']], 'failure': [None, None],
-    }
-    value = prepare_skill_windows({'radius': 0.005, 'Lg': 0.25}, samples)
-    assert value['mask'][0, :3].tolist() == [True, False, False]
-    assert value['risk_mask'][0, :3].tolist() == [True, False, False]
-    assert value['risk'][0, 0]
-    assert not value['risk_mask'][0, 1]
-
-    from dh116.rl.routing_skills import LOCAL_RESIDUAL_LAYOUT
-
-    local = prepare_skill_windows({'radius': 0.005, 'Lg': 0.25}, samples, action_layout=LOCAL_RESIDUAL_LAYOUT)
-    assert local['actions'].shape == (1, 8, 7)
-    assert local['noisy_actions'].shape == (1, 8, 7)
-    assert not np.array_equal(local['noisy_condition'], local['condition'])
-    assert local['delayed_observation'].tolist() == [False]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='native RGB arrives on CUDA')
-def test_stereo_observation_downsizes_cuda_rgb_and_keeps_actual_camera_calibration():
-    from types import SimpleNamespace
-    from dh116.rl.routing_skills import stereo_observation
-
-    image = torch.full((3, 96, 128), 0.25, device='cuda:0')
-    bore = SimpleNamespace(slot='bore_0', valid=True, center_m=np.zeros(3),
-                           axis_xyz=np.array([0., 1., 0.]), confidence=0.9)
-    wire = SimpleNamespace(tip_valid=False, tip_m=None, tip_tangent_xyz=None,
-                           points_m=np.empty((0, 3)), valid=False, visible_length_m=0., confidence=0.)
-    sensors = stereo_observation(
-        left_rgb=image, right_rgb=image + 0.25, image_valid=np.ones(2, dtype=bool),
-        intrinsics=np.array([[[80., 0., 64.], [0., 64., 48.], [0., 0., 1.]]] * 2),
-        world_from_camera=np.array([np.eye(4)] * 2), wrist_pos=np.zeros((2, 3)),
-        wrist_rot=np.array([[1., 0., 0., 0.]] * 2), active_q=np.zeros((2, 6)),
-        stage='thread_send', slot='bore_0', estimate=SimpleNamespace(bores=(bore,), wire=wire),
-    )
-    assert sensors['left_rgb'].shape == (3, 64, 96)
-    assert sensors['left_rgb'].dtype == np.uint8
-    assert np.all(sensors['left_rgb'] == 64) and np.all(sensors['right_rgb'] == 128)
-    assert sensors['image_valid'].tolist() == [True, True]
-    np.testing.assert_allclose(sensors['intrinsics'][0, :2, 2], [.5, .5])
-
-
-def test_local_wrist_rotvec_feed_round_trips_and_preserves_other_controls():
-    from dh116.rl.routing_skills import apply_routing_residual, encode_routing_residual, world_to_fixture_frame
-
-    direction = np.array([0.18, 0.95, 0.26])
-    frame = world_to_fixture_frame(np.zeros(3), direction)
-    anchor = Rotation.from_euler('xyz', [0.2, -0.3, 0.4]).as_matrix()
-    wrist = anchor @ Rotation.from_euler('XYZ', [-0.31, 0.22, 0.49]).as_matrix()
-    teacher = np.linspace(-0.28, 0.29, 24)
-    # Only the right-hand wrist plus both fixture-axis feed channels are learned.
-    nominal = np.r_[np.full(12, 0.15), teacher[12:15], np.zeros(3), np.full(3, -0.05), np.zeros(3)]
-    encoded = encode_routing_residual(teacher, frame, wrist, anchor, rotation_increment_rad=0.016)
-    decoded = apply_routing_residual(encoded, nominal, frame, wrist, anchor, rotation_increment_rad=0.016)
-    assert encoded.shape == (7,)
-    np.testing.assert_allclose(decoded[12:18], teacher[12:18], atol=2e-7)
-    np.testing.assert_allclose(decoded[21:24], teacher[21:24], atol=2e-7)
-    np.testing.assert_array_equal(decoded[:12], nominal[:12])
-    np.testing.assert_array_equal(decoded[18:21], nominal[18:21])
-    batch = torch.as_tensor(encoded, dtype=torch.float32).expand(8, 8, 7)
-    result = apply_routing_residual(batch, nominal, frame, wrist, anchor, rotation_increment_rad=0.016)
-    assert result.shape == (8, 8, 24)
-    torch.testing.assert_close(result[0, -1], torch.from_numpy(decoded).float(), atol=2e-5, rtol=1e-4)
-
-
-def test_r18_action_chunks_and_stereo_augmentation_stay_in_sensor_contract():
-    from dh116.rl.routing_skills import (
-        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, STEREO_FIELDS, augment_routing_stereo, make_routing_skill,
-    )
-
-    condition = torch.zeros(2, SKILL_CONDITION_SIZE)
-    chunk = make_routing_skill('chunk', action_layout=LOCAL_RESIDUAL_LAYOUT)
-    actions, logits = chunk(condition)
-    assert actions.shape == (2, 8, 7) and logits.shape == (2, 8)
-    diffuser = make_routing_skill('diffusion', action_layout=LOCAL_RESIDUAL_LAYOUT)
-    proposal = diffuser.propose(condition[:1], generator=torch.Generator().manual_seed(2))
-    assert proposal.shape == (8, 8, 7) and torch.isfinite(proposal).all()
-    cameras = torch.full((2, 3, 32, 32), 130, dtype=torch.uint8)
-    sensors = dict(
-        left_rgb=cameras, right_rgb=cameras, image_valid=torch.ones(2, 2, dtype=torch.bool),
-        intrinsics=torch.eye(3).repeat(2, 2, 1, 1), world_from_camera=torch.eye(4).repeat(2, 2, 1, 1),
-        proprio=torch.zeros(2, 30), subgoal=torch.zeros(2, 5), wire=torch.zeros(2, 13),
-    )
-    outputs = augment_routing_stereo(sensors, generator=torch.Generator().manual_seed(10))
-    assert outputs.keys() == STEREO_FIELDS and cameras.unique().tolist() == [130]
-    assert outputs['left_rgb'].dtype == torch.uint8 and not torch.equal(outputs['left_rgb'], cameras)
-    torch.testing.assert_close(outputs['intrinsics'], sensors['intrinsics'])
-    stereo = make_routing_skill('stereo', action_layout=LOCAL_RESIDUAL_LAYOUT)
-    stereo_action, force = stereo(outputs)
-    assert stereo_action.shape == (2, 8, 7) and force.shape == (2, 12)
-    with pytest.raises(ValueError, match='privileged'):
-        stereo(dict(outputs, contact_target=force))
-
-
-def test_paired_skill_evaluation_keeps_clean_and_noisy_takeover_cases_distinct(tmp_path):
-    from scripts.evaluate_routing import _summarize, _validate
-
-    base = dict(board='horizontal_single_bore', split='unseen_board', seed=11, micro_seed=7601,
-                micro_fixtures=1, micro_angle_profile='tabletop_v2', skill_takeover='thread_send')
-    plan = dict(policies={'expert': None}, cases=[
-        dict(base, id='send_clean', skill_perturbation='clean'),
-        dict(base, id='send_noisy', skill_perturbation='noisy'),
-    ])
-    _validate(plan)
-    rows, groups = _summarize(plan, tmp_path)
-    assert len(rows) == len(groups) == 2
-    assert {group['skill_perturbation'] for group in groups} == {'clean', 'noisy'}
-    assert all(group['skill_takeover'] == 'thread_send' and group['verified_episodes'] == 0 for group in groups)
-    plan['cases'][1]['micro_angle_profile'] = 'legacy'
-    with pytest.raises(ValueError, match='mixes geometry profiles'):
-        _validate(plan)
-
-
-def test_stereo_unqualified_validation_preserves_provenance_and_group_isolation(tmp_path):
-    import json
-
-    from dh116.rl.routing_data import file_sha256
-    from dh116.rl.routing_skills import LOCAL_RESIDUAL_LAYOUT
-    from scripts.train_routing_skills import load_stereo_data
-
-    def write(path, obj):
-        path.write_text(json.dumps(obj) + '\n')
-        return file_sha256(path)
-
-    def fixture(name, seed):
-        run = tmp_path / name
-        native = run / 'native'
-        native.mkdir(parents=True)
-        file = 'stereo_skill_lane0.npz'
-        rgb = np.full((1, 3, 16, 24), 140, dtype=np.uint8)
-        np.savez(native / file, left_rgb=rgb, right_rgb=rgb, image_valid=np.ones((1, 2), dtype=bool),
-                 intrinsics=np.zeros((1, 2, 3, 3)), world_from_camera=np.zeros((1, 2, 4, 4)),
-                 proprio=np.zeros((1, 30)), subgoal=np.zeros((1, 5)), wire=np.zeros((1, 13)),
-                 expert_local_action=np.zeros((1, 24)), expert_local_residual=np.zeros((1, 7)),
-                 contact_target=np.zeros((1, 12)), control_step=np.array([10]))
-        board_sha, calibration_sha = 'a' * 64, 'b' * 64
-        frame_sha = write(native / 'stereo_frames.jsonl', {
-            'stage': 'thread_send', 'physical_time_s': 1 / 6, 'trial': 0, 'env': 0, 'window': 10,
-            'clock': {'simulation_time': 1 / 6, 'frame_id': 10, 'render_frame_number': 10},
-            'observation': {'calibration_sha256': calibration_sha, 'bores': [{'valid': True, 'confidence': .95}]},
-        })
-        attempt_sha = write(run / 'attempt.json', {
-            'board_spec_sha256': board_sha, 'seed': seed, 'collect_stereo_skills': True,
-            'bundle_meta': {'wire_ei_n_m2': .009}, 'micro_seed': None, 'micro_fixtures': None,
-            'trials': 1, 'num_envs': 1,
-        })
-        capture = dict(source='native_tiled_reader', file=file, sha256=file_sha256(native / file), samples=1,
-                       trial=0, env_id=0, seed=seed, board_spec_sha256=board_sha, micro_seed=None,
-                       micro_fixtures=None, ei=.009, calibration_sha256=calibration_sha)
-        write(native / 'result.json', {
-            'failure': None, 'close_mode': 'normal', 'ppo_updates': 0, 'lifetime_released_before_close': True,
-            'acquisition': {'routing_control': {'stereo_skill_captures': [capture]},
-                            'perception': {'frames_sha256': frame_sha, 'calibration_sha256': calibration_sha}},
-        })
-        write(native / 'source_freeze_audit.json', {
-            'startup_checked': True, 'admissible': True, 'drift': [], 'attempt_sha256': attempt_sha,
-        })
-        write(run / 'process_exit.json', {'returncode': -11})
-        write(native / 'app_close_returned.json', {'app_close_returned': True})
-        return run
-
-    fit, validation = fixture('fit', 51), fixture('validation', 52)
-    settings = dict(stride=1, device='cpu', unqualified_train=(fit,), action_layout=LOCAL_RESIDUAL_LAYOUT)
-    partitions, audit, sources = load_stereo_data([], [], [], unqualified_val=(validation,), **settings)
-    assert audit['train']['origins'] == audit['val']['origins'] == 1
-    assert partitions['val']['expert_local_residual'].shape == (1, 8, 7)
-    assert [row['split'] for row in sources] == ['train', 'val']
-    assert all(row['process_exit'] == -11 and not row['qualification'] for row in sources)
-    assert not (validation / 'routing_receipt.json').exists()
-    with pytest.raises(ValueError, match='shares a training initial condition'):
-        load_stereo_data([], [], [], unqualified_val=(fit,), **settings)
-    with pytest.raises(ValueError, match='overlaps a holdout'):
-        load_stereo_data([], [], [52], unqualified_val=(validation,), **settings)
-
-
-def test_recovery_calibration_chooses_threshold_for_next_window_events():
-    from scripts.train_routing_skills import _best_recovery_threshold
-
-    scores = np.array([.02, .04, .16, .20, .24, .65])
-    labels = np.array([False, False, True, True, False, False])
-    threshold = _best_recovery_threshold(scores, labels)
-    assert threshold == pytest.approx(.16)
-    predicted = scores >= threshold
-    assert np.count_nonzero(predicted & labels) == 2
-    assert np.count_nonzero(predicted) == 4
-    assert _best_recovery_threshold(scores, np.zeros_like(labels)) is None
-
-
-def test_recovery_requires_consecutive_windows_and_hysteresis():
-    from dh116.rl.routing_skills import RoutingRecoveryGate
-
-    gate = RoutingRecoveryGate()
-    for step, signal in enumerate((True, False, True, True, True)):
-        assert gate.update(step, 'thread_send', high=signal, keep=signal) == (step == 4)
-    assert gate.update(5, 'thread_send', high=False, keep=True)
-    assert gate.update(6, 'thread_send', high=False, keep=False)
-    assert not gate.update(7, 'thread_send', high=False, keep=False)
-    assert not gate.update(9, 'thread_send', high=True, keep=True)
-    assert not gate.update(10, 'thread_send', high=True, keep=True)
-    assert not gate.update(11, 'thread_bypass', high=True, keep=True)
-
-
-
-def test_h8_validation_applies_the_same_recovery_debounce_as_deployment():
-    from scripts.train_routing_skills import _confirmed_recovery_windows
-
-    scores = np.array([.95, .80, .95, .70, .70, .70, .66, .30, .30])
-    start = np.array([True, False, True, False, False, False, False, False, False])
-    assert _confirmed_recovery_windows(scores, start, .70).tolist() == [
-        False, False, False, False, True, True, True, True, False,
-    ]
-
-
-
-def test_h8_calibration_caps_persistent_false_positive_rate():
-    from scripts.train_routing_skills import _best_confirmed_recovery_threshold, _confirmed_recovery_windows
-
-    scores = np.full(12, .8)
-    labels = np.arange(12) == 4
-    known = np.ones(12, dtype=bool)
-    start = np.arange(12) == 0
-    threshold = _best_confirmed_recovery_threshold(scores, labels, known, start)
-    selected = _confirmed_recovery_windows(scores, start, threshold)
-    assert not selected[~labels].any()
-
-
-def test_r21_guidance_descends_real_fgn_cost_without_privileged_features():
-    from functools import partial
-
-    from test_core_cosserat_fgn import _state
-    from dh116.rl.cosserat_fgn import CosseratFGN
-    from dh116.rl.routing_skills import (
-        PhysicsGuidance, apply_routing_residual, diffusion_sensor_state, world_to_fixture_frame,
-    )
-
-    torch.manual_seed(21)
-    raw = _state()
-    state = {key: value for key, value in raw.items()
-             if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
-    with pytest.raises(ValueError, match='privileged'):
-        diffusion_sensor_state(dict(state, per_finger_n=raw['per_finger_n']))
-    sensors = diffusion_sensor_state(state)
-    for key in ('per_finger_n', 'palm_n', 'contact_normal'):
-        assert not sensors[key].count_nonzero()
-    assert sensors['pad_contact_proximity'].max() > 0
-    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval()
-    frame = torch.as_tensor(world_to_fixture_frame([0., 0., 0.], [0., 1., 0.]), dtype=torch.float32)
-    decode = partial(apply_routing_residual, nominal=torch.zeros(24), frame=frame,
-                     right_wrist_rot=torch.eye(3), right_anchor_rot=torch.eye(3))
-    with torch.no_grad():
-        guidance = PhysicsGuidance(model, sensors, decode, bore_index=0, stage='thread_send')
-    blocks = torch.zeros(3, 8, 7, requires_grad=True)
-    cost = guidance.cost(blocks)
-    gradient, = torch.autograd.grad(cost.sum(), blocks)
-    assert torch.isfinite(gradient).all() and gradient.abs().max() > 1e-6
-    assert gradient[:, 1:].abs().max() > 1e-6
-    refined = guidance.step(blocks, 0.075)
-    assert torch.isfinite(refined).all() and not refined.requires_grad
-    assert (guidance.cost(refined) < cost).all()
-
-
-def test_r21_guided_batch_encodes_once_and_keeps_native_guard():
-    from functools import partial
-    from time import perf_counter
-
-    from test_core_cosserat_fgn import _state
-    from dh116.rl.cosserat_fgn import CosseratFGN
-    from dh116.rl.routing_mpc import RoutingMPC
-    from dh116.rl.routing_skills import (
-        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, apply_routing_residual, choose_diffusion,
-    )
-
-    torch.manual_seed(22)
-    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
-    raw = _state(81)
-    sensors = {key: value.to(device) for key, value in raw.items()
-               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
-    model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval().to(device)
-    actor = RoutingDDIM(action_layout=LOCAL_RESIDUAL_LAYOUT).eval().to(device)
-    mpc = RoutingMPC(model, latency_limit_ms=5000.)
-    frame = torch.eye(3, device=device)
-    base = torch.zeros(24, device=device)
-    condition = torch.zeros(1, SKILL_CONDITION_SIZE, device=device)
-    decode = partial(apply_routing_residual, nominal=base, frame=frame, right_wrist_rot=frame, right_anchor_rot=frame)
-    encodes = []
-    handle = model.rod_encoder.register_forward_pre_hook(lambda *_: encodes.append(True))
-    calls = []
-    def guard(action, prediction):
-        assert np.isfinite(prediction).all()
-        calls.append(action)
-        return 'native_fixture_sdf'
-    try:
-        result = choose_diffusion(
-            actor, condition, frame, mpc, sensors, np.zeros(24), stage='thread_send',
-            bore_index=0, guard=guard, decode_chunk=decode, nominal_tensor=base,
-            generator=torch.Generator(device=device).manual_seed(4),
-            mode='physics_guided_diffusion', started_at=perf_counter(),
-        )
-    finally:
-        handle.remove()
-    assert len(encodes) == 1 and result.candidates == 7
-    np.testing.assert_array_equal(result.action, np.zeros(24))
-    assert all(parameter.grad is None for parameter in model.parameters())
-    pure = choose_diffusion(
-        actor, condition, frame, None, sensors, np.zeros(24), stage='thread_send', bore_index=0,
-        guard=guard, decode_chunk=decode, nominal_tensor=base,
-        generator=torch.Generator(device=device).manual_seed(4), mode='unguided_diffusion', deadline_ms=5000.,
-    )
-    assert pure.reason == 'native_fixture_sdf' and calls
-    np.testing.assert_array_equal(pure.action, np.zeros(24))
-
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='guided replay requires CUDA')
-def test_r21_guided_cuda_replay_uses_live_scene_in_the_decision_budget():
-    from time import perf_counter
-
-    from test_core_cosserat_fgn import _state
-    from dh116.rl.cosserat_fgn import CosseratFGN
-    from dh116.rl.routing_mpc import RoutingMPC
-    from dh116.rl.routing_skills import (
-        LOCAL_RESIDUAL_LAYOUT, SKILL_CONDITION_SIZE, RoutingDDIM, _guided_cuda_payload,
-    )
-
-    device = torch.device('cuda:0')
-    torch.manual_seed(21)
-    raw = _state(81)
-    observation = {key: value.to(device) for key, value in raw.items()
-                   if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
-    world = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True).eval().to(device)
-    diffusion = RoutingDDIM(action_layout=LOCAL_RESIDUAL_LAYOUT).eval().to(device)
-    mpc = RoutingMPC(world)
-    frame = torch.eye(3, device=device)
-    controls = (torch.zeros(24, device=device), frame, frame, frame)
-    condition = torch.zeros(1, SKILL_CONDITION_SIZE, device=device)
-    durations = []
-    payloads = []
-    for i in range(10):
-        start = perf_counter()
-        payload, _ = _guided_cuda_payload(
-            diffusion, mpc, observation, condition, controls, stage='thread_send', bore_index=0,
-            active_pegs=(), expect_crossing=False, generator=torch.Generator(device=device).manual_seed(43),
-        )
-        payloads.append(payload.cpu())
-        if i >= 2:
-            durations.append((perf_counter() - start) * 1000.)
-        if i == 0:
-            observation['nodes_xyz'] = observation['nodes_xyz'] + .004
-    assert len(mpc.guidance_graphs) == 1 and all(mpc.guidance_graphs.values())
-    assert torch.isfinite(payloads[-1]).all()
-    assert not torch.equal(payloads[0], payloads[1])
-    assert np.percentile(durations, 95) < 16.7, durations
-
-
-def test_r22_guided_bore_buffer_has_outward_gradient_before_contact():
-    from dh116.rl.routing_skills import _guided_bore_penalty
-
-    sdf = torch.full((2, 2, 3, 6), .010)
-    sdf[0, 0, 1, 4] = .00520
-    sdf[1, 0, 1, 4] = .00540
-    sdf[:, 0, 1, 5] = .00510
-    sdf.requires_grad_()
-    penalty = _guided_bore_penalty(sdf, .005, bore_index=0)
-    gradient, = torch.autograd.grad(penalty.sum(), sdf)
-
-    assert penalty[0] > 0. and penalty[1] == 0.
-    assert gradient[0, 0, 1, 4] < 0.
-    assert gradient.count_nonzero() == 1
-
-
-def test_r22_noisy_guidance_bounds_each_reverse_step_more_tightly():
-    from dh116.rl.routing_skills import PhysicsGuidance
-
-    actions = torch.ones(2, 8, 7)
-    clean = object.__new__(PhysicsGuidance)
-    noisy = object.__new__(PhysicsGuidance)
-    clean.noisy_observation = False
-    noisy.noisy_observation = True
-    clean.cost = noisy.cost = lambda proposed: proposed.square().flatten(1).sum(-1)
-
-    for last in (False, True):
-        clean_refined = clean.denoise_step(actions, last=last)
-        noisy_refined = noisy.denoise_step(actions, last=last)
-        assert (clean_refined < noisy_refined).all()
-        assert (noisy_refined < actions).all()
-        clean_displacement = (actions - clean_refined).flatten(1).norm(dim=-1)
-        noisy_displacement = (actions - noisy_refined).flatten(1).norm(dim=-1)
-        assert (noisy_displacement < 0.7 * clean_displacement).all()
-
-
-def test_r22_guided_send_objective_feeds_past_nominal_exposure():
-    from dh116.rl.routing_skills import GUIDED_HANDOFF_RESERVE_M, _diffusion_feed_loss
-
-    # The learned trajectory has reached the nominal 30 mm exposure.
-    state = {'nodes_xyz': torch.tensor([[[0., .034, 0.]]])}
-    positions = torch.tensor([[[[0., .034, 0.]]]], requires_grad=True)
-    fixture = torch.zeros(13)
-    fixture[10] = .002
-    axis = torch.tensor([0., 1., 0.])
-    normal = _diffusion_feed_loss(positions, state, fixture, axis, 'thread_send')
-    guided = _diffusion_feed_loss(
-        positions, state, fixture, axis, 'thread_send', exposure_margin_m=GUIDED_HANDOFF_RESERVE_M,
-    )
-    gradient, = torch.autograd.grad(guided.sum(), positions)
-
-    assert normal.item() == 0. and guided.item() > 0.
-    assert gradient[0, -1, -1, 1] < 0.
-
-
-
-def test_guided_ddim_guides_all_four_reverse_steps():
-    from dh116.rl.routing_skills import CHUNK_HORIZON, RoutingDDIM, SKILL_CONDITION_SIZE
-
-    calls = []
-
-    class Guide:
-        def denoise_step(self, local, *, last):
-            calls.append(last)
-            return local
-
-    model = RoutingDDIM().eval()
-    model.propose(torch.zeros(1, SKILL_CONDITION_SIZE), candidates=1, guidance=Guide(),
-                  initial_noise=torch.zeros(1, CHUNK_HORIZON, model.action_dim))
-    assert calls == [False, False, False, True]
-
-
-def test_guided_action_chunk_keeps_live_grip_and_rechecks_live_sweep():
-    from dh116.rl.routing_skills import GuidedRoutingHorizon
-
-    plan = GuidedRoutingHorizon()
-    axes = np.array([0., 1., 0.])
-    nominal = np.zeros(24)
-    nominal[:12] = .25
-    nominal[12:15] = [.18, -.3, -.12]
-    nominal[18:21] = [.05, 0., -.05]
-    proposed = np.full((2, 24), .4)
-    forecasts = np.full((2, 4, 81, 3), .0001)
-    plan.start(24, ('thread_send', 'bore_0'), (proposed, forecasts))
-    nodes = np.full((81, 3), .035)
-    verified = []
-
-    def guard(action, future):
-        verified.append((action, future))
-        return 'native_bore_sweep' if len(verified) == 2 else None
-
-    action, reason = plan.take(25, ('thread_send', 'bore_0'), nominal, axes, nodes, guard)
-    assert reason == 'applied'
-    np.testing.assert_array_equal(action[:12], nominal[:12])
-    np.testing.assert_array_equal(action[18:21], nominal[18:21])
-    np.testing.assert_allclose(action[12:15], [.18, .4, -.12])
-    np.testing.assert_allclose(verified[0][1], np.broadcast_to(nodes + .0001, (4, 81, 3)))
-    assert plan.take(26, ('thread_send', 'bore_0'), nominal, axes, nodes, guard)[1] == 'native_bore_sweep'
-    assert not plan.ready(27, ('thread_send', 'bore_0'))
-    plan.start(30, ('thread_send', 'bore_0'), (proposed, forecasts))
-    assert not plan.ready(31, ('thread_send', 'bore_1'))
-    assert not plan.ready(32, ('thread_send', 'bore_0'))
-
-
-
-def test_guided_shield_brake_preserves_live_grip_and_stops_feed():
-    from dh116.rl.routing_skills import guided_hold_action
-
-    nominal = np.linspace(-.4, .4, 24)
-    axis = np.array([.6, .8, 0.])
-    brake = guided_hold_action(nominal, axis)
-    np.testing.assert_array_equal(brake[:12], nominal[:12])
-    np.testing.assert_array_equal(brake[18:21], nominal[18:21])
-    np.testing.assert_allclose(brake[12:15] @ axis, 0., atol=1e-15)
-    np.testing.assert_allclose(np.cross(brake[12:15], axis), np.cross(nominal[12:15], axis))
-    np.testing.assert_array_equal(brake[15:18], 0.)
-    np.testing.assert_array_equal(brake[21:24], 0.)
-
-
-def test_guided_horizon_hard_limit_applies_only_to_executed_prefix():
-    from dh116.rl.routing_skills import _diffusion_bore_clear
-
-    intrusion = torch.zeros(3, 8, 4)
-    intrusion[0, 7, 1] = .003
-    intrusion[1, 2, 0] = .000151
-    intrusion[2, 0, 1] = .00015
-    assert _diffusion_bore_clear(intrusion, guided=True).tolist() == [True, False, True]
-    assert _diffusion_bore_clear(intrusion, guided=False).tolist() == [False, False, True]
-
-
-def test_guided_physics_proposal_begins_at_zero_and_skips_denoiser():
-    from dh116.rl.routing_skills import RoutingDDIM, SKILL_CONDITION_SIZE, CHUNK_HORIZON
-
-    states = []
-
-    class Guide:
-        def denoise_step(self, local, *, last):
-            states.append(local[-1].clone())
-            return local + .01
-
-    actor = RoutingDDIM().eval()
-    proposed = actor.propose(torch.zeros(1, SKILL_CONDITION_SIZE), candidates=2,
-                             guidance=Guide(), physics_candidate=True)
-    assert proposed.shape == (3, CHUNK_HORIZON, actor.action_dim)
-    for index, state in enumerate(states):
-        torch.testing.assert_close(state, torch.full_like(state, .01 * index))
-    torch.testing.assert_close(proposed[-1], torch.full_like(proposed[-1], .04))
-
-
-def test_guided_shield_tries_measured_recenter_retreat_then_hold():
-    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
-
-    grip = np.full(12, .2)
-    nodes = np.array([[0., -.15, 0.], [.001, -.07, 0.], [.0025, .001, 0.]])
-    primitives = tuple(guided_shield_primitives(
-        grip, nodes, np.zeros_like(nodes), np.array([0., .08, .15]),
-        left_grasp_s=0., right_grasp_s=.08, bore_center=np.zeros(3),
-        bore_axis=np.array([0., 1., 0.]), wrist_step_m=.004,
-    ))
-    assert [p[0] for p in primitives] == [
-        'guided_shield_recenter', 'guided_shield_retreat', 'guided_shield_retreat_side_positive',
-        'guided_shield_retreat_side_negative', 'guided_shield_retreat_axial', 'guided_shield_hold',
-    ]
-    for _, proposed, forecast in primitives:
-        np.testing.assert_array_equal(proposed[:12], grip)
-        np.testing.assert_array_equal(proposed[18:], 0.)
-        assert forecast.dtype == np.float64 and forecast.shape[1:] == nodes.shape
-        assert np.linalg.norm(proposed[15:18]) <= 1. + 1.e-12
-    np.testing.assert_allclose(primitives[0][1][15:18], [-.5, 0., 0.], atol=1e-14)
-    assert primitives[1][1][16] < -.90
-    assert primitives[2][1][17] * primitives[3][1][17] < 0.
-    np.testing.assert_allclose(primitives[4][1][15:18], [0., -1., 0.], atol=1e-14)
-    np.testing.assert_array_equal(primitives[-1][1][12:], 0.)
-
-    def guard(action, _forecast):
-        return 'native_bore_sweep' if not action[16] else None
-
-    action, reason, rejected = resolve_guided_action(primitives, guard)
-    assert reason == 'guided_shield_retreat'
-    assert rejected == {'guided_shield_recenter': 'native_bore_sweep'}
-    np.testing.assert_allclose(action, primitives[1][1])
-    action, reason, rejected = resolve_guided_action(primitives, lambda *_: 'native_bore_sweep')
-    assert reason == 'guided_shield_stop'
-    assert len(rejected) == len(primitives)
-    np.testing.assert_array_equal(action, np.zeros(24))
-
-
-def test_guided_progress_requires_in_bore_centered_wire_and_keeps_fallbacks():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    options = dict(left_grasp_s=0., right_grasp_s=.08, bore_center=np.zeros(3),
-                   bore_axis=np.array([0., 1., 0.]), bore_half_thickness_m=.003, wrist_step_m=.004)
-    rod = np.array([[0., -.15, 0.], [0., -.07, 0.], [.001, .001, 0.]])
-    def propose(nodes):
-        return list(guided_shield_primitives(np.zeros(12), nodes, np.zeros_like(nodes),
-                                             np.array([0., .08, .15]), **options))
-
-    proposals = propose(rod)
-    reason, command, _ = proposals[0]
-    assert reason == 'guided_shield_progress'
-    assert .25 <= command[16] <= .35
-    assert command[15] < 0. and command[13] > 0.
-    assert proposals[1][0] == 'guided_shield_recenter' and proposals[1][1][16] == 0.
-    exited = np.array([[0., -.15, 0.], [0., .012, 0.], [.006, .017, 0.]])
-    assert propose(exited)[0][0] == 'guided_shield_progress'
-    for offset in ([.003, 0., 0.], [0., -.012, 0.], [0., .049, 0.]):
-        assert all(row[0] != 'guided_shield_progress' for row in propose(rod + offset))
-
-
-def test_guided_batch_bore_prescreen_skips_only_witnessed_candidates():
-    from dh116.physics.bore import BoreSpec
-    from dh116.rl.routing_mpc import bore_sweep_sample_clear, predict_bore_motion_clear
-    from dh116.rl.routing_skills import resolve_guided_action
-
-    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
-    nodes = np.array([[0., -.006, 0.], [0., -.002, 0.], [0., .002, 0.], [0., .006, 0.]])
-    bad = (nodes + [.004, 0., 0.])[None]
-    clear = (nodes + [.001, 0., 0.])[None]
-    assert bore_sweep_sample_clear(nodes, np.concatenate((bad, clear)), (bore,), .005).tolist() == [False, True]
-
-    exact = []
-    def final(_action, proposal):
-        exact.append(proposal)
-        return None if predict_bore_motion_clear(nodes, proposal, (bore,), .005) else 'native_bore_sweep'
-
-    _action, reason, failed = resolve_guided_action(
-        [('bad', np.zeros(24), bad), ('safe', np.zeros(24), clear)],
-        final, prefilter=lambda p: bore_sweep_sample_clear(nodes, p, (bore,), .005),
-    )
-    assert reason == 'safe' and failed == {'bad': 'native_bore_sweep_sample'} and len(exact) == 1
-
-
-
-def test_guided_shield_allows_physical_clearance_inside_virtual_margin():
-    from dh116.physics.bore import BoreSpec
-    from dh116.rl.routing_mpc import predict_bore_motion_clear
-    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
-
-    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
-    # Straight segment through the actual bore with .1 mm radial clearance.
-    nodes = np.array([[.0029, -.008, 0.], [.0029, .008, 0.]])
-    assert predict_bore_motion_clear(nodes, nodes, (bore,), .005)
-    assert not predict_bore_motion_clear(nodes, nodes, (bore,), .0054)
-    primitives = guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), np.array([0., .016]),
-        left_grasp_s=0., right_grasp_s=.012, bore_center=np.zeros(3),
-        bore_axis=np.array([0., 1., 0.]), wrist_step_m=.004,
-    )
-
-    def physical_guard(action, forecast):
-        if action[12:].any():
-            return 'native_fixture_sdf'
-        return None if predict_bore_motion_clear(nodes, forecast, (bore,), .005) else 'native_bore_sweep'
-
-    action, reason, _ = resolve_guided_action(primitives, physical_guard)
-    assert reason == 'guided_shield_hold'
-    np.testing.assert_array_equal(action, np.zeros(24))
-
-
-def test_guided_approach_slows_feed_until_tip_can_clear_aperture():
-    from dh116.rl.routing_skills import _guided_approach_commands
-
-    cmd = torch.zeros((1, 8, 24))
-    cmd[..., 13] = -.15
-    cmd[..., 15] = .07
-    cmd[..., 16] = .25
-    fixtures = torch.zeros((1, 6, 13))
-    fixtures[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .005])
-    state = dict(fixtures=fixtures, material=torch.tensor([[.005]]),
-                 nodes_xyz=torch.tensor([[[.004, -.012, 0.]]]))
-    limited = _guided_approach_commands(cmd, state, 0)
-    torch.testing.assert_close(limited[..., 13], cmd[..., 13])
-    torch.testing.assert_close(limited[..., 15], cmd[..., 15])
-    assert not limited[..., 16].count_nonzero()
-    state['nodes_xyz'][0, 0, 0] = 0.
-    torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)
-    state['nodes_xyz'][0, 0] = torch.tensor([.004, .020, 0.])
-    torch.testing.assert_close(_guided_approach_commands(cmd, state, 0), cmd)
-
-def test_guided_feed_uses_the_rod_inside_the_bore_after_the_tip_emerges():
-    from dh116.rl.routing_skills import _guided_approach_commands
-
-    command = torch.zeros((1, 8, 24))
-    geometry = torch.zeros((1, 6, 13))
-    geometry[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .003])
-    # A free end beyond the exit can droop laterally even when the bore is clear.
-    points = torch.tensor([[[0., -.01, 0.], [0., .008, 0.], [.012, .022, 0.]]])
-    state = dict(fixtures=geometry, material=torch.tensor([[.005]]), nodes_xyz=points)
-    centered = _guided_approach_commands(command, state, 0)
-    assert (centered[..., 16] >= .12).all()
-    assert (centered[..., 13] >= .07).all()
-
-    retreat = command.clone()
-    retreat[..., 16] = -.20
-    backed = _guided_approach_commands(retreat, state, 0)
-    torch.testing.assert_close(backed[..., 16], retreat[..., 16])
-
-    state['nodes_xyz'] = points + torch.tensor([.004, 0., 0.])
-    blocked = _guided_approach_commands(command, state, 0)
-    assert not blocked[..., 12:18].any()
-
-def test_guided_compact_left_support_lifts_before_it_enters_the_fixture_envelope():
-    from dh116.rl.routing_skills import _guided_approach_commands
-
-    command = torch.zeros((1, 8, 24))
-    fixtures = torch.zeros((1, 6, 13))
-    fixtures[0, 4, [4, 8, 10]] = torch.tensor([1., .008, .003])
-    fixtures[0, 1, [2, 6, 9]] = torch.tensor([.578, 1., .045])
-    state = dict(fixtures=fixtures, material=torch.tensor([[.005]]),
-                 nodes_xyz=torch.tensor([[[0., -.025, 0.], [0., -.008, 0.]]]),
-                 wrist_pos=torch.tensor([[[0., 0., .528], [0., 0., .55]]]))
-    corrected = _guided_approach_commands(command, state, 0)
-    assert (corrected[..., 14] > .1).all()
-    state['wrist_pos'][0, 0, 2] = .55
-    assert not _guided_approach_commands(command, state, 0)[..., 14].any()
-    state['wrist_pos'][0, 0, 2] = .528
-    fixtures[0, 1, 9] = .155
-    assert not _guided_approach_commands(command, state, 0)[..., 14].any()
-
-
-
-def test_guided_ranks_padded_bore_witnesses_before_exact_guard(monkeypatch):
-    from test_core_cosserat_fgn import _state
-    from dh116.physics.bore import BoreSpec
-    from dh116.rl import routing_skills as skills
-    from dh116.rl.routing_mpc import bore_sweep_sample_clear
-
-    class Actor:
-        action_layout = skills.LEGACY_ACTION_LAYOUT
-
-        def propose(self, _condition, **kwargs):
-            assert kwargs['physics_candidate']
-            return torch.zeros(7, skills.CHUNK_HORIZON, 24)
-
-    class MPC:
-        latency_limit_ms = 5000.
-        risk_aware = True
-        calibration = {}
-
-        def __init__(self):
-            from dh116.rl.cosserat_fgn import CosseratFGN
-
-            self.model = CosseratFGN(architecture='v2', position_model='cv_residual', action_chunk=True)
-
-    # The actual cable is clear. The first padded forecast hits the bore wall,
-    # while the second proposal moves the same four ensemble members inward.
-    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=(0., 1., 0.), inner_radius_m=.008, axial_thickness_m=.006)
-    nodes = np.stack((np.full(81, .0027), np.linspace(-.015, .015, 81), np.zeros(81)), axis=-1)
-    moved = np.repeat(np.stack((nodes + [.0003, 0., 0.], nodes - [.0004, 0., 0.]))[:, None], 4, axis=1)
-    assert bore_sweep_sample_clear(nodes, moved.reshape(-1, 81, 3), (bore,), .005).all()
-    rows = np.zeros((2, 5 + skills.GUIDED_EXECUTION_WINDOWS * 24 + 4 * 81 * 3 * skills.GUIDED_EXECUTION_WINDOWS),
-                    dtype=np.float32)
-    rows[:, :3] = 1.
-    rows[:, 5 + 15] = [0.10, 0.20]
-    start = 5 + skills.GUIDED_EXECUTION_WINDOWS * 24
-    rows[:, start:start + 4 * 81 * 3] = moved.reshape(2, -1)
-    monkeypatch.setattr(skills, '_rank_diffusion_candidates', lambda *args, **kwargs: (torch.from_numpy(rows), .012))
-
-    exact_calls = []
-    prefilter_calls = []
-
-    def exact(action, forecast):
-        exact_calls.append((action[15], forecast.shape))
-        return None
-
-    def prefilter(forecasts):
-        prefilter_calls.append(forecasts.shape)
-        return bore_sweep_sample_clear(nodes, forecasts, (bore,), .0054)
-
-    raw = _state(81)
-    sensors = {key: value for key, value in raw.items()
-               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
-    result = skills.choose_diffusion(
-        Actor(), torch.zeros(1, skills.SKILL_CONDITION_SIZE), torch.eye(3), MPC(), sensors, np.zeros(24),
-        stage='thread_send', bore_index=0, guard=exact, mode='physics_guided_diffusion',
-        bore_prefilter=prefilter,
-    )
-    assert prefilter_calls == [(8, 81, 3)]
-    assert len(exact_calls) == 1
-    assert exact_calls[0][0] == pytest.approx(.20)
-    assert exact_calls[0][1] == (4, 81, 3)
-    assert result.applied and result.action[15] == pytest.approx(.20)
-
-
-
-def test_guided_graph_eager_fallback_builds_proximity_from_raw_sensors(monkeypatch):
-    from types import SimpleNamespace
-
-    from test_core_cosserat_fgn import _state
-    from dh116.rl import routing_skills as skills
-
-    class MissingGraph(dict):
-        def __contains__(self, key):
-            return True
-
-        def __getitem__(self, key):
-            return None
-
-    model = SimpleNamespace(action_dim=7)
-    model.propose = lambda *_args, **_kwargs: torch.zeros(7, skills.CHUNK_HORIZON, 7)
-
-    observed = []
-
-    def guidance(_model, sensors, _decode, **_kwargs):
-        observed.append(sensors)
-        return None
-
-    monkeypatch.setattr(skills, 'PhysicsGuidance', guidance)
-    monkeypatch.setattr(skills, '_rank_diffusion_candidates', lambda *_args, **_kwargs: (torch.zeros(2, 5), .01))
-    raw = _state(81)
-    sensors = {key: value for key, value in raw.items()
-               if key not in ('per_finger_n', 'palm_n', 'contact_normal', 'anchor_s', 'anchor_xyz')}
-    mpc = SimpleNamespace(model=None, guidance_graphs=MissingGraph(), calibration={})
-    basis = torch.eye(3)
-    controls = torch.zeros(24), basis, basis, basis
-    skills._guided_cuda_payload(
-        model, mpc, sensors, torch.zeros(1, skills.SKILL_CONDITION_SIZE), controls,
-        stage='thread_send', bore_index=0, active_pegs=(), expect_crossing=False, generator=None,
-    )
-    actual, = observed
-    expected = skills.diffusion_sensor_state(sensors)
-    assert actual.keys() == expected.keys()
-    assert 'pad_contact_proximity' not in sensors
-    for key in expected:
-        torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
-
-
-def test_guided_compact_rescue_certifies_a_right_only_escape():
-    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
-
-    stations = np.linspace(0., 1., 81)
-    nodes = np.column_stack((np.full(81, .002), stations - .9, np.zeros(81)))
-    grip = np.full(12, .12)
-    primitives = guided_shield_primitives(
-        grip, nodes, np.zeros_like(nodes), stations, left_grasp_s=.43, right_grasp_s=.85,
-        bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]), bore_lateral=np.array([1., 0., 0.]),
-        wrist_step_m=.25 / 60., bore_half_thickness_m=.002, compact_rescue_only=True,
-    )
-
-    def guard(command, forecast):
-        np.testing.assert_array_equal(command[:12], grip)
-        np.testing.assert_array_equal(command[12:15], np.zeros(3))
-        assert np.linalg.norm(command[15:18]) <= 1.
-        assert forecast.shape == (2, 81, 3)
-        return 'native_bore_sweep' if np.linalg.norm(command[15:18]) < .65 else None
-
-    chosen, reason, rejected = resolve_guided_action(primitives, guard)
-    assert reason.startswith('guided_shield_retreat_compact_')
-    assert np.any(chosen[15:18])
-    assert all(value == 'native_bore_sweep' for value in rejected.values())
-
-
-def test_guided_soft_overhang_centers_upward_while_advancing_before_the_inlet():
-    from dh116.physics.bore import BoreSpec
-    from dh116.rl.routing_mpc import predict_bore_motion_clear
-    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
-
-    axis = np.array([0., 1., 0.])
-    bore = BoreSpec(center_m=(0., 0., 0.), axis_xyz=tuple(axis), inner_radius_m=.008, axial_thickness_m=.004)
-    stations = np.linspace(0., .15, 4)
-    nodes = np.array([[0., -.15, 0.], [0., -.10, 0.], [0., -.055, -.0005], [0., -.008, -.0035]])
-
-    def select(positions):
-        return resolve_guided_action(
-            guided_shield_primitives(
-                np.zeros(12), positions, np.zeros_like(positions), stations,
-                left_grasp_s=.04, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=axis,
-                wrist_step_m=.004, bore_half_thickness_m=.002,
-            ),
-            lambda action, proposal: (None if predict_bore_motion_clear(positions, proposal, (bore,), .005)
-                                      else 'native_bore_sweep'),
-        )
-
-    action, _reason, _ = select(nodes)
-    assert action[16] > 0. and action[17] > 0.
-    level = nodes.copy()
-    level[:, 2] = nodes[-1, 2]
-    action, _reason, _ = select(level)
-    assert action[16] == 0.
-
-
-def test_stalled_soft_overhang_bounds_the_sag_fan_without_losing_slow_feed():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    nodes = np.array([[0., -.13, 0.], [0., -.09, 0.], [0., -.04, -.001], [0., -.009, -.004]])
-    primitives = tuple(guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), np.linspace(0., .15, 4),
-        left_grasp_s=.02, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
-        bore_half_thickness_m=.002, wrist_step_m=.004, stalled_recenter=True,
-    ))
-    advancing = [action for _, action, _ in primitives if action[16] > 0.]
-    assert len(advancing) <= 3
-    assert any(0. < action[16] <= .13 and action[17] > 0. for action in advancing)
-    assert any(np.all(action[12:] == 0.) for _, action, _ in primitives)
-
-
-def test_compact_escape_fan_skips_near_duplicate_wrist_steps():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    stations = np.linspace(0., 1., 81)
-    nodes = np.column_stack((np.full(81, -.0039875), stations - .9, np.zeros(81)))
-    wrist_step_m = .004
-    primitives = guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), stations,
-        left_grasp_s=.43, right_grasp_s=.85, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
-        bore_lateral=np.array([1., 0., 0.]), bore_half_thickness_m=.002,
-        wrist_step_m=wrist_step_m, compact_rescue_only=True,
-    )
-    steps = np.stack([action[15:18] * wrist_step_m for _, action, _ in primitives])
-    assert np.count_nonzero(np.linalg.norm(steps - [.004, 0., 0.], axis=1) < .000025) == 1
-    assert np.any(steps[:, 0] < -.0039)
-
-
-def test_guided_soft_overhang_can_use_slower_feed_when_first_sweep_is_rejected():
-    from dh116.rl.routing_skills import guided_shield_primitives, resolve_guided_action
-
-    nodes = np.array([[0., -.13, 0.], [0., -.09, 0.], [0., -.04, -.001], [0., -.009, -.004]])
-    checked = []
-    def guard(action, forecast):
-        checked.append(action)
-        # A fixture guard may reject the higher-speed translation envelope.
-        return 'native_fixture_sdf' if action[16] > .20 else None
-
-    action, reason, _ = resolve_guided_action(
-        guided_shield_primitives(
-            np.zeros(12), nodes, np.zeros_like(nodes), np.linspace(0., .15, 4),
-            left_grasp_s=.02, right_grasp_s=.05, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
-            bore_half_thickness_m=.002, wrist_step_m=.004,
-        ),
-        guard,
-    )
-    assert len(checked) >= 2 and 0. < action[16] <= .20
-    assert action[17] > 0. and reason != 'guided_shield_stop'
-
-
-def test_nonprogress_escapes_require_exact_sweep_without_progress_prefilter():
-    from dh116.rl.routing_skills import resolve_guided_action
-
-    axis = np.array([0., 1., 0.])
-    nodes = np.array([[[0., .01, .1], [0., .02, .1]]])
-    progress, retreat, recenter = np.zeros((3, 24))
-    progress[16], retreat[16], recenter[15] = .3, -.4, .2
-    sampled = []
-    exact = []
-
-    def prefilter(forecasts):
-        sampled.extend(forecasts)
-        return np.zeros(len(forecasts), dtype=bool)
-
-    def guard(action, forecast):
-        exact.append(action)
-        return 'native_bore_sweep' if action is retreat else None
-
-    action, reason, rejected = resolve_guided_action(
-        (('advance', progress, nodes), ('retreat', retreat, nodes), ('recenter', recenter, nodes)),
-        guard, prefilter=prefilter, progress_axis=axis,
-    )
-
-    assert len(sampled) == 1
-    np.testing.assert_array_equal(exact, [retreat, recenter])
-    np.testing.assert_array_equal(action, recenter)
-    assert reason == 'recenter'
-    assert rejected == {'advance': 'native_bore_sweep_sample', 'retreat': 'native_bore_sweep'}
-
-
 def test_sdk_pull_table_contacts_use_lane_owner_not_solver_substep():
     from dh116.rl.routing import _sdk_pull_table_loads
 
@@ -1183,22 +89,6 @@ def test_practical_bore_guard_certifies_minor_wall_rub_but_rejects_deep_interfer
     assert not predict_bore_motion_clear(safe, blocked, (bore,), .005, penetration_limit_m=.00125)
 
 
-def test_cooperative_feed_follows_the_upstream_material_without_reversing_on_retreat():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    station = np.linspace(0., 1., 81)
-    nodes = np.column_stack((np.full(81, .001), .35 * station - .34, np.zeros(81)))
-    moves = dict((reason, (action, prediction)) for reason, action, prediction in guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), station,
-        left_grasp_s=.25, right_grasp_s=.85, bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]),
-        bore_half_thickness_m=.002, wrist_step_m=.004, left_feed_direction=np.array([.6, .8, 0.]),
-    ))
-    progress, forecast = moves['guided_shield_progress']
-    assert progress[12] > 0. and progress[13] > 0. and progress[16] > 0.
-    assert forecast[-1, 20, 0] > nodes[20, 0]
-    assert not moves['guided_shield_retreat_axial'][0][12:15].any()
-
-
 def test_practical_qualification_keeps_legacy_diagnostic_failures_visible():
     from dh116.rl.routing import classify_routing_completion
 
@@ -1221,6 +111,7 @@ def test_practical_qualification_keeps_legacy_diagnostic_failures_visible():
     dropped = dict(facts, peg_retained={'peg_0': False, 'peg_1': True})
     assert not classify_routing_completion(**dropped)['practical_pass']
     assert not classify_routing_completion(**dict(facts, physical_failure='wire_dropped'))['practical_pass']
+
 
 def test_multibore_relay_uses_latest_measured_grasp_and_preserves_previous_routes():
     from dh116.env.routing import preset_routing_boards
@@ -1257,7 +148,6 @@ def test_multibore_relay_uses_latest_measured_grasp_and_preserves_previous_route
     assert controller.completed_bores == ['bore_0']
 
 
-
 def test_terminal_tail_reserve_tracks_fixture_geometry_without_moving_nominal_grips():
     from dataclasses import replace
 
@@ -1278,29 +168,6 @@ def test_terminal_tail_reserve_tracks_fixture_geometry_without_moving_nominal_gr
         assert .87 < c < b <= a < nominal
 
 
-def test_angled_bore_escape_rotates_the_free_tail_and_advances_inside_the_chamfer_approach():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    station = np.linspace(0., 1., 81)
-    axis = np.array([-.3, .9, .2])
-    axis /= np.linalg.norm(axis)
-    direction = Rotation.from_rotvec([0., 0., .95]).apply(axis)
-    tip = -.006 * axis
-    nodes = tip + (station - 1.)[:, None] * direction
-    commands = list(guided_shield_primitives(
-        np.ones(12)*.25, nodes, np.zeros_like(nodes), station,
-        left_grasp_s=.45, right_grasp_s=.9, bore_center=np.zeros(3), bore_axis=axis,
-        bore_half_thickness_m=.002, wrist_step_m=.004, adapt_tip_axis=True,
-        right_wrist_pos=nodes[-10], right_anchor_rot=np.eye(3), right_wrist_rot=np.eye(3),
-    ))
-    reason, action, prediction = commands[0]
-    assert reason == 'guided_shield_align_tip_axis'
-    assert np.linalg.norm(action[21:24]) > 0
-    assert (prediction[-1, -1] - prediction[-1, -3]) @ axis > (nodes[-1] - nodes[-3]) @ axis
-    assert (prediction[-1, -1] - nodes[-1]) @ axis > .0002
-    np.testing.assert_array_equal(action[:12], np.full(12, .25))
-
-
 def test_tabletop_capture_shortens_the_long_wire_span_without_consuming_left_reserve():
     from dh116.rl.routing import _tabletop_capture_targets
 
@@ -1309,26 +176,6 @@ def test_tabletop_capture_shortens_the_long_wire_span_without_consuming_left_res
     assert left == pytest.approx(-.0625)
     assert .095 <= right <= .115
     assert right - left > .150
-
-
-
-def test_short_peg_support_moves_left_grip_without_pulling_back_the_exposed_tip():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    station = np.linspace(0., 1., 81)
-    nodes = np.column_stack((np.zeros(81), .6 * station - .57, np.full(81, .004)))
-    cmds = list(guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), station, left_grasp_s=.3, right_grasp_s=.9,
-        bore_center=np.zeros(3), bore_axis=np.array([0., 1., 0.]), bore_half_thickness_m=.002,
-        wrist_step_m=.004, left_peg_support=np.array([-.22, 0., .14]),
-    ))
-    reason, command, forecast = cmds[0]
-    assert reason == 'guided_shield_support_peg'
-    assert command[12] < 0. and command[14] > 0.
-    np.testing.assert_array_equal(command[15:18], np.zeros(3))
-    np.testing.assert_allclose(forecast[:, -1], np.broadcast_to(nodes[-1], (2, 3)))
-
-
 
 
 def test_long_wire_palm_seating_search_holds_when_second_digit_catches():
@@ -1341,27 +188,6 @@ def test_long_wire_palm_seating_search_holds_when_second_digit_catches():
     assert _power_seat_phase_offset_m(first, .74, spacing, 0., 1) == first
     last = _power_seat_phase_offset_m(first, 1.10, spacing, .4, 1)
     assert 0. < last <= spacing / 2.
-
-
-
-
-def test_oblique_tip_alignment_can_advance_at_standoff_without_crossing_the_lip():
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    station = np.linspace(0., 1., 81)
-    axis = np.array([-.3, .93, .2])
-    axis /= np.linalg.norm(axis)
-    direction = Rotation.from_rotvec([0., 0., 1.]).apply(axis)
-    nodes = -.035 * axis + (station - 1.)[:, None] * direction
-    moves = list(guided_shield_primitives(
-        np.zeros(12), nodes, np.zeros_like(nodes), station, left_grasp_s=.4, right_grasp_s=.9,
-        bore_center=np.zeros(3), bore_axis=axis, bore_half_thickness_m=.002, wrist_step_m=.004,
-        adapt_tip_axis=True, right_wrist_pos=nodes[-10], right_wrist_rot=np.eye(3), right_anchor_rot=np.eye(3),
-    ))
-    tag, _, forecast = moves[0]
-    assert tag == 'guided_shield_align_tip_axis'
-    assert nodes[-1] @ axis < forecast[-1, -1] @ axis < -.002
-
 
 
 def test_rgb_routing_control_blocks_missing_geometry_and_never_substitutes_simulator_state():
@@ -1468,22 +294,6 @@ def test_fixture_barrier_passes_outward_translation_from_motion_buffer_only():
     assert guard.verify(action, nodes, **kwargs) == 'native_fixture_sdf'
 
 
-def test_guided_takeover_waits_for_touch_and_does_not_revert_owned_wrist_to_nominal():
-    from types import SimpleNamespace
-    from dh116.rl.routing import _guided_wrist_authority
-
-    expert = SimpleNamespace(done=False, start_mode='tabletop', peak_bore_conservative_upper_m=0.,
-                             send_staged=False, guided_owned_stage=None)
-    touch = dict(left_total_n=3., right_thumb_n=.3, right_index_n=.3)
-    assert not _guided_wrist_authority('thread_send', expert, touch)
-    expert.send_staged = True
-    lost_digit = touch | {'right_thumb_n': .035}
-    assert not _guided_wrist_authority('thread_send', expert, lost_digit)
-    assert _guided_wrist_authority('thread_send', expert, touch)
-    expert.guided_owned_stage = 'thread_send'
-    assert _guided_wrist_authority('thread_send', expert, lost_digit)
-
-
 def test_flexible_terminal_grasp_shortens_tail_without_retargeting_nominal_board():
     from dataclasses import replace
     from dh116.env.routing import preset_routing_boards
@@ -1509,24 +319,6 @@ def test_r41_tactile_pinching_moves_toward_loaded_pad_without_driving_into_table
         _rgb_pinch_local_correction(touching_thumb, pad, [.6, .8], .2, tabletop=True), touching_thumb)
     touching_index = _rgb_pinch_local_correction(previous, pad, [.01, .42], .1, tabletop=False)
     assert touching_index[0] < 0. and touching_index[2] < 0.
-
-
-def test_r41_bypass_authority_waits_for_release_and_certified_retreat():
-    from types import SimpleNamespace
-
-    from dh116.rl.routing import _guided_wrist_authority
-
-    stage = 'thread_bypass'
-    expert = SimpleNamespace(guided_owned_stage=None, done=False, peak_bore_conservative_upper_m=0.,
-                             bypass_guided_ready=False)
-    load = dict(left_total_n=.8, right_thumb_n=.3, right_index_n=.2, right_other_n=0.)
-    assert not _guided_wrist_authority(stage, expert, load)
-    clear = dict(load, right_thumb_n=0., right_index_n=0.)
-    assert not _guided_wrist_authority(stage, expert, clear)
-    expert.bypass_guided_ready = True
-    assert _guided_wrist_authority(stage, expert, clear)
-    expert.guided_owned_stage = stage
-    assert _guided_wrist_authority(stage, expert, load)
 
 
 def test_r42_soft_single_board_uses_normal_tabletop_capture_height():
@@ -1555,7 +347,6 @@ def test_r42_soft_single_board_uses_normal_tabletop_capture_height():
     expert.step(2.02, wire, pads, contacts)
     assert expert.stage == 'airborne_power_wrap'
     assert 'tabletop_low_dual_capture' not in expert.events
-
 
 
 def test_r42_tactile_lift_recovers_after_lost_load_without_chasing_no_contact():
@@ -1619,7 +410,6 @@ def test_r44_pickup_carry_preserves_verified_joint_target_and_has_bounded_relief
     assert 0 < high[1] < verified[1]
 
 
-
 def test_r45_pinch_deadband_holds_when_sufficient_and_releases_on_either_jaw():
     import numpy as np
     from dh116.rl.routing import _rgb_verified_carry_q
@@ -1631,7 +421,6 @@ def test_r45_pinch_deadband_holds_when_sufficient_and_releases_on_either_jaw():
     assert earlier[1] < q[1] and earlier[2] <= q[2]
     higher = _rgb_verified_carry_q(q,q,(1.1,.6),.24)
     assert higher[2] > q[2] and higher[1] == q[1]
-
 
 
 def test_r48_wider_low_force_grasp_checks_available_optical_lift():
@@ -1700,45 +489,6 @@ def test_r47_capture_height_uses_the_measured_jaw_drop_and_never_descends_on_con
     assert _rgb_verified_carry_q(ready,q,[1.7,4.0],.8,handoff=True)[2]<ready[2]
 
 
-def test_r47_autonomous_send_velocity_reduces_when_the_measured_pinch_weakens():
-    import numpy as np
-    from dh116.rl.routing import _bounded_rgb_send_action
-
-    action = np.ones(24)*.8
-    axis = np.array([0.,1.,0.])
-    normal = _bounded_rgb_send_action(action,axis,(1.52,1.38))
-    weak = _bounded_rgb_send_action(action,axis,(.13,1.38))
-    np.testing.assert_array_equal(weak[:12],action[:12])
-    assert 0. < normal[16] <= .26
-    assert weak[16] == 0. and weak[13] == 0.
-    assert np.linalg.norm(normal[21:24]) <= .09
-    assert np.linalg.norm(weak[21:24]) == 0.
-    np.testing.assert_array_equal(action,np.full(24,.8))
-
-    import torch
-    batch = torch.as_tensor(np.tile(action,(2,8,1)))
-    projected = _bounded_rgb_send_action(batch,torch.as_tensor(axis),(.13,1.38))
-    np.testing.assert_allclose(projected[1,7].numpy(),weak,atol=1.e-10)
-
-
-def test_r47_projected_escape_forecasts_the_limited_action():
-    import numpy as np
-    from dh116.rl.routing import _bounded_rgb_send_action
-    from dh116.rl.routing_skills import guided_shield_primitives
-
-    axis = np.array([0.,1.,0.])
-    s = np.linspace(0.,1.,81)
-    cable = np.column_stack((np.full_like(s,.524),s-.55,np.full_like(s,.575)))
-    projected = tuple(guided_shield_primitives(
-        np.zeros(12),cable,np.zeros_like(cable),s,left_grasp_s=.42,right_grasp_s=.93,
-        bore_center=np.array([.515,.48,.575]),bore_axis=axis,wrist_step_m=.004,
-        project_action=lambda cmd:_bounded_rgb_send_action(cmd,axis,(.18,.21)),
-    ))
-    assert any(np.linalg.norm(cmd[15:18])>0. for _,cmd,_ in projected)
-    for _,cmd,forecast in projected:
-        np.testing.assert_allclose(forecast[-1,-1]-cable[-1],.004*cmd[15:18],atol=1.e-10)
-
-
 def test_r47_palm_approach_lifts_before_crossing_the_cable():
     import numpy as np
     from dh116.rl.routing import _rgb_palm_approach
@@ -1765,6 +515,7 @@ def test_r47_early_rgb_send_requires_the_optical_tip_to_be_near_the_bore():
     assert _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(1.,1.))
     assert not _rgb_air_send_ready(origin+[.040,-.018,.008],origin,axis,(1.,1.))
     assert not _rgb_air_send_ready(origin+[.007,-.018,.008],origin,axis,(.02,1.))
+
 
 def test_r48_wide_grasp_requires_ten_cleared_bilateral_windows():
     import numpy as np
@@ -1804,31 +555,6 @@ def test_r48_fk_handoff_approaches_from_below_and_stops_rising_on_palm_load():
     assert released_phase == 1
 
 
-def test_r48_visual_continuation_only_takes_over_on_bore_prediction_rejection():
-    from dh116.rl.routing import _rgb_visual_continuation
-
-    assert _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=True,practical=True)
-    assert not _rgb_visual_continuation('guided_shield_stop','native_fixture_sdf',rgb=True,practical=True)
-    assert not _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=False,practical=True)
-    assert not _rgb_visual_continuation('guided_shield_stop','native_bore_sweep',rgb=True,practical=False)
-
-def test_r48_visual_servo_cannot_ignore_the_hand_collision_guard():
-    import numpy as np
-
-    from dh116.rl.routing import _rgb_certified_visual_action
-
-    command = np.zeros(24)
-    command[15:18] = [.12,.24,-.08]
-    command[7] = .01
-    slower, rejection = _rgb_certified_visual_action(
-        command, lambda action: 'native_fixture_sdf' if np.linalg.norm(action[15:18]) > .18 else None)
-    assert rejection is None
-    assert 0. < np.linalg.norm(slower[15:18]) <= .18
-    np.testing.assert_array_equal(slower[:12], command[:12])
-    stopped, reason = _rgb_certified_visual_action(command, lambda _: 'joint_limit')
-    assert reason == 'joint_limit'
-    assert not stopped.any()
-
 def test_r48_descent_does_not_start_closing_in_free_air():
     from dh116.rl.routing import _rgb_tactile_close_ready
 
@@ -1844,6 +570,7 @@ def test_r48_descent_brakes_near_the_table_without_stalling_the_open_approach():
     low, _ = _rgb_pickup_descent_z(.38,.41,.310,.30,0.)
     assert high <= .43801 and not clear
     assert .40920 <= low <= .41001
+
 
 def test_r49_impedance_feed_requires_bilateral_support_and_unloaded_rim():
     import numpy as np
@@ -2211,6 +938,7 @@ def test_r55_compact_path_checks_horizontal_and_vertical_sweeps_separately():
     assert compact_entry_underreach(envelope, pocket, at_vertical, .30, .005,
                                     sweep_m=.10, raise_into_palm=True) is None
 
+
 def test_route1_tabletop_terminal_overhang_uses_observed_ei_and_visible_arc():
     from dh116.rl.routing import _rgb_terminal_station
 
@@ -2218,6 +946,7 @@ def test_route1_tabletop_terminal_overhang_uses_observed_ei_and_visible_arc():
     assert _rgb_terminal_station(1., .0125, .005, True) == pytest.approx(.9125)
     assert _rgb_terminal_station(1., .0125, .005, False) == pytest.approx(.9250)
     assert _rgb_terminal_station(1., .0125, None, True) == pytest.approx(.9250)
+
 
 def test_route1_hold_freezes_only_new_closure():
     import numpy as np
@@ -2311,7 +1040,6 @@ def test_r58_handoff_deadband_and_gap_freeze_do_not_cancel_available_palm_motion
     np.testing.assert_array_equal(hold(.0172, (.9, 1.5))[1:3], target[1:3])
     assert hold(.01721, (.9, 1.5))[1] > target[1]
     assert hold(.0171, (.9, 2.7))[2] < target[2]
-
 
 
 def test_r58_short_gap_cannot_pause_the_left_palm_when_right_contact_is_healthy():
@@ -2414,7 +1142,6 @@ def test_r59_standard_and_soft_long_stub_needs_bilateral_connected_stereo():
     assert measured_distal_arc(wire, np.zeros(3)) is None
 
 
-
 def test_r61_native_control_audit_serializes_numpy_gates_without_changing_values():
     import json
     import numpy as np
@@ -2428,7 +1155,6 @@ def test_r61_native_control_audit_serializes_numpy_gates_without_changing_values
         json.dumps({'load': np.float32(np.nan)}, allow_nan=False, default=_routing_audit_scalar)
     with pytest.raises(TypeError):
         json.dumps({'load': np.array([1., 2.])}, allow_nan=False, default=_routing_audit_scalar)
-
 
 
 def test_r62_stable_grasp_inside_the_deadband_can_advance_to_wrap():
@@ -2819,6 +1545,7 @@ def test_r69_empty_handoff_wrist_clears_outboard_before_unloaded_lift():
     assert .055 <= right[0]-origin[0] <= .075
     assert right[2] >= origin[2]+.060
 
+
 def test_r70_optical_peg_keepout_protects_both_the_sweep_and_outboard_lift():
     import numpy as np
     from dh116.env.routing import PegSpec
@@ -2856,6 +1583,7 @@ def test_r70_locked_handoff_threshold_still_requires_opposing_contact():
     assert not entry.handoff_opposition_ready(.426,.12,opposing=False,cable_clear=True,paused=True,locked=True)
     assert not entry.handoff_opposition_ready(.426,.76,opposing=True,cable_clear=True,paused=True,locked=True)
 
+
 def test_r70_outboard_lift_uses_lateral_clearance_when_positive_x_alone_is_short():
     import numpy as np
     from dh116.env.routing import PegSpec
@@ -2874,6 +1602,7 @@ def test_r70_outboard_lift_uses_lateral_clearance_when_positive_x_alone_is_short
     aligned = np.array([goal[0],origin[1],origin[2]])
     np.testing.assert_allclose(empty_handoff_waypoint(aligned, goal), goal)
     assert peg_handoff_clearance(hand+goal-origin,lift,(peg,)).min() >= .045
+
 
 def test_r70_occluded_handoff_lift_uses_only_retained_fk_contact_with_reserve():
     from dh116.rl.routing_handoff import handoff_wire_rise
@@ -2904,7 +1633,6 @@ def test_r71_empty_hand_can_slide_out_without_deepening_the_envelope_overlap():
                                  hand_bounds=(fingers,receiving),**kwargs,separating_hands=True)
 
 
-
 def test_r71_lift_preload_is_bounded_and_the_wrapping_force_cap_cannot_ratchet():
     import numpy as np
     from dh116.rl.routing_handoff import PowerEntry, handoff_lift_preload
@@ -2919,3 +1647,40 @@ def test_r71_lift_preload_is_bounded_and_the_wrapping_force_cap_cannot_ratchet()
     first = entry.limit_wrap_preload(target+.06,target,4.5,opposing=True)
     np.testing.assert_allclose(first,target)
     np.testing.assert_allclose(entry.limit_wrap_preload(target+.09,target+.012,3.,opposing=True),target)
+
+
+@pytest.mark.parametrize('policy', ['bc', 'dagger', 'chunk', 'diffusion', 'physics_guided_diffusion', 'stereo'])
+def test_native_runner_rejects_retired_policy_before_starting_worker(policy, capsys):
+    from dh116.rl.routing import run_routing_main
+
+    with pytest.raises(SystemExit) as error:
+        run_routing_main(['--routing-policy', policy])
+    assert error.value.code == 2
+    assert 'invalid choice' in capsys.readouterr().err
+
+
+def test_route1_evaluation_launches_with_optical_and_fgn_inputs(tmp_path, monkeypatch):
+    from scripts import evaluate_routing as evaluation
+
+    weights = tmp_path / 'checkpoint.pt'
+    weights.touch()
+    case = dict(id='single', split='in_distribution', board='one_peg_one_bore', stereo_appearance='orange')
+    plan = dict(cases=[case], policies={'visuotactile': None},
+                stereo_dlo_checkpoint=str(weights), routing_depth_checkpoint=str(weights),
+                fgn_checkpoint=str(weights), routing_studio=True)
+    evaluation._validate(plan)
+    sent = []
+    def record_command(argv, **options):
+        sent.append(argv)
+        return evaluation.subprocess.CompletedProcess(argv, 0)
+    monkeypatch.setattr(evaluation.subprocess, 'run', record_command)
+    evaluation._run_job((case, 'visuotactile'), 0, plan, collect=False, output=tmp_path / 'runs')
+    argv, = sent
+    expected = {'--routing-policy': 'visuotactile', '--perception-mode': 'stereo_closed_loop',
+                '--stereo-dlo-checkpoint': str(weights), '--routing-depth-checkpoint': str(weights),
+                '--skill-fgn-checkpoint': str(weights)}
+    assert {option: argv[argv.index(option)+1] for option in expected} == expected
+    assert '--routing-checkpoint' not in argv
+    assert '--routing-studio' in argv
+    with pytest.raises(ValueError, match='known routing policies'):
+        evaluation._validate(dict(plan, policies={'diffusion': str(weights)}))

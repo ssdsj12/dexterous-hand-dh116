@@ -8,7 +8,7 @@ def test_production_tree_has_bounded_entrypoints_and_tests():
     assert 0 < len(scripts) <= 12
     assert 0 < len(tests) <= 20
     assert {ROOT / "scripts" / name for name in (
-        "run_routing.py", "train_cosserat_fgn.py", "train_routing_skills.py", "evaluate_routing.py",
+        "run_routing.py", "train_cosserat_fgn.py", "evaluate_routing.py",
         "train_stereo_dlo.py",
     )} <= set(scripts)
     assert all(p.match('test_core_*.py') for p in tests)
@@ -35,8 +35,8 @@ def test_no_retired_production_modules_remain():
         "physics/bore.py", "physics/routing_cantilever.py", "physics/routing_perception.py",
         "physics/stereo_dlo_net.py", "rl/routing.py", "rl/routing_bypass.py", "rl/routing_data.py",
         "rl/routing_handoff.py", "rl/routing_state.py",
-        "rl/cosserat_fgn.py", "rl/routing_mpc.py", "rl/routing_skills.py",
+        "rl/cosserat_fgn.py", "rl/routing_mpc.py",
     )}
     assert routing <= set(sources)
-    assert len(set(sources) - routing) == 32
+    assert len(set(sources) - routing) == 31
     assert not [p for p in package.rglob("*.py") if p.name.startswith(("tabletop_","hand_only_")) or ("mpc" in p.name and p.name != "routing_mpc.py")]

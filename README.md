@@ -30,10 +30,10 @@ R31 的 **Physics-Guided Diffusion 严格通过 8/10**，送线接管期间专�
 | 1. 物理与六轴腕部伺服 | 场景、线材参数、双腕六轴位姿及手指目标 | 双手关节、线缆节点、接触载荷、执行净空 | [场景](src/dh116/env/routing.py)、[腕手机构](src/dh116/hand/articulation.py)、[求解器](src/dh116/physics/solver.py) |
 | 2. 无标记双目 V8.1 | 校正后的双目 RGB、相机标定 | 3D 中心线、线尖、柱端点和孔心观测，有效性与置信度 | [网络](src/dh116/physics/stereo_dlo_net.py)、[三维重建](src/dh116/physics/routing_perception.py) |
 | 3. Cosserat-FGN v2 世界模型 | 线缆材料坐标与状态、手和治具图、候选动作 | 未来线形、线尖运动、接触与失败风险、不确定度 | [世界模型](src/dh116/rl/cosserat_fgn.py)、[MPC](src/dh116/rl/routing_mpc.py) |
-| 4. Physics-Guided Diffusion | 孔局部坐标、当前观测、送线子目标、物理代价 | 6D 腕部增量与进给动作块 | [分技能与扩散控制](src/dh116/rl/routing_skills.py) |
+| 4. Route 1 视触控制 | 双目线形、当前抓持载荷、FK 和孔轴 | 腕部增量、交接与送线命令 | [原生调度](src/dh116/rl/routing.py)、[交接](src/dh116/rl/routing_handoff.py) |
 | 5. FP64 保守安全护盾 | 候选动作、线缆及治具几何、关节限位 | 认证动作、几何避让或停止，以及阻断原因 | [保守扫掠](src/dh116/physics/bore.py)、[原生调度](src/dh116/rl/routing.py) |
 
-扩散策略在 `thread_send` 的接管窗口内连续执行短动作块并滚动重规划。
+Route 1 使用因果视觉、触觉与 FK 控制送线，并以 Cosserat-FGN 预测约束动作。
 正常候选受阻时，护盾尝试五路零专家逃逸，分别为纯径向对中、对中后退、左右侧让后退和轴向直退。
 满足孔内条件时还可对中微进，紧致短板有额外的单腕救援候选。
 几何候选仍须通过真实 FP64 扫掠认证，静止保持也需具备安全证据。
@@ -174,7 +174,6 @@ bash scripts/python.sh -B -m pytest -q tests
 | [`scripts/run_routing.py`](scripts/run_routing.py) | 原生桌面布线、专家示教和学习策略运行 |
 | [`scripts/collect_routing_demos.py`](scripts/collect_routing_demos.py) | 封存原生控制窗、分组切分与 SHA-256 |
 | [`scripts/train_cosserat_fgn.py`](scripts/train_cosserat_fgn.py) | 世界模型训练和预测评测 |
-| [`scripts/train_routing_skills.py`](scripts/train_routing_skills.py) | 训练局部动作与扩散策略 |
 | [`scripts/evaluate_routing.py`](scripts/evaluate_routing.py) | 按计划运行配对评测并汇总回执 |
 | [`scripts/train_stereo_dlo.py`](scripts/train_stereo_dlo.py) | 导入、训练和评估双目模型，使用 `depth-fit` 校准 R44 原生视差 |
 
@@ -186,26 +185,28 @@ bash scripts/python.sh -B -m pytest -q tests
 set -e
 gpu=0
 segment=build/bore-segment-contact-r19
-policy=runs/routing-p5-learning/agy-r23/fit-main-stage-small-a/diffusion.pt
+stereo=runs/routing-p5-learning/agy-r60/training/stereo.pt
+depth=runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt
 fgn=runs/routing-p5-learning/agy-r19/fgn-v2-material-fit/full.pt
 out="runs/routing-repro-$(date +%Y%m%d-%H%M%S)"
 
-guide() {
+route1() {
   bash scripts/python.sh -B scripts/run_routing.py \
     --board "$1" --start-mode tabletop --nodes 81 --num-envs 2 --trials 1 \
     --seed 202622321 --jitter-mm "$2" --wire-ei 0.009 --max-windows 2400 \
     --gpu "$gpu" --gpu-min-free-mib 8192 --outer-timeout-s 1800 \
-    --segment-contact-manifest "$segment/$3" --routing-policy physics_guided_diffusion \
-    --routing-checkpoint "$policy" --skill-fgn-checkpoint "$fgn" \
-    --skill-takeover thread_send --skill-perturbation clean --output "$out/$1"
+    --segment-contact-manifest "$segment/$3" --routing-policy visuotactile --routing-gate-mode practical \
+    --perception-mode stereo_closed_loop --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 \
+    --stereo-dlo-checkpoint "$stereo" --routing-depth-checkpoint "$depth" --skill-fgn-checkpoint "$fgn" \
+    --routing-studio --stereo-appearance "$4" --output "$out/$1"
 }
 
-guide one_peg_one_bore 2.0 routing_manifest.json
-guide one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json
+route1 one_peg_one_bore 2.0 routing_manifest.json orange
+route1 one_peg_one_bore_compact 0.0 routing_manifest-r22-compact.json compact_markerless
 ```
 
 原生结果见各目录的 `routing_receipt.json`。R31 配对矩阵保存了五个工况的种子、材料、扰动、检查点和逐单元回执。
-原生 RGB 复现追加 `--perception-mode stereo_closed_loop --stereo-dlo-size 1280x720 --stereo-baseline-m 0.16 --stereo-control-stride 1`，配用 `--stereo-dlo-checkpoint runs/routing-p4-perception/agy-r36/training/stereo.pt` 与 `--routing-depth-checkpoint runs/routing-p5-learning/agy-r44/depth-model/routing_depth.pt`。外观通过 `--stereo-appearance` 选择。路线 1 以 `--routing-policy visuotactile --routing-gate-mode practical` 替换扩散策略参数，保留 `--skill-fgn-checkpoint`，省略 `--routing-checkpoint`、`--skill-takeover` 与 `--skill-perturbation`。空中实测使用 `--start-mode airborne --jitter-mm 0`。
+空中试次使用 `--start-mode airborne --jitter-mm 0`。旧学习策略的实验回执按对应历史提交或归档复核。
 
 ### 复核双目与训练原生深度校准
 

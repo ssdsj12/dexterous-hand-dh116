@@ -81,9 +81,8 @@ ROD_SUBSTEPS = 12
 STRICT_BORE_LIMIT_M = 0.00015
 PRACTICAL_BORE_LIMIT_M = 0.00125
 ROUTING_PULL_EXTENSION_M = 0.026
-ROUTING_FGN_DIFFUSION_POLICIES = ('diffusion', 'physics_guided_diffusion')
-ROUTING_DIFFUSION_POLICIES = ('unguided_diffusion', *ROUTING_FGN_DIFFUSION_POLICIES)
-ROUTING_SKILL_POLICIES = ('bc', 'dagger', 'chunk', *ROUTING_DIFFUSION_POLICIES, 'stereo')
+ROUTING_CHECKPOINT_POLICIES = ('data_mpc', 'fgn_mpc')
+ROUTING_POLICIES = ('expert', 'sag', *ROUTING_CHECKPOINT_POLICIES, 'visuotactile')
 
 
 @lru_cache(maxsize=1)
@@ -6752,10 +6751,10 @@ def _routing_stereo_checkpoint(perception_mode, checkpoint):
 
 
 def _wide_routing_control_options(args):
-    policy = getattr(args, 'routing_policy', 'physics_guided_diffusion')
+    policy = getattr(args, 'routing_policy', 'expert')
     if args.perception_mode != 'stereo_closed_loop':
         return 'visuotactile requires stereo_closed_loop' if policy == 'visuotactile' else None
-    if policy not in ('expert', 'physics_guided_diffusion', 'visuotactile'):
+    if policy not in ('expert', 'visuotactile'):
         return 'stereo_closed_loop requires a compatible routing policy'
     if policy == 'visuotactile':
         if args.routing_depth_checkpoint is None or args.skill_fgn_checkpoint is None:
@@ -6909,7 +6908,6 @@ class _RoutingStereo:
         self.checkpoint_step = sim.current_time_step_index
         self.checkpoint_time = float(sim.current_time)
         self.rows = None
-        self.skill_frame = None
         self.meshes = None
         self.active_sample_count = self.valid_wire_count = self.valid_tip_count = self.valid_bore_count = 0
         self.control_sources = {
@@ -7896,8 +7894,6 @@ class _RoutingStereo:
                 estimate = replace(estimate, bores=locked[lane].bores, peg=locked[lane].peg)
             fused_samples.append(estimate)
         fused_samples = tuple(fused_samples)
-        if self.args.routing_policy == 'stereo' or self.args.collect_stereo_skills:
-            self.skill_frame = (packet['left_rgb'], packet['right_rgb'], fused_samples)
         self.rgb_to_3d_times.append((perf_counter() - fusion_started) * 1000.)
         if self.rgb_control:
             for lane, expert in enumerate(experts):
@@ -8271,35 +8267,6 @@ def _left_fixture_keepout(guard, poses):
     return .45 * _smoothstep((padding - clearance) / .010) * offsets[best] / np.linalg.norm(offsets[best])
 
 
-def _bounded_rgb_send_action(action,axis,loads):
-    """Project the same motion envelope before prediction and execution."""
-    opposition = min(loads)
-    radial_limit = .06 if opposition < .35 else .14
-    upper_feed = .26 if opposition >= .35 else 0.
-    angular_limit = .09 if opposition >= .35 else 0.
-    if not isinstance(action,np.ndarray):
-        import torch
-
-        translation = action[...,12:18].reshape(*action.shape[:-1],2,3)
-        axial = (translation*axis).sum(-1,keepdim=True)
-        radial = translation-axial*axis
-        radial = radial*(radial_limit/radial.norm(dim=-1,keepdim=True).clamp_min(1.e-9)).clamp(max=1.)
-        translation = radial+axial.clamp(-.18,upper_feed)*axis
-        rotation = action[...,18:24].reshape(*action.shape[:-1],2,3)
-        rotation = rotation*(angular_limit/rotation.norm(dim=-1,keepdim=True).clamp_min(1.e-9)).clamp(max=1.)
-        return torch.cat((action[...,:12],translation.flatten(-2),rotation.flatten(-2)),dim=-1)
-    limited = action.copy()
-    for offset in (12,15):
-        axial = float(limited[offset:offset+3]@axis)
-        radial = limited[offset:offset+3]-axial*axis
-        radial *= min(1.,radial_limit/max(np.linalg.norm(radial),1.e-9))
-        limited[offset:offset+3] = radial+float(np.clip(axial,-.18,upper_feed))*axis
-    for offset in (18,21):
-        angular = limited[offset:offset+3]
-        angular *= min(1.,angular_limit/max(np.linalg.norm(angular),1.e-9))
-    return limited
-
-
 @dataclass
 class _RgbGuidePush:
     """Bounded optical/tactile feed with a stationary right wrist."""
@@ -8553,40 +8520,6 @@ def _rgb_route1_rim_escape(command, nodes, bore, wrist_rate, rim_n):
     return tuple(candidates)
 
 
-def _rgb_visual_continuation(reason, rejection, *, rgb, practical):
-    # The independent native safety stop still evaluates actual interference.
-    return rgb and practical and reason == 'guided_shield_stop' and rejection == 'native_bore_sweep'
-
-
-def _rgb_visual_servo_action(action, stage, bore, slot, contacts):
-    command = np.asarray(action).copy()
-    if stage != 'thread_send':
-        return command
-    axis = bore.frame[:, 1]
-    loads = (contacts['right_thumb_n'], contacts['right_index_n'])
-    bounded = _bounded_rgb_send_action(command, axis, loads)
-    if contacts['fixture_loads_n'].get(slot, 0.) > .45:
-        # A real rim load blocks forward motion. Let radial correction and
-        # an upstream retreat dissipate it before adding axial feed again.
-        for start in (12, 15):
-            bounded[start:start+3] -= max(0., float(bounded[start:start+3]@axis))*axis
-    return bounded
-
-
-def _rgb_certified_visual_action(command, guard):
-    rejection = guard(command)
-    if rejection is None:
-        return command, None
-    if rejection.endswith('native_fixture_sdf'):
-        for ratio in (.45, .18):
-            slow = command.copy()
-            slow[12:18] *= ratio
-            slow[21:24] *= ratio
-            if guard(slow) is None:
-                return slow, None
-    return np.zeros_like(command), rejection
-
-
 def _skill_contact_gate(stage, expert, contact):
     """Only adjust wrists in the native production phase permitted for that skill."""
     if expert.done or expert.peak_bore_conservative_upper_m > getattr(expert, 'bore_limit_m', STRICT_BORE_LIMIT_M):
@@ -8604,47 +8537,6 @@ def _skill_contact_gate(stage, expert, contact):
         and min(contact['right_thumb_n'], contact['right_index_n']) >= .08
         and max(contact['right_thumb_n'], contact['right_index_n']) < 30.0
     )
-
-
-def _guided_wrist_authority(stage, expert, contact):
-    if expert.guided_owned_stage == stage:
-        return True
-    if stage == 'thread_bypass':
-        return expert.bypass_guided_ready and _skill_contact_gate(stage, expert, contact)
-    return stage != 'thread_send' or (expert.send_staged and _skill_contact_gate(stage, expert, contact))
-
-
-def _skill_stereo_observation(stereo, lane, stage, slot, wrist_pos, wrist_rot, active_q):
-    from dh116.rl.routing_skills import stereo_observation, world_to_fixture_frame
-
-    left, right, estimates = stereo.skill_frame
-    estimate = estimates[lane]
-    bore = next((value for value in estimate.bores if value.slot == slot
-                 and value.valid and value.confidence >= .60
-                 and value.validation != 'conflict_fallback'), None)
-    if bore is None:
-        return None, None
-    cal = stereo.calibration
-    obs = stereo_observation(
-        left_rgb=left[lane], right_rgb=right[lane], image_valid=np.ones(2, dtype=bool),
-        intrinsics=np.stack((cal.K_left, cal.K_right)),
-        world_from_camera=np.stack((cal.T_world_left, cal.T_world_right)),
-        wrist_pos=wrist_pos, wrist_rot=wrist_rot, active_q=active_q,
-        stage=stage, slot=slot, estimate=estimate,
-    )
-    return obs, world_to_fixture_frame(bore.center_m, bore.axis_xyz)
-
-
-def _write_skill_stereo_batch(output, trial, lane, rows, source):
-    if not rows:
-        return None
-    path = output / f'stereo_skill_lane{lane}.npz' if trial == 0 else output / f'stereo_skill_trial{trial}_lane{lane}.npz'
-    with path.open('xb') as f:
-        np.savez_compressed(f, **{key: np.stack([row[key] for row in rows]) for key in rows[0]})
-    return {
-        'file': path.name, 'sha256': file_sha256(path), 'samples': len(rows), 'env_id': lane,
-        'trial': trial, 'source': 'native_tiled_reader', **source,
-    }
 
 
 _WIDE_SCAN_FRAME_CAP = 96
@@ -8729,6 +8621,27 @@ def _run_clear_view_fixture_scan(sim, batch, stereo, runtime, bridge, initial, t
     return install(initial), locks
 
 
+def _load_candidate(profile):
+    import importlib.util
+
+    name = 'ropesim._ropesim'
+    binary = Path(profile.binary_path).resolve(strict=True)
+    loaded = sys.modules.get(name)
+    if loaded is not None:
+        if Path(loaded.__file__).resolve() != binary:
+            raise RuntimeError('another native ropesim binary already loaded')
+        return loaded
+    spec = importlib.util.spec_from_file_location(name, binary)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 def _exercise_routing_native(
     sim,
     owners,
@@ -8755,7 +8668,6 @@ def _exercise_routing_native(
     from dh116.physics.geometry import TensorMeshBridge, rotated_points
     from dh116.physics.runtime import mesh_reset
     from dh116.physics.solver import TensorRodOwner, make_solver, validate_snapshot
-    from dh116.rl.training import load_candidate
 
     batch, seed, rod_nodes_template, bindings, initial = prepare_regex_task(
         sim, owners, trace, project, prepared, archive, lanes, seed_height=None, scene_build_mode=args.scene_build_mode
@@ -8766,7 +8678,7 @@ def _exercise_routing_native(
     right_mesh_slots = tuple(mesh_names.index(row['name']) for row in right_meshes)
     slot_audit = verify_unused_fixture_slots_absent(sim.stage, batch.prefixes[0], board_spec, mesh_names)
 
-    backend = load_candidate(profile)
+    backend = _load_candidate(profile)
     segment_mesh_id = None if args.segment_contact_manifest is None else mesh_names.index('bore_0')
     table_mesh_id = mesh_names.index('table') if 'table' in mesh_names else None
     node_count = int(args.nodes)
@@ -8976,7 +8888,7 @@ def _exercise_routing_native(
             for row in archive.mesh_plan['entries'] if row['name'] in pad_names
         }
     from dh116.rl.routing_mpc import (
-        NativeRightWristGuard, RoutingActionProbe, RoutingChoice, RoutingPolicyMetrics, bore_sweep_sample_clear,
+        NativeRightWristGuard, RoutingActionProbe, RoutingChoice, RoutingPolicyMetrics,
         fixture_tensor,
         load_routing_mpc, pack_contact_normals, pocket_anchor, project_material_station,
         routing_contact_stable, sag_routing_choice, soft_wire_bore_margin_m, soft_wire_working_lift_m,
@@ -8989,41 +8901,16 @@ def _exercise_routing_native(
     probe_counts = {}
     mpc_stages = ('route_peg', 'thread_send') if use_mpc or counterfactual else ('thread_send',)
     observation_rng = None
-    if args.fgn_observation_noise == 'noisy' or args.skill_perturbation == 'noisy':
+    if args.fgn_observation_noise == 'noisy':
         from dh116.rl.cosserat_fgn import perturb_routing_observation
         observation_rng = torch.Generator(device=device).manual_seed(int(args.seed) + 5127)
     mpc_stage_counts = {}
-    use_skill = policy_mode in ROUTING_SKILL_POLICIES
-    use_diffusion = policy_mode in ROUTING_DIFFUSION_POLICIES
-    guided_diffusion = policy_mode == 'physics_guided_diffusion'
-    use_skill_safety = use_skill or args.skill_disturbance_mm > 0.
-    skill = skill_fgn = None
+    use_skill_safety = args.skill_disturbance_mm > 0.
+    skill_fgn = None
     spatial_skill = route1
     skill_stages = ('thread_send', 'thread_bypass', 'thread_receive', 'thread_pull')
     if args.skill_takeover != 'all':
         skill_stages = (args.skill_takeover,)
-    guided_handoff_reserve_m = guided_bore_margin_m = 0.0
-    if use_skill or args.collect_stereo_skills:
-        from dh116.rl.routing_skills import (
-            GUIDED_BORE_MARGIN_M, GUIDED_EXECUTION_WINDOWS, GUIDED_HANDOFF_RESERVE_M, LOCAL_RESIDUAL_LAYOUT,
-            GuidedRoutingHorizon, RoutingRecoveryGate, apply_routing_residual, augment_routing_stereo, choose_diffusion,
-            encode_routing_residual, fixture_to_world_action, load_routing_skill, resolve_guided_action, guided_shield_primitives, skill_condition,
-            world_to_fixture_action, world_to_fixture_frame,
-        )
-        if use_skill:
-            skill = load_routing_skill(args.routing_checkpoint, device,
-                                       variant='diffusion' if use_diffusion else policy_mode)
-            spatial_skill = skill.action_layout == LOCAL_RESIDUAL_LAYOUT
-        if policy_mode in ROUTING_FGN_DIFFUSION_POLICIES:
-            skill_fgn = load_routing_mpc(args.skill_fgn_checkpoint, device, variant='full')
-            if (skill_fgn.model.position_model != 'cv_residual'
-                    or not skill_fgn.model.action_chunk or skill_fgn.model.horizon < 8):
-                raise ValueError('diffusion requires an H8 action-conditioned residual Cosserat-FGN checkpoint')
-            if policy_mode == 'physics_guided_diffusion':
-                if skill_fgn.model.architecture != 'v2':
-                    raise ValueError('physics-guided diffusion requires Cosserat-FGN v2')
-                guided_handoff_reserve_m = GUIDED_HANDOFF_RESERVE_M
-                guided_bore_margin_m = GUIDED_BORE_MARGIN_M
     if route1:
         skill_fgn = load_routing_mpc(args.skill_fgn_checkpoint, device, variant='full')
         if skill_fgn.model.architecture != 'v2':
@@ -9046,10 +8933,10 @@ def _exercise_routing_native(
         fixture_meshes = tuple(row for row in archive.mesh_plan['entries'] if row['name'].startswith(('peg', 'bore')))
         bores_for_guard = tuple(slot.bore for slot in board_spec.bores)
         exact_plate = (routing_board_sdf(board_spec.board_size_m)
-                       if (fixture_preplan or route1 or (guided_diffusion and compact)) and board_spec.board_size_m is not None
+                       if (fixture_preplan or route1) and board_spec.board_size_m is not None
                        else None)
         native_guard = NativeRightWristGuard(
-            right_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m, refine_fixtures=guided_diffusion or route1,
+            right_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m, refine_fixtures=route1,
             analytic_board_sdf=exact_plate,
         )
         if spatial_skill or fixture_preplan:
@@ -9057,7 +8944,7 @@ def _exercise_routing_native(
             left_mesh_body_ids = [bindings[row['name']]['body_index'] for row in left_meshes]
             left_native_guard = NativeRightWristGuard(
                 left_meshes, fixture_meshes, bores_for_guard, args.wire_radius_m,
-                refine_fixtures=guided_diffusion or fixture_preplan or route1,
+                refine_fixtures=fixture_preplan or route1,
                 analytic_board_sdf=exact_plate,
             )
     density = float(bundle_meta['linear_density_kg_m'])
@@ -9074,17 +8961,8 @@ def _exercise_routing_native(
     all_policy_metrics = RoutingPolicyMetrics()
     all_window_ms = []
     skill_decisions = RoutingPolicyMetrics()
-    skill_stereo_artifacts = []
     skill_sensor_times = []
     skill_stage_counts = {}
-    guided_rejection_counts = {}
-    guided_authority_latency_ms = []
-    prepared_guided_keys = set()
-    skill_noise_cpu_rng = None
-    if use_skill and args.skill_perturbation == 'noisy' and policy_mode != 'stereo':
-        skill_noise_cpu_rng = torch.Generator().manual_seed(int(args.seed) + 6323)
-    skill_recovery_triggers = 0
-    skill_recovery_signals = 0
     skill_perturbation_windows = 0
     saved_traj_sha = None
     reachability_report = None
@@ -9108,7 +8986,7 @@ def _exercise_routing_native(
     demonstrations = []
     if measured_ei_policy:
         stereo.control_fixtures = [({}, {}, None) for _ in range(num_envs)]
-    if args.collect_routing_data or use_mpc or use_diffusion or measured_ei_policy:
+    if args.collect_routing_data or use_mpc or measured_ei_policy:
         pad_bodies = tuple(
             [batch.sides[side].body_names.index(name) for name in
              ('finger14_link', 'finger23_link', 'finger33_link', 'finger43_link', 'finger53_link', 'base_link')]
@@ -9213,7 +9091,7 @@ def _exercise_routing_native(
                 segment_contact=segment_mesh_id is not None,
                 anchor_squeeze=args.left_anchor_squeeze,
                 soft_wire_lift_m=soft_wire_lift_m,
-                handoff_reserve_m=guided_handoff_reserve_m,
+                handoff_reserve_m=0.,
                 routing_gate_mode=args.routing_gate_mode,
                 bypass_fixtures=tuple(row for row in archive.mesh_plan['entries']
                                       if row['name'].startswith(('peg', 'bore_'))),
@@ -9279,23 +9157,7 @@ def _exercise_routing_native(
                           for _ in experts] if route1 else []
         bypass_fixture_templates = tuple(expert.bypass_fixtures for expert in experts)
         decisions = [RoutingPolicyMetrics() for _ in range(num_envs)]
-        stereo_rows = [[] for _ in range(num_envs)]
-        recovery_gates = [RoutingRecoveryGate() for _ in range(num_envs)] if use_skill else []
-        guided_horizons = [GuidedRoutingHorizon() for _ in range(num_envs)] if guided_diffusion else []
-        guided_lane_counts = [dict(authority_windows=0, learner_applied_windows=0, retained_windows=0,
-                                   shield_progress_windows=0, shield_recenter_windows=0, shield_retreat_windows=0,
-                                   shield_hold_windows=0, shield_stop_windows=0, handoff_brake_windows=0,
-                                   shield_physical_rejections={},
-                                   expert_fallback_windows=0, shield_axis_align_windows=0,
-                                   shield_peg_support_windows=0, visual_tactile_switches=0,
-                                   visual_tactile_windows=0, visual_tactile_motion_windows=0)
-                              for _ in range(num_envs)] if guided_diffusion else []
-        guided_recenter_streak = [0] * num_envs if guided_diffusion else []
-        guided_timing_by_lane = [[] for _ in range(num_envs)] if guided_diffusion else []
         disturbance_left_m = np.full(num_envs, args.skill_disturbance_mm / 1000.)
-        skill_generator = None
-        if use_diffusion:
-            skill_generator = torch.Generator(device=device).manual_seed(int(args.seed) + trial_idx)
         sensor_rest_s = np.linspace(0., args.wire_length_m, node_count)
         anchor_refs = [None] * num_envs
         previous_rot = [None] * num_envs
@@ -9424,18 +9286,12 @@ def _exercise_routing_native(
             actions_24d = np.zeros((num_envs, 24), dtype=np.float64)
 
             nodes_vel = None
-            if writers or (use_mpc and any(expert.stage in mpc_stages for expert in experts)) or (
-                use_skill and policy_mode != 'stereo' and skill_windows and not optical_policy
-            ):
+            if writers or (use_mpc and any(expert.stage in mpc_stages for expert in experts)):
                 nodes_vel = torch.as_tensor(runtime.solver.velocities(), device=device).double().cpu().numpy()
             for i in range(num_envs):
                 expert = experts[i]
                 was_active = not expert.done
                 data_stage = expert.stage
-                owned_before_step = guided_diffusion and (
-                    expert.guided_owned_stage == data_stage or (
-                        optical_policy and expert.rgb_visual_control_stage is not None and data_stage in skill_stages
-                    ))
                 data_subgoal = expert._current_subgoal()
                 pads_i = compute_hand_pad_sites_world(link_wxyz_np[i], body_names)
                 pads_i['left']['active_q_rad'] = left_active_q[i]
@@ -9504,8 +9360,6 @@ def _exercise_routing_native(
                         _hold_measured_wrists(cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
                                               expert.anchor_rot, np.stack([pads_i[side]['base_rot']
                                                                           for side in ('left', 'right')]))
-                        if guided_diffusion:
-                            guided_horizons[i].clear()
                         if rgb_waits[i] >= 60:
                             expert.failure_reason, expert.done = 'stereo_required_geometry_unavailable', True
                         continue
@@ -9928,15 +9782,6 @@ def _exercise_routing_native(
                         planned += max(0., speed - float(planned @ direction)) * direction
                         np.clip(planned, -1., 1., out=planned)
 
-                if owned_before_step and (expert.done or data_stage != expert.stage):
-                    _hold_measured_wrists(
-                        cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
-                        expert.anchor_rot, wrist_rotations,
-                    )
-                    actions_24d[i].fill(0.)
-                    guided_horizons[i].clear()
-                    if was_active and not expert.done:
-                        guided_lane_counts[i]['handoff_brake_windows'] += 1
                 skill_bore_stage = (was_active and data_stage == expert.stage and data_stage in skill_stages
                                     and data_subgoal is not None and data_subgoal['fixture_id'] in expert.bores_by_id)
                 if (route1 and was_active and not expert.done and observed_nodes is not None
@@ -10176,414 +10021,60 @@ def _exercise_routing_native(
                                          route1_right_fk_axial_m=float((optical_pads[i][0]-bore.center_m)@bore.frame[:, 1]),
                                          route1_applied_right_axial_m=float(command[15:18]@bore.frame[:, 1])*wrist_rate*DT_CTRL,
                                          route1_rim_n=current['fixture_loads_n'].get(slot, 0.))
-                if skill_bore_stage and (use_skill_safety or args.collect_stereo_skills):
+                if skill_bore_stage and use_skill_safety:
                     started = perf_counter()
                     slot = data_subgoal['fixture_id']
                     bore = observed_bores[slot] if optical_policy else expert.bores_by_id[slot]
                     axis = bore.frame[:, 1]
                     nominal = actions_24d[i].copy()
-                    wrist_pos = base_w_np[i, :, :3] - env_origins_np[i]
-                    wrist_rot = base_w_np[i, :, 3:7]
-                    active_q = np.stack((left_active_q[i], right_active_q[i]))
-                    finger_n = np.asarray([
-                        current['left_digit_loads_n'], current.get('right_digit_loads_n', (0.,) * 5),
-                    ])
-                    palm_n = np.array([current['left_palm_n'], current.get('right_palm_n', 0.)])
-                    obs, visual_frame = (None, None)
-                    if stereo is not None and visual_samples is not None and (
-                        policy_mode == 'stereo' or args.collect_stereo_skills
-                    ):
-                        obs, visual_frame = _skill_stereo_observation(
-                            stereo, i, data_stage, slot, wrist_pos, wrist_rot, active_q,
+                    angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
+                    poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
+                    poses[:, :3] -= env_origins_np[i]
+                    guard = partial(
+                        lane_guard.verify, nominal=nominal, nodes=nodes_env_i, right_mesh_poses=poses,
+                        q=cur_q_active[i], pos=cur_pos_env[i], angles=cur_angles[i],
+                        q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 1, :3],
+                        anchor_rot=expert.anchor_rot[1], mount_limit=mount_lim, wrist_rate=wrist_rate,
+                        angular_limit=angle_limit, bore_axis=axis, spatial=spatial_skill,
+                        bore_margin_m=0., diagnose_margin=True, allow_fixture_escape=False,
+                    )
+                    if spatial_skill:
+                        left_poses = link_wxyz_np[i, 0, left_mesh_body_ids].copy()
+                        left_poses[:, :3] -= env_origins_np[i]
+                        left_guard = partial(
+                            lane_left_guard.verify, nominal=_swap_wrist_action(nominal), nodes=nodes_env_i,
+                            right_mesh_poses=left_poses, q=cur_q_active[i][::-1], pos=cur_pos_env[i][::-1],
+                            angles=cur_angles[i][::-1], q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 0, :3],
+                            anchor_rot=expert.anchor_rot[0], mount_limit=mount_lim,
+                            wrist_rate=wrist_rate, angular_limit=angle_limit, bore_axis=axis, spatial=True,
+                            allow_fixture_escape=False,
                         )
-                        if obs is not None and args.collect_stereo_skills:
-                            stereo_rows[i].append({
-                                **{field: np.asarray(value).copy() for field, value in obs.items()},
-                                'expert_local_action': world_to_fixture_action(nominal, visual_frame).astype(np.float32),
-                                'expert_local_residual': encode_routing_residual(
-                                    nominal, visual_frame, wrist_rotations[1], expert.anchor_rot[1],
-                                ).astype(np.float32),
-                                'contact_target': np.concatenate((finger_n, palm_n[:, None]), axis=1).reshape(12).astype(np.float32),
-                                'control_step': np.int64(win_idx),
-                            })
-                    if use_skill_safety:
-                        stage_counts = skill_stage_counts.setdefault(data_stage, {})
-                        visual_servo = optical_policy and practical and expert.rgb_visual_control_stage is not None
-                        authority = (guided_diffusion and not visual_servo
-                                     and _guided_wrist_authority(data_stage, expert, current))
-                        if authority:
-                            live_grip = actions_24d[i, :12].copy()
-                            expert.guided_owned_stage = data_stage
-                            # The native finger servo keeps the grasp. The planner owns wrist motion.
-                            nominal[12:] = 0.
-                            if practical and data_stage == 'thread_send':
-                                tip_axial = float((nodes_env_i[-1] - np.asarray(bore.center_m)) @ axis)
-                                if tip_axial >= expert.guided_best_tip_axial_m + .002:
-                                    expert.guided_best_tip_axial_m = tip_axial
-                                    expert.guided_no_progress_windows = 0
-                                elif tip_axial >= -.035:
-                                    expert.guided_no_progress_windows += 1
-                        if visual_servo:
-                            nominal = _rgb_visual_servo_action(nominal, data_stage, bore, slot, current)
-                        angle_limit = min(1.42, float(ROTATION_CONTRACT['angle_limit_rad']) - 0.05)
-                        poses = link_wxyz_np[i, 1, right_mesh_body_ids].copy()
-                        poses[:, :3] -= env_origins_np[i]
-                        guard = partial(
-                            lane_guard.verify, nominal=nominal, nodes=nodes_env_i, right_mesh_poses=poses,
-                            q=cur_q_active[i], pos=cur_pos_env[i], angles=cur_angles[i],
-                            q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 1, :3],
-                            anchor_rot=expert.anchor_rot[1], mount_limit=mount_lim, wrist_rate=wrist_rate,
-                            angular_limit=angle_limit, bore_axis=axis, spatial=spatial_skill,
-                            bore_margin_m=guided_bore_margin_m, diagnose_margin=not guided_diffusion,
-                            allow_fixture_escape=guided_diffusion and practical,
-                        )
-                        if spatial_skill:
-                            left_poses = link_wxyz_np[i, 0, left_mesh_body_ids].copy()
-                            left_poses[:, :3] -= env_origins_np[i]
-                            left_guard = partial(
-                                lane_left_guard.verify, nominal=_swap_wrist_action(nominal), nodes=nodes_env_i,
-                                right_mesh_poses=left_poses, q=cur_q_active[i][::-1], pos=cur_pos_env[i][::-1],
-                                angles=cur_angles[i][::-1], q_low=q_lo, q_high=q_hi, anchor_pos=anchor_env_np[i, 0, :3],
-                                anchor_rot=expert.anchor_rot[0], mount_limit=mount_lim,
-                                wrist_rate=wrist_rate, angular_limit=angle_limit, bore_axis=axis, spatial=True,
-                                allow_fixture_escape=guided_diffusion and practical,
-                            )
-                            guard = partial(_verify_spatial_routing_action, right=guard, left=left_guard, nominal=nominal)
-                        optical_send_limit = authority and optical_policy and data_stage == 'thread_send'
-                        if optical_send_limit:
-                            send_loads = (current['right_thumb_n'],current['right_index_n'])
-                            bounded_send = partial(_bounded_rgb_send_action,axis=axis,loads=send_loads)
-                            certify = guard
-
-                            def guard(action, rod, **kwargs):
-                                if np.max(np.abs(bounded_send(action)-action)) > 2.e-7:
-                                    return 'rgb_send_motion_envelope'
-                                return certify(action,rod,**kwargs)
-                        horizon = guided_horizons[i] if guided_diffusion else None
-                        stage_key = (data_stage, slot)
-                        guide_key = (*stage_key, tuple(expert.completed_pegs))
-                        preflight = (guided_diffusion and not authority and guide_key not in prepared_guided_keys
-                                     and disturbance_left_m[i] <= 1e-9)
-                        retained = False
-                        continuation = None
-                        candidate = nominal.copy()
-                        infer_ms = 0.
-                        recovery = keep_recovery = False
-                        chunk_candidate = False
-                        reason = 'contact_or_stage'
-                        oblique_bore = abs(float(axis[1])) < math.cos(.09)
-                        peg_support = None
-                        if practical and authority and oblique_bore and data_stage == 'thread_send' and expert.completed_pegs:
-                            peg_id = expert.completed_pegs[-1]
-                            prior_peg = observed_pegs[peg_id] if optical_policy else expert.pegs_by_id[peg_id]
-                            side = expert.control_peg_compliance[peg_id]
-                            margin = side.get('depth_margin_m')
-                            if (prior_peg.half_length_m <= .07 and margin is not None and margin < .017
-                                    and side['crossing_xyz_m'][0] > prior_peg.center_m[0]
-                                    and current['left_total_n'] >= .25 and win_idx % 3 != 0
-                                    and (left_keepout is None or np.linalg.norm(left_keepout) < .04)):
-                                peg_support = np.array([-.22, 0., .14])
-                        if visual_servo:
-                            certified_guard = partial(
-                                guard, predicted=nodes_env_i, **(
-                                    {'wire_guard': False} if spatial_skill else {'_skip_shared_wire': True}))
-                            actions_24d[i], rejection = _rgb_certified_visual_action(nominal, certified_guard)
-                            reason = 'visual_tactile_control' if rejection is None else 'visual_tactile_hold:'+rejection
-                            counts = guided_lane_counts[i]
-                            counts['visual_tactile_windows'] += 1
-                            counts['visual_tactile_motion_windows'] += int(np.any(actions_24d[i, 12:]))
-                        elif not optical_fixtures_ready and policy_mode != 'stereo':
-                            reason = 'invalid_visual_fixture'
-                        elif guided_diffusion and data_stage == 'thread_bypass' and not authority:
-                            reason = 'native_bypass_release_preparation'
-                        elif not preflight and not _skill_contact_gate(data_stage, expert, current):
-                            pass
-                        elif peg_support is not None:
-                            reason = 'short_peg_support'
-                        elif not authority and disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send':
-                            step_m = min(disturbance_left_m[i], .12 * DT_CTRL * wrist_rate)
-                            disturbed = nominal.copy()
-                            disturbed[15:18] += bore.frame[:, 0] * (step_m / (DT_CTRL * wrist_rate))
-                            candidate = _project_skill_action(disturbed, nominal, axis)
-                            offset = float(np.linalg.norm(candidate[15:18] - nominal[15:18]) * DT_CTRL * wrist_rate)
-                            rejected = guard(candidate, nodes_env_i)
-                            if rejected is None and offset > 1e-8:
-                                disturbance_left_m[i] = max(0., disturbance_left_m[i] - offset)
-                                skill_perturbation_windows += 1
-                                reason = 'controlled_perturbation'
-                            else:
-                                reason = rejected or 'perturbation_clipped'
-                        elif horizon is not None and horizon.ready(win_idx, stage_key):
-                            retained = True
-                            candidate, reason = horizon.take(
-                                win_idx, stage_key, nominal, axis, nodes_env_i, guard, keep_left_lift=compact,
-                                keep_left_escape=left_keepout is not None and bool(np.any(left_keepout)),
-                            )
-                        elif use_skill:
-                            if policy_mode == 'stereo' and obs is None:
-                                reason = 'invalid_visual_observation'
-                            elif policy_mode == 'stereo':
-                                start_infer = perf_counter()
-                                tensor_obs = {field: torch.as_tensor(value, device=device)[None]
-                                              for field, value in obs.items()}
-                                if args.skill_perturbation == 'noisy':
-                                    tensor_obs = augment_routing_stereo(tensor_obs, generator=observation_rng)
-                                with torch.inference_mode():
-                                    local, _ = skill(tensor_obs)
-                                    if spatial_skill:
-                                        candidate = apply_routing_residual(
-                                            local[0, 0], nominal, visual_frame, wrist_rotations[1], expert.anchor_rot[1],
-                                        ).cpu().numpy()
-                                    else:
-                                        proposed = fixture_to_world_action(local[0, 0], visual_frame).cpu().numpy()
-                                        candidate = _project_skill_action(proposed, nominal, axis)
-                                infer_ms = (perf_counter() - start_infer) * 1000.
-                                reason = guard(candidate, nodes_env_i) or 'applied'
-                            else:
-                                control_bore = bore if observed_bores is None else observed_bores[slot]
-                                frame = world_to_fixture_frame(control_bore.center_m, control_bore.axis_xyz)
-                                angular_velocity = Rotation.from_matrix(
-                                    wrist_rotations @ prev_rotation.transpose(0, 2, 1)
-                                ).as_rotvec() / DT_CTRL if prev_rotation is not None else np.zeros((2, 3))
-                                values = {
-                                    'nodes_xyz': nodes_env_i, 'nodes_vel': policy_velocity,
-                                    'wrist_pos': wrist_pos, 'wrist_rot': wrist_rot, 'active_q': active_q,
-                                    'wrist_angular_vel': angular_velocity,
-                                    'material': lane_material,
-                                }
-                                if not use_diffusion:
-                                    values.update(per_finger_n=finger_n, palm_n=palm_n)
-                                observation = values
-                                observed_center, observed_axis = control_bore.center_m, control_bore.axis_xyz
-                                thickness = control_bore.axial_thickness_m if compact else 0.
-                                if skill_noise_cpu_rng is not None:
-                                    sampled = dict(values, fixtures=control_fixtures)
-                                    sampled = perturb_routing_observation(
-                                        {key: torch.as_tensor(value, dtype=torch.float32)[None] for key, value in sampled.items()},
-                                        generator=skill_noise_cpu_rng,
-                                    )
-                                    observation = {key: value[0].numpy() for key, value in sampled.items()}
-                                    observed_fixture = observation['fixtures'][4 + int(slot.rsplit('_', 1)[-1])]
-                                    observed_center, observed_axis = observed_fixture[:3], observed_fixture[3:6]
-                                    frame = world_to_fixture_frame(observed_center, observed_axis)
-                                condition = skill_condition(
-                                    observation, center_m=observed_center, axis_xyz=observed_axis, stage=data_stage,
-                                    axial_thickness_m=thickness, include_contacts=not use_diffusion,
-                                )
-                                if use_diffusion:
-                                    pads = np.stack([link_wxyz_np[i, side, ids].copy()
-                                                     for side, ids in enumerate(pad_bodies)])
-                                    pads[..., :3] -= env_origins_np[i]
-                                    pad_centers = pads[..., :3].copy()
-                                    for hand, side in enumerate(('left', 'right')):
-                                        for pad, name in ((0, 'thumb'), (1, 'index'), (5, 'palm')):
-                                            pad_centers[hand, pad] = pads_i[side][name] - env_origins_np[i]
-                                    values.update(
-                                        rest_material_s=sensor_rest_s, pad_poses=pads, pad_contact_xyz=pad_centers,
-                                        fixtures=control_fixtures,
-                                    )
-                                    if guided_diffusion:
-                                        values['left_follow_scale'] = float(expert._left_follow_gain(bore, observed_pegs if optical_policy else None))
-                                        if fixture_preplan:
-                                            values['left_keepout'] = (left_keepout if left_keepout is not None
-                                                                     else np.zeros(3))
-                                    fgn_state, staged = _stage_diffusion_inputs(
-                                        values, observation,
-                                        (condition, nominal, frame, wrist_rotations[1], expert.anchor_rot[1], axis),
-                                        device=device, async_upload=guided_diffusion,
-                                    )
-                                    condition_dev, nominal_dev, frame_dev, wrist_dev, anchor_dev, axis_dev = staged
-                                    decode = (lambda local: apply_routing_residual(
-                                        local, nominal_dev, frame_dev, wrist_dev, anchor_dev,
-                                    )) if spatial_skill else None
-                                    if optical_send_limit:
-                                        project = partial(_bounded_rgb_send_action,axis=axis_dev,loads=send_loads)
-                                    elif spatial_skill:
-                                        project = None
-                                    else:
-                                        project = lambda chunks: _project_skill_action(chunks,nominal_dev,axis_dev)
-                                    decision = choose_diffusion(
-                                        skill, condition_dev[None], frame_dev, skill_fgn, fgn_state, nominal,
-                                        stage=data_stage, bore_index=int(slot.rsplit('_', 1)[-1]),
-                                        guard=guard, decode_chunk=decode, nominal_tensor=nominal_dev,
-                                        project_chunk=project,
-                                        active_pegs=tuple(int(peg.rsplit('_', 1)[-1]) for peg in expert.completed_pegs),
-                                         expect_crossing=(data_stage == 'thread_send' and np.dot(
-                                             observation['nodes_xyz'][-1] - observed_center, observed_axis)
-                                             < .5 * control_bore.axial_thickness_m),
-                                        started_at=started, generator=skill_generator, mode=policy_mode,
-                                        noisy_observation=skill_noise_cpu_rng is not None, prepare=preflight,
-                                        bore_prefilter=(lambda forecasts: bore_sweep_sample_clear(
-                                            nodes_env_i, forecasts, lane_guard.bores,
-                                            lane_guard.wire_radius_m + guided_bore_margin_m,
-                                        )) if guided_diffusion else None,
-                                        decode_tensors=(nominal_dev, frame_dev, wrist_dev, anchor_dev)
-                                        if spatial_skill and not optical_send_limit else None,
-                                    )
-                                    candidate, reason, infer_ms = decision.action, decision.reason, decision.inference_ms
-                                    continuation = decision.continuation
-                                    if preflight:
-                                        prepared_guided_keys.add(guide_key)
-                                    recovery = keep_recovery = reason in ('failure_risk', 'uncertainty')
-                                else:
-                                    condition = torch.as_tensor(condition, device=device)[None]
-                                    decode = (lambda local: apply_routing_residual(
-                                        local, nominal, frame, wrist_rotations[1], expert.anchor_rot[1],
-                                    )) if spatial_skill else None
-                                    start_infer = perf_counter()
-                                    with torch.inference_mode():
-                                        local, risk_logits = skill(condition)
-                                        proposed = (decode(local[0, 0]) if decode is not None else
-                                                    fixture_to_world_action(local[0, 0], frame))
-                                        payload = torch.cat((proposed, risk_logits[0].flatten())).cpu().numpy()
-                                    candidate = payload[:24] if spatial_skill else _project_skill_action(payload[:24], nominal, axis)
-                                    infer_ms = (perf_counter() - start_infer) * 1000.
-                                    threshold = getattr(skill, 'recovery_threshold', .65)
-                                    chunk_candidate = policy_mode == 'chunk'
-                                    if chunk_candidate:
-                                        signal = float(payload[24:].max())
-                                        lower = max(.000001, threshold - .08)
-                                        recovery = signal >= math.log(threshold / (1. - threshold))
-                                        keep_recovery = signal >= math.log(lower / (1. - lower))
-                                    reason = guard(candidate, nodes_env_i) or 'applied'
-                        if use_skill:
-                            gate = recovery_gates[i]
-                            already_active = gate.active and gate.stage == data_stage and gate.window == win_idx - 1
-                            confirmed = gate.update(win_idx, data_stage, high=recovery, keep=keep_recovery)
-                            skill_recovery_signals += int(recovery)
-                            skill_recovery_triggers += int(confirmed and not already_active)
-                            if chunk_candidate and confirmed and reason == 'applied':
-                                reason = 'chunk_recovery_replan'
-                        elapsed = (perf_counter() - started) * 1000.
-                        if (infer_ms or retained) and elapsed >= 16.7:
-                            reason = 'deadline'
-                        if reason in ('applied', 'controlled_perturbation'):
-                            actions_24d[i] = candidate
-                        if reason == 'applied' and np.linalg.norm(candidate - nominal) < 1e-7:
-                            reason = 'nominal_unchanged'
-                        certified_learner = reason == 'applied'
-                        stalled_feed = practical and expert.guided_no_progress_windows >= 72
-                        if authority and stalled_feed and win_idx % 4 == 0 and expert.left_feed_direction is not None:
-                            reason = 'cooperative_feed_probe'
-                        shield_started = None
-                        if authority and reason != 'applied':
-                            shield_started = perf_counter()
-                            rejected = reason
-                            guided_rejection_counts[rejected] = guided_rejection_counts.get(rejected, 0) + 1
-                            _hold_measured_wrists(
-                                cur_pos_env[i], cur_angles[i], base_w_np[i], env_origins_np[i],
-                                expert.anchor_rot, wrist_rotations,
-                            )
-                            opposing = min(current['right_thumb_n'], current['right_index_n'])
-                            grip_for_escape = (
-                                rejected != 'invalid_visual_fixture' and current['left_total_n'] >= .15
-                                and max(current['right_thumb_n'], current['right_index_n']) < 30.
-                                and (rejected != 'contact_or_stage' or opposing >= .025 or (
-                                    max(current['right_thumb_n'], current['right_index_n']) >= .15
-                                    and expert.ledger.right_station_m is not None
-                                    and np.linalg.norm(
-                                        polyline_material_xyz(nodes_env_i, expert.ledger.right_station_m, args.wire_length_m)
-                                        - (pads_i['right']['pocket'] - env_origins_np[i])
-                                    ) <= .024
-                                ))
-                            )
-                            build_primitives = partial(guided_shield_primitives,
-                                live_grip, nodes_env_i, policy_velocity, sensor_rest_s,
-                                left_grasp_s=expert.ledger.left_station_m,
-                                right_grasp_s=expert.ledger.right_station_m if grip_for_escape else None,
-                                allow_feed=rejected != 'contact_or_stage' or opposing >= .045,
-                                bore_center=bore.center_m, bore_axis=axis, bore_lateral=bore.frame[:, 0],
-                                bore_half_thickness_m=(.5 * bore.axial_thickness_m
-                                                       if data_stage == 'thread_send' else 0.),
-                                wrist_step_m=DT_CTRL * wrist_rate,
-                                bore_clearance_m=bore.inner_radius_m - lane_guard.wire_radius_m,
-                                stalled_recenter=guided_recenter_streak[i] >= 3,
-                                right_wrist_pos=cur_pos_env[i, 1], right_wrist_rot=wrist_rotations[1],
-                                right_anchor_rot=expert.anchor_rot[1],
-                                left_follow_scale=expert._left_follow_gain(bore, observed_pegs if optical_policy else None), left_keepout=left_keepout,
-                                left_feed_direction=expert.left_feed_direction if stalled_feed else None,
-                                adapt_tip_axis=practical and data_stage == 'thread_send'
-                                and (oblique_bore or stalled_feed),
-                                advance_seated_sleeve=practical and data_stage == 'thread_send'
-                                and expert.guided_no_progress_windows >= 16
-                                and expert.control_bore_metrics[slot]['threaded'],
-                                left_peg_support=peg_support,
-                                project_action=bounded_send if optical_send_limit else None,
-                            )
-                            physical_guard = partial(
-                                guard, bore_margin_m=0.,
-                                **({'penetration_limit_m': guard_penetration_limit} if practical else {}),
-                            )
-                            sweep_prefilter = partial(
-                                bore_sweep_sample_clear, nodes_env_i,
-                                bores=lane_guard.bores, radius_m=lane_guard.wire_radius_m,
-                                penetration_limit_m=guard_penetration_limit,
-                            )
-                            actions_24d[i], reason, physical_rejections = resolve_guided_action(
-                                build_primitives(), physical_guard, prefilter=sweep_prefilter, progress_axis=axis,
-                            )
-                            fixture_blocked = any(
-                                cause.endswith('native_fixture_sdf') for cause in physical_rejections.values()
-                            )
-                            held_by_fixture = (reason == 'guided_shield_hold' and fixture_blocked
-                                               and win_idx % 3 == 0)
-                            if compact and (reason == 'guided_shield_stop' or held_by_fixture):
-                                escaped, escape_reason, extra_rejected = resolve_guided_action(
-                                    build_primitives(compact_rescue_only=True), physical_guard,
-                                    prefilter=sweep_prefilter, progress_axis=axis,
-                                )
-                                physical_rejections.update(extra_rejected)
-                                if escape_reason != 'guided_shield_stop':
-                                    actions_24d[i], reason = escaped, escape_reason
-                            counts = guided_lane_counts[i]['shield_physical_rejections']
-                            for primitive, cause in physical_rejections.items():
-                                by_cause = counts.setdefault(primitive, {})
-                                by_cause[cause] = by_cause.get(cause, 0) + 1
-                            if reason == 'guided_shield_stop' and rejected == 'cooperative_feed_probe' and certified_learner:
-                                actions_24d[i], reason = candidate, 'applied'
-                            if reason == 'guided_shield_stop':
-                                blocked = physical_rejections['guided_shield_hold']
-                                if _rgb_visual_continuation(reason, blocked, rgb=optical_policy, practical=practical):
-                                    expert.rgb_visual_control_stage = data_stage
-                                    expert.rgb_send_rebase_pending = data_stage == 'thread_send'
-                                    expert.guided_owned_stage = None
-                                    guided_lane_counts[i]['visual_tactile_switches'] += 1
-                                    actions_24d[i].fill(0.)
-                                    reason = 'visual_tactile_takeover'
-                                else:
-                                    expert.failure_reason = 'guided_shield_uncertified:' + blocked
-                                    expert.done = True
-                            elapsed = (perf_counter() - started) * 1000.
-                        if horizon is not None:
-                            if reason != 'applied':
-                                horizon.clear()
-                            elif continuation is not None:
-                                horizon.start(win_idx, stage_key, continuation)
-                            if authority:
-                                guided_authority_latency_ms.append(elapsed)
-                                if not retained and infer_ms > 0.:
-                                    initial_ms = elapsed if shield_started is None else 1000. * (shield_started - started)
-                                    guided_timing_by_lane[i].append((initial_ms, infer_ms, elapsed - initial_ms, elapsed))
-                                counts = guided_lane_counts[i]
-                                counts['authority_windows'] += 1
-                                counts['learner_applied_windows'] += int(reason == 'applied')
-                                counts['retained_windows'] += int(retained and reason == 'applied')
-                                counts['shield_progress_windows'] += int(reason.startswith('guided_shield_progress'))
-                                if reason == 'guided_shield_recenter':
-                                    guided_recenter_streak[i] = min(6, guided_recenter_streak[i] + 1)
-                                else:
-                                    guided_recenter_streak[i] = max(0, guided_recenter_streak[i] - 1)
-                                counts['shield_recenter_windows'] += int(reason == 'guided_shield_recenter')
-                                counts['shield_retreat_windows'] += int(reason.startswith('guided_shield_retreat'))
-                                counts['shield_hold_windows'] += int(reason == 'guided_shield_hold')
-                                counts['shield_axis_align_windows'] += int(reason == 'guided_shield_align_tip_axis')
-                                counts['shield_peg_support_windows'] += int(reason == 'guided_shield_support_peg')
-                                counts['shield_stop_windows'] += int(reason == 'guided_shield_stop')
-                        skill_decisions.accept(RoutingChoice(actions_24d[i].copy(), reason, elapsed, infer_ms))
-                        stage_counts[reason] = stage_counts.get(reason, 0) + 1
-                        if online_record is not None:
-                            online_record.update(decision=reason, diffusion_inference=infer_ms > 0.,
-                                                 guided_authority=authority, served_shield=shield_started is not None)
+                        guard = partial(_verify_spatial_routing_action, right=guard, left=left_guard, nominal=nominal)
+                    reason = 'contact_or_stage'
+                    if not optical_fixtures_ready:
+                        reason = 'invalid_visual_fixture'
+                    elif (_skill_contact_gate(data_stage, expert, current) and disturbance_left_m[i] > 1e-9 and data_stage == 'thread_send'):
+                        step_m = min(disturbance_left_m[i], .12 * DT_CTRL * wrist_rate)
+                        disturbed = nominal.copy()
+                        disturbed[15:18] += bore.frame[:, 0] * (step_m / (DT_CTRL * wrist_rate))
+                        candidate = _project_skill_action(disturbed, nominal, axis)
+                        offset = float(np.linalg.norm(candidate[15:18] - nominal[15:18]) * DT_CTRL * wrist_rate)
+                        rejected = guard(candidate, nodes_env_i)
+                        if rejected is None and offset > 1e-8:
+                            disturbance_left_m[i] = max(0., disturbance_left_m[i] - offset)
+                            skill_perturbation_windows += 1
+                            reason = 'controlled_perturbation'
+                        else:
+                            reason = rejected or 'perturbation_clipped'
+                    if reason == 'controlled_perturbation':
+                        actions_24d[i] = candidate
+                    skill_decisions.accept(RoutingChoice(
+                        actions_24d[i].copy(), reason, (perf_counter()-started)*1000., 0.))
+                    stage_counts = skill_stage_counts.setdefault(data_stage, {})
+                    stage_counts[reason] = stage_counts.get(reason, 0) + 1
+                    if online_record is not None:
+                        online_record.update(decision=reason, diffusion_inference=False,
+                                             guided_authority=False, served_shield=False)
 
                 if practical:
                     measured = base_w_np[i, :, :3] - env_origins_np[i]
@@ -10895,24 +10386,6 @@ def _exercise_routing_native(
             s_row['routing_policy_metrics'] = policy.summary()
             if route1:
                 s_row['visuotactile_shield'] = route1_by_lane[exp.env_id]
-            if guided_diffusion:
-                guided = guided_lane_counts[exp.env_id]
-                recoveries = sum(event['from_stage'] in skill_stages for event in s_row['recovery_attempts'])
-                expert_recoveries = 0 if optical_policy else recoveries
-                timing = np.asarray(guided_timing_by_lane[exp.env_id])
-                s_row['guided_replan_timing_components_ms'] = (
-                    dict(zip(('before_shield_p95', 'model_p95', 'shield_p95', 'total_p95'),
-                             np.percentile(timing, 95., axis=0).tolist(), strict=True))
-                    | {'samples': len(timing)} if len(timing) else {}
-                )
-                s_row['guided_control'] = dict(
-                    guided, expert_recoveries_from_skill=expert_recoveries,
-                    visual_tactile_recoveries_from_skill=recoveries if optical_policy else 0,
-                    practical_autonomous=bool(s_row['practical_pass'] and guided['learner_applied_windows'] > 0
-                                              and guided['expert_fallback_windows'] == 0 and expert_recoveries == 0),
-                    strict_autonomous=bool(s_row['diagnostic_strict_pass'] and guided['learner_applied_windows'] > 0
-                                           and guided['expert_fallback_windows'] == 0 and expert_recoveries == 0),
-                )
             all_policy_metrics.eligible += policy.eligible
             all_policy_metrics.sent += policy.sent
             all_policy_metrics.latency_ms.extend(policy.latency_ms)
@@ -10933,17 +10406,6 @@ def _exercise_routing_native(
                     success=s_row['success'], failure=s_row['failure_reason'] or None,
                     recovery=[*s_row['recovery_attempts'], *s_row['bypass_recovery_events']] or None,
                 ))
-            if args.collect_stereo_skills:
-                source = {
-                    'board': board_spec.name, 'board_spec_sha256': digest(board_spec.to_support_scene_dict()),
-                    'micro_seed': args.micro_seed, 'micro_fixtures': args.micro_fixtures,
-                    'seed': int(args.seed) + trial_idx, 'ei': args.wire_ei,
-                    'calibration_sha256': stereo.calibration.sha256,
-                }
-                artifact = _write_skill_stereo_batch(output, trial_idx, exp.env_id, stereo_rows[exp.env_id], source)
-                if artifact is not None:
-                    skill_stereo_artifacts.append(artifact)
-
         if record_traj and traj_wrists:
             wrists_arr = np.stack(traj_wrists, axis=0)  # [T, N, 2, 7]
             w_env0 = wrists_arr[:, 0]
@@ -11058,51 +10520,26 @@ def _exercise_routing_native(
             'mpc_stage_decisions': mpc_stage_counts,
             **({'counterfactual': probe_counts} if counterfactual else {}),
             'fgn_observation_noise': args.fgn_observation_noise,
-            'stereo_skill_captures': skill_stereo_artifacts,
+            'stereo_skill_captures': [],
             **(skill_decisions if use_skill_safety else all_policy_metrics).summary(),
         },
         'routing_skills': {
             'stage_decisions': skill_stage_counts,
             'takeover': args.skill_takeover,
             'perturbation': args.skill_perturbation,
-            'action_layout': skill.action_layout if use_skill else None,
+            'action_layout': None,
             'active_decision_ms': RoutingPolicyMetrics._percentiles(skill_decisions.model_decision_ms),
             'native_rgb_capture_and_geometry_ms': RoutingPolicyMetrics._percentiles(skill_sensor_times),
-            'recovery_triggers': skill_recovery_triggers,
-            'recovery_signal_windows': skill_recovery_signals,
+            'recovery_triggers': 0,
+            'recovery_signal_windows': 0,
             'perturbation_windows': skill_perturbation_windows,
             'fgn_measured_contact_normal_windows': 0,
-            'diffusion_input_source': (
-                ('causal_stereo_rgb_geometry_no_simulator_geometry' if optical_policy
-                 else 'simulated_geometric_readback_without_contact_forces') if use_diffusion else None),
-            'stereo_samples': skill_stereo_artifacts,
-            'actor_uses_privileged_observations': use_skill and policy_mode != 'stereo' and not use_diffusion,
+            'diffusion_input_source': None,
+            'stereo_samples': [],
+            'actor_uses_privileged_observations': False,
             'expert_stage_scheduler': True,
-            **({
-                'guided_execution_windows': GUIDED_EXECUTION_WINDOWS,
-                'compares_expert_score': False,
-                'guided_rejections': guided_rejection_counts,
-                'authority_decision_ms': RoutingPolicyMetrics._percentiles(guided_authority_latency_ms),
-                'handoff_brake_windows': sum(lane['guided_control']['handoff_brake_windows']
-                                             for lane in all_trial_summaries),
-                'shield_stop_windows': sum(lane['guided_control']['shield_stop_windows'] for lane in all_trial_summaries),
-                'learner_applied_windows': sum(lane['guided_control']['learner_applied_windows']
-                                               for lane in all_trial_summaries),
-                'retained_windows': sum(lane['guided_control']['retained_windows'] for lane in all_trial_summaries),
-                'shield_progress_windows': sum(lane['guided_control']['shield_progress_windows']
-                                               for lane in all_trial_summaries),
-                'shield_recenter_windows': sum(lane['guided_control']['shield_recenter_windows']
-                                               for lane in all_trial_summaries),
-                'shield_retreat_windows': sum(lane['guided_control']['shield_retreat_windows']
-                                              for lane in all_trial_summaries),
-                'shield_hold_windows': sum(lane['guided_control']['shield_hold_windows'] for lane in all_trial_summaries),
-                'expert_fallback_windows': sum(lane['guided_control']['expert_fallback_windows']
-                                               for lane in all_trial_summaries),
-                'strict_autonomous_episodes': sum(lane['guided_control']['strict_autonomous']
-                                                  for lane in all_trial_summaries),
-            } if guided_diffusion else {}),
-            'expert_action_used_in_safety_projection': use_skill_safety and not guided_diffusion,
-            'native_grip_servo_during_guidance': guided_diffusion,
+            'expert_action_used_in_safety_projection': use_skill_safety,
+            'native_grip_servo_during_guidance': False,
         },
         'code_config_sha256': bundle_meta['seed_sha256'],
         'physics_clock': {'dt_physx_s': DT_PHYSX, 'dt_ctrl_s': DT_CTRL, 'rod_substeps': ROD_SUBSTEPS},
@@ -11195,8 +10632,7 @@ def _requested_routing_board(args):
 
 
 def _needs_routing_stereo(args):
-    return (args.perception_mode != 'ground_truth' or args.routing_policy == 'stereo'
-            or args.collect_stereo_skills or getattr(args, 'stereo_dlo_collect', None) is not None)
+    return args.perception_mode != 'ground_truth' or getattr(args, 'stereo_dlo_collect', None) is not None
 
 
 def _needs_routing_cameras(args):
@@ -11346,7 +10782,7 @@ def run_routing_main(argv=None) -> int:
                         help='Select the routing gate. Both completion and strict diagnostics are always reported.')
     parser.add_argument('--left-anchor-squeeze', action='store_true', help='Controlled post-table Power reinforcement')
     parser.add_argument(
-        '--routing-policy', choices=('expert', 'sag', 'data_mpc', 'fgn_mpc', 'visuotactile', *ROUTING_SKILL_POLICIES),
+        '--routing-policy', choices=ROUTING_POLICIES,
         default='expert',
     )
     parser.add_argument('--route1-guide-mode', choices=('enabled', 'disabled'), default='enabled',
@@ -11356,12 +10792,11 @@ def run_routing_main(argv=None) -> int:
     parser.add_argument('--micro-randomize-board-size', action='store_true',
                         help='Sample the width and height of the micro board face.')
     parser.add_argument('--micro-angle-profile', choices=('legacy', 'tabletop_v2', 'compact_v3'), default='legacy')
-    parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Residual model for DDIM physics ranking or guidance')
+    parser.add_argument('--skill-fgn-checkpoint', type=Path, help='Cosserat-FGN v2 risk model for visuotactile routing')
     parser.add_argument('--fgn-observation-noise', choices=('clean', 'noisy'), default='clean')
     parser.add_argument('--skill-disturbance-mm', type=float, default=0., help='Guarded radial test disturbance')
     parser.add_argument('--skill-takeover', choices=('all', 'thread_send', 'thread_bypass'), default='all')
     parser.add_argument('--skill-perturbation', choices=('clean', 'noisy'), default='clean')
-    parser.add_argument('--collect-stereo-skills', action='store_true', help='Capture RGB and separate expert labels')
     parser.add_argument('--routing-checkpoint', type=Path, help='Offline Cosserat-FGN variant checkpoint')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--stereo-appearance', choices=('orange', 'black_on_dark', 'compact_markerless'),
@@ -11426,21 +10861,20 @@ def run_routing_main(argv=None) -> int:
     )
     if args.stereo_dlo_collect and (
         args.stereo_dlo_stride < 1 or args.routing_policy != 'expert' or args.render_profile != 'default'
-        or args.perception_mode != 'ground_truth' or args.stereo_dlo_checkpoint or args.collect_stereo_skills
+        or args.perception_mode != 'ground_truth' or args.stereo_dlo_checkpoint
         or args.board not in ('one_peg_one_bore', 'one_peg_one_bore_compact')
         or (args.micro_seed is not None and not stereo_compact_micro)
     ):
         parser.error('native stereo collection requires a supported fixture pair and default expert acquisition')
     if args.gpu_min_free_mib is not None and (args.gpu not in (0, 2) or args.gpu_min_free_mib < 8192):
         parser.error('capacity admission requires physical GPU 0 or 2 and at least 8192 free MiB')
-    learned_policies = ('data_mpc', 'fgn_mpc', *ROUTING_SKILL_POLICIES)
-    if (args.routing_policy in learned_policies) != (args.routing_checkpoint is not None) and not args.plan_only:
+    if (args.routing_policy in ROUTING_CHECKPOINT_POLICIES) != (args.routing_checkpoint is not None) and not args.plan_only:
         parser.error('--routing-checkpoint is required for a learned policy')
-    if ((args.routing_policy in (*ROUTING_FGN_DIFFUSION_POLICIES, 'visuotactile')) != (args.skill_fgn_checkpoint is not None)
+    if ((args.routing_policy == 'visuotactile') != (args.skill_fgn_checkpoint is not None)
             and not args.plan_only):
-        parser.error('--skill-fgn-checkpoint is required for FGN reranking, guided diffusion or visuotactile')
-    if args.routing_policy not in ('expert', 'physics_guided_diffusion', 'visuotactile') and args.perception_mode != 'ground_truth':
-        parser.error('stereo perception supports the routing expert and physics_guided_diffusion')
+        parser.error('--skill-fgn-checkpoint is required for visuotactile')
+    if args.routing_policy not in ('expert', 'visuotactile') and args.perception_mode != 'ground_truth':
+        parser.error('stereo perception supports expert diagnostic and visuotactile runs')
     if (args.micro_seed is None) != (args.micro_fixtures is None) or (
         args.micro_seed is not None and args.micro_seed < 0
     ):
@@ -11574,7 +11008,7 @@ def run_routing_main(argv=None) -> int:
         'skill_fgn_checkpoint_sha256': _skill_checkpoint_sha(args),
         'fgn_observation_noise': args.fgn_observation_noise,
         'skill_disturbance_mm': args.skill_disturbance_mm,
-        'collect_stereo_skills': args.collect_stereo_skills,
+        'collect_stereo_skills': False,
         **({'stereo_dlo_collect': args.stereo_dlo_collect, 'stereo_dlo_split': args.stereo_dlo_split,
             'stereo_dlo_stride': args.stereo_dlo_stride, 'stereo_dlo_depth': args.stereo_dlo_depth,
             'stereo_dlo_size': args.stereo_dlo_size,

@@ -1,5 +1,10 @@
 # Changelog
 
+## Route 1 maintenance
+
+- Remove retired teacher/student CLI entry points and learned routing execution. Retain the native solver loader, FGN data assembly, and stereo capture/replay.
+- Preserve Route 1 control and fixture/EI definitions and regression coverage for handoff, threading, and independent safety checks.
+
 ## R50 single-fixture visuotactile routing
 
 - Register the left palm entry from the observed cable and a causal right-hand FK correction. Match the measured standby height and retain tactile verification.
