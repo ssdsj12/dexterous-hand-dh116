@@ -149,11 +149,55 @@ def bore_sweep_sample_clear(nodes, predicted, bores, radius_m, *, penetration_li
     return possible
 
 
+def _exterior_bore_withdrawal_clear(nodes, future, bore, radius_m, limit):
+    # A segment may withdraw from an already overlapping optical envelope only
+    # on the entrance side. Prove distance is nondecreasing to every point of
+    # the bushing, which also bounds the continuous swept maximum.
+    local = (nodes - bore.center_m) @ bore.frame
+    ahead = (future - bore.center_m) @ bore.frame
+    delta = ahead - local
+    entrance, mouth = bore.profile_stations()[0]
+    outer = bore.outer_radius_m()
+    # Only segments that cannot prove a strict swept cap need the separating
+    # certificate. Remote free-tail prediction never overrides an exterior escape.
+    for i in range(len(nodes) - 1):
+        segment = slice(i, i + 2)
+        start = certify_bore_sweep(nodes[segment], bore, wire_radius_m=radius_m,
+                                   penetration_limit_m=limit, threshold_only=True)
+        if start['max_penetration_upper_bound_m'] <= limit:
+            swept = certify_bore_sweep(future[segment], bore, previous_nodes_world=nodes[segment],
+                                       wire_radius_m=radius_m, penetration_limit_m=limit, threshold_only=True)
+            if swept['max_penetration_upper_bound_m'] > limit:
+                return False
+            continue
+        axial_gap = entrance - local[segment, 1].max()
+        axial_retreat = -delta[segment, 1].max()
+        if axial_gap < 0. or axial_retreat <= 0.:
+            return False
+        radial = np.vstack((local[segment][:, [0, 2]], ahead[segment][:, [0, 2]]))
+        radial_near = np.linalg.norm(np.maximum(0., np.maximum(radial.min(axis=0), -radial.max(axis=0))))
+        radial_far = np.linalg.norm(radial, axis=1).max()
+        # For the annular face, every patch point projects directly onto
+        # that face. Its SDF is exactly the axial separation.
+        if not (radial_near >= mouth and radial_far <= outer):
+            radial_motion = np.linalg.norm(delta[segment][:, [0, 2]], axis=1).max()
+            if axial_gap * axial_retreat < (radial_far + outer) * radial_motion:
+                return False
+        end_limit = start['sampled_max_penetration_m'] - 1.e-6
+        if end_limit <= 0.:
+            return False
+        end = certify_bore_sweep(future[segment], bore, wire_radius_m=radius_m,
+                                 penetration_limit_m=end_limit, threshold_only=True)
+        if end['max_penetration_upper_bound_m'] > end_limit:
+            return False
+    return True
+
+
 def _bore_separation_clear(nodes, future, bore, radius_m, limit):
     """Prove an entrance-half separating sweep without raising the collision cap."""
     start = certify_bore_sweep(nodes,bore,wire_radius_m=radius_m,penetration_limit_m=limit)
     if start['max_penetration_upper_bound_m'] > limit:
-        return False
+        return _exterior_bore_withdrawal_clear(nodes, future, bore, radius_m, limit)
     bound = certify_bore_sweep(
         future,bore,previous_nodes_world=nodes,wire_radius_m=radius_m,
         penetration_limit_m=min(limit,start['sampled_max_penetration_m']),threshold_only=True,
@@ -233,6 +277,19 @@ def _fixture_clearance_bound(centers, fixture):
     sdf = trilinear_sdf_sample(values, lower, spacing, clamped)
     bound = np.where(outside > 0.0, np.maximum(outside, sdf - outside), sdf)
     return bound - math.sqrt(3.0) * spacing
+
+
+def fixture_tangent_translation(step, normal):
+    """Remove inward motion and add a small outward bias for a fresh sweep test."""
+    delta = np.asarray(step, dtype=float)
+    n = np.asarray(normal, dtype=float)
+    norm = np.linalg.norm(n)
+    if not np.isfinite(norm) or norm <= 1.e-8 or not np.isfinite(delta).all():
+        return None
+    n = n/norm
+    result = delta-min(0., float(delta@n))*n
+    result += max(0., .00030-float(result@n))*n
+    return result*min(1., .0015/max(np.linalg.norm(result), 1.e-8))
 
 
 def _fixture_barrier_allows_translation(world, radii, clearance, fixture, shift, deformation_budget):
@@ -386,8 +443,13 @@ class NativeRightWristGuard:
                         world, subradii, clearance, fixture, shift, deformation_budget,
                     )
                 ):
+                    closest = world[np.argmin(clearance)]
+                    axes = .0005*np.eye(3)
+                    normal = (_fixture_clearance_bound(closest+axes, fixture)
+                              - _fixture_clearance_bound(closest-axes, fixture))
                     self.last_fixture_blocker = dict(fixture=fixture_name, link=self.link_names[link],
-                                                     clearance_mm=float(1000.*clearance.min()))
+                                                     clearance_mm=float(1000.*clearance.min()),
+                                                     normal_xyz=normal.tolist())
                     return 'native_fixture_sdf'
         if not _skip_shared_wire:
             if predicted is None:
@@ -431,6 +493,224 @@ class RoutingChoice:
         return self.reason == 'applied'
 
 
+class ContinuousBoreInsertion:
+    """Align a measured tip outside the entrance and learn radial bias on rim contact."""
+
+    _SPIRAL_MM = (
+        (0.0, 0.0), (3.0, 0.0), (0.0, 3.0), (-3.0, 0.0), (0.0, -3.0),
+        (3.0, 3.0), (-3.0, 3.0), (3.0, -3.0), (-3.0, -3.0),
+        (6.0, 0.0), (0.0, 6.0), (-6.0, 0.0), (6.0, 3.0), (-6.0, 3.0),
+        (6.0, -3.0), (-6.0, -3.0), (3.0, 6.0), (-3.0, 6.0),
+    )
+
+    def __init__(self):
+        self.phase = 'align'
+        self.integral_m = np.zeros(3)
+        self.radial_step_m = np.zeros(3)
+        self.rejected = False
+        self.tip_radial_error_m = None
+        self.tip_axial_m = None
+        self.filtered_tip_offset = None
+        self.jump_windows = 0
+        self.align_windows = 0
+        self.retract_windows = 0
+        self.reject_windows = 0
+        self.probe_index = 0
+        self.bias_offset_m = np.zeros(3)
+        self.in_throat = False
+        self.throat_entered = False
+        self.jam_windows = 0
+
+    def _smooth_tip(self, tip_offset):
+        raw = np.asarray(tip_offset, dtype=float)
+        if self.filtered_tip_offset is None:
+            self.filtered_tip_offset = raw.copy()
+            self.jump_windows = 0
+            return self.filtered_tip_offset
+        diff = raw - self.filtered_tip_offset
+        dist = float(np.linalg.norm(diff))
+        if dist > .008:
+            self.jump_windows += 1
+            if self.jump_windows < 3:
+                step = diff * (.003 / dist)
+            else:
+                self.jump_windows = 0
+                step = .55 * diff
+        else:
+            self.jump_windows = 0
+            step = diff
+        self.filtered_tip_offset = self.filtered_tip_offset + step
+        return self.filtered_tip_offset
+
+    def _set_spiral_bias(self, axis):
+        ax = np.asarray(axis, dtype=float)
+        ax = ax / max(np.linalg.norm(ax), 1.e-9)
+        up = np.array([0., 0., 1.]) - ax[2] * ax
+        if np.linalg.norm(up) < 1.e-6:
+            up = np.array([1., 0., 0.]) - ax[0] * ax
+        up /= np.linalg.norm(up)
+        e0 = np.cross(ax, up)
+        e0 /= max(np.linalg.norm(e0), 1.e-9)
+        dx_mm, dz_mm = self._SPIRAL_MM[self.probe_index % len(self._SPIRAL_MM)]
+        self.bias_offset_m = .001 * (dx_mm * e0 + dz_mm * up)
+
+    def step(self, tip_offset, *, axis, rim_n, threaded, sweep_certified, rejected,
+             crossing_offset=None, in_throat=False, grip_radial_offset=None):
+        smoothed = self._smooth_tip(tip_offset)
+        axial = float(smoothed @ axis)
+        radial_raw = smoothed - axial * axis
+        if grip_radial_offset is not None and not threaded:
+            ax = np.asarray(axis, dtype=float)
+            ax = ax / max(np.linalg.norm(ax), 1.e-9)
+            up = np.array([0., 0., 1.]) - ax[2] * ax
+            if np.linalg.norm(up) < 1.e-6:
+                up = np.array([1., 0., 0.]) - ax[0] * ax
+            up /= np.linalg.norm(up)
+            grip_rad = np.asarray(grip_radial_offset, dtype=float)
+            grip_rad = grip_rad - float(grip_rad @ ax) * ax
+            # Anchor pre-entry around droop-compensated coaxial FK (+6.5mm up) + bounded stereo refinement (<=4.5mm),
+            # preventing +-18mm black-wire stereo outliers from dragging the cantilever off the bore aperture.
+            tip_ref = radial_raw * min(1., .0045 / max(float(np.linalg.norm(radial_raw)), 1.e-9))
+            stereo_w = .50 if self.probe_index == 0 else .20
+            radial = (grip_rad - (.0065 * up + self.bias_offset_m)) + stereo_w * tip_ref
+        else:
+            radial = radial_raw - self.bias_offset_m
+        radial = radial - float(radial @ axis) * axis
+        error = float(np.linalg.norm(radial))
+        self.tip_axial_m, self.tip_radial_error_m = axial, error
+
+        clear_approach = axial <= -.012 and rim_n < .02
+        self.reject_windows = self.reject_windows + 1 if rejected else 0
+        if not in_throat:
+            self.throat_entered = False
+        elif rim_n < .15:
+            self.throat_entered = True
+        self.in_throat = bool(self.throat_entered)
+        engaged = bool(threaded or self.throat_entered)
+        if engaged:
+            self.jam_windows = self.jam_windows + 1 if rim_n >= .65 else 0
+            hit_rim = not threaded and self.jam_windows >= 5
+            still_retracting = False
+            too_close_unaligned = False
+        else:
+            self.jam_windows = 0
+            hard_reject = (self.reject_windows >= 14) if self.phase == 'insert' else bool(rejected)
+            hit_rim = not threaded and not clear_approach and (rim_n >= .08 or hard_reject)
+            still_retracting = (
+                not threaded and self.phase == 'retract'
+                and (rim_n >= .03 or (axial > -.009 and self.retract_windows < 9))
+            )
+            # Keep initial pre-entry retract only when outside clearance zone on first approach.
+            too_close_unaligned = (
+                not threaded and self.phase != 'insert' and self.probe_index == 0
+                and error > .0035 and axial > -.010
+            )
+        if hit_rim or still_retracting or too_close_unaligned:
+            if self.phase == 'insert' and hit_rim and not engaged:
+                # Physical rim contact proves the current aim hit the wall; advance spiral probe.
+                self.probe_index += 1
+                self._set_spiral_bias(axis)
+                self.retract_windows = 0
+            elif self.phase != 'retract':
+                self.retract_windows = 0
+            self.phase = 'retract'
+            self.throat_entered = False
+            self.retract_windows += 1
+            self.align_windows = 0
+            self.integral_m[:] = 0.
+            self.radial_step_m[:] = 0.
+            return -.00055 * axis
+
+        if engaged and grip_radial_offset is not None:
+            grip_rad = np.asarray(grip_radial_offset, dtype=float)
+            grip_rad = grip_rad - float(grip_rad @ axis) * axis
+            grip_norm = float(np.linalg.norm(grip_rad))
+            # Coaxially center the upstream pinch into the <=8mm tube to minimize wall bending friction
+            # and satisfy the causal bore-continuation coaxial aperture check.
+            coaxial = -.14 * grip_rad if grip_norm > .004 else np.zeros(3)
+            if threaded and crossing_offset is not None:
+                c_rad = crossing_offset - float(crossing_offset @ axis) * axis
+                servo = -.18 * c_rad + coaxial
+            else:
+                servo = coaxial
+            self.radial_step_m = servo * min(1., .00060 / max(np.linalg.norm(servo), 1.e-9))
+        else:
+            if threaded and crossing_offset is not None:
+                radial = crossing_offset - float(crossing_offset @ axis) * axis
+            self.integral_m -= .0015 * radial
+            self.integral_m *= min(1., .00030 / max(np.linalg.norm(self.integral_m), 1.e-9))
+            servo = -.24 * radial + self.integral_m
+            self.radial_step_m = servo * min(1., .00090 / max(np.linalg.norm(servo), 1.e-9))
+
+        if engaged:
+            self.phase = 'insert'
+            self.align_windows = 0
+            self.retract_windows = 0
+            if rim_n >= .40:
+                axial_step = 0.
+            elif rim_n >= .28:
+                axial_step = .00045
+            else:
+                axial_step = .00075
+            return self.radial_step_m + axial_step * axis
+
+        rim_ok = rim_n < .08
+        if self.phase == 'insert':
+            aligned = rim_ok
+        else:
+            radial_limit = .0030 if self.probe_index == 0 else .0050
+            self.align_windows += 1
+            aligned = rim_ok and (threaded or error <= radial_limit or (self.align_windows >= 28 and error <= .014))
+
+        if aligned:
+            self.phase = 'insert'
+            self.align_windows = 0
+            self.retract_windows = 0
+            axial_step = .00080
+        else:
+            self.phase = 'align'
+            if not threaded and axial < -.022 and error <= .014 and rim_n < .02:
+                axial_step = min(.00055, -.014 - axial)
+            else:
+                axial_step = 0.
+        return self.radial_step_m + axial_step * axis
+
+def project_bore_feed(nominal, axis, recenter, certify, *, forecast_recenter=None, advance=True, allow_retreat=False,
+                      compass_step=None):
+    """Select the highest-progress certified radial/axial action in a bounded fan."""
+    ax = np.asarray(axis, dtype=float)
+    ax = ax / max(np.linalg.norm(ax), 1.e-9)
+    raw_axial = float(nominal[15:18] @ ax)
+    axial = raw_axial if (allow_retreat and raw_axial < 0.) else (max(0., raw_axial) if advance else 0.)
+    left_axial = float(nominal[12:15] @ ax)
+    radial_candidates = [np.asarray(recenter)]
+    if forecast_recenter is not None:
+        radial_candidates.append(np.asarray(forecast_recenter))
+    radial_candidates.append(.5*radial_candidates[0])
+    if compass_step is not None and compass_step > 0.:
+        up = np.array([0., 0., 1.]) - ax[2] * ax
+        if np.linalg.norm(up) < 1.e-6:
+            up = np.array([1., 0., 0.]) - ax[0] * ax
+        up /= np.linalg.norm(up)
+        e0 = np.cross(ax, up)
+        e0 /= max(np.linalg.norm(e0), 1.e-9)
+        s7 = .70710678
+        dirs = (e0, -e0, up, -up, s7*(e0+up), s7*(-e0+up), s7*(-e0-up), s7*(e0-up))
+        for mag in (compass_step, 1.75*compass_step):
+            for d in dirs:
+                radial_candidates.append(mag * d)
+    fractions = (1., .5, 0.) if (allow_retreat and axial < 0.) else ((.75, .50, .25, 0.) if axial > 0. else (0.,))
+    for fraction in fractions:
+        for radial in radial_candidates:
+            candidate = nominal.copy()
+            candidate[18:] = 0.
+            candidate[12:15] = fraction*left_axial*ax
+            candidate[15:18] = fraction*axial*ax + radial-float(radial @ ax)*ax
+            if np.linalg.norm(candidate[12:18]) > 1.e-10 and certify(candidate):
+                return candidate
+    return None
+
+
 class Route1RimRecovery:
     """A measured retract followed by a bounded radial search at the bore entrance."""
 
@@ -443,15 +723,20 @@ class Route1RimRecovery:
         self.windows = 0
         self.stall = 0
         self.stall_origin = None
+        self.retract_m = .005
 
-    def step(self, wrist, axis, *, rejected, rim_n, supported):
+    def step(self, wrist, axis, *, rejected, rim_n, supported, prestage=False, pre_entry=False, pause=False):
         wrist = np.asarray(wrist)
+        if pause and self.phase is not None:
+            # A temporary one-jaw dropout should not compound the requested retreat.
+            return None
         if not supported:
             self.phase = self.stall_origin = None
             self.stall = 0
             return None
         if self.phase is None:
-            required = rejected and rim_n >= .10
+            immediate = prestage or pre_entry
+            required = (rejected or rim_n >= .12) if immediate else rejected and rim_n >= .10
             if not required:
                 self.stall = 0
                 return None
@@ -459,18 +744,19 @@ class Route1RimRecovery:
                 self.stall_origin = wrist.copy()
                 self.stall = 0
             self.stall += 1
-            if self.stall < 8 or self.attempts >= 5:
+            if self.stall < (1 if immediate else 8) or self.attempts >= 5:
                 return None
             up = np.array([0.,0.,1.])-axis[2]*axis
             up /= max(np.linalg.norm(up), 1.e-9)
             across = np.cross(axis,up)
             self.probe = (.004*up, .007*up, .004*across, -.004*across, -.004*up)[self.attempts]
             self.origin = wrist.copy()
+            self.retract_m = .008 if prestage else .005
             self.phase = 'retract'
             self.attempts += 1
             self.windows = 0
         self.windows += 1
-        retract_target = self.origin-.005*axis
+        retract_target = self.origin-self.retract_m*axis
         if self.phase == 'retract' and float((wrist-retract_target)@axis) <= .00035:
             self.phase = 'recenter'
         target = retract_target if self.phase == 'retract' else retract_target+self.probe-self.trim

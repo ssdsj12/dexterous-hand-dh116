@@ -5330,6 +5330,91 @@ class BandedRoutingWire:
                 return length
         return None
 
+    def _hanging_distal_arc(self, wire, anchor, prior, index, forward=None):
+        # The free side is registered before the right hand opens. Keep that
+        # orientation when the camera sees both hanging strands.
+        direction = prior[min(index+4,self.nodes-1)]-prior[index] if forward is None else forward
+        direction = np.asarray(direction,dtype=float)
+        norm = np.linalg.norm(direction)
+        if norm < .015:
+            return None
+        direction = direction/norm
+        registered_forward = direction.copy()
+        reach = self.initializer.material_s[index:]-self.initializer.material_s[index]
+        tip = _belief_tip_measurement(wire) if wire.tip_source != 'predicted' else None
+        for endpoint in (tip,prior[-1]):
+            if endpoint is None:
+                continue
+            chord = endpoint-anchor
+            chord_norm = np.linalg.norm(chord)
+            if (.12 <= chord_norm <= reach[-1]+.14 and chord[2] <= -.065
+                    and direction[:2]@chord[:2] >= .035):
+                direction = chord/chord_norm
+                break
+        fragments = []
+        for fragment in _belief_fragments(wire):
+            if len(fragment) < 3 or np.max((fragment-anchor)@registered_forward) < -.012:
+                continue
+            if (fragment[-1]-fragment[0])@direction < 0.:
+                fragment = fragment[::-1]
+            distance = (fragment-anchor)@direction
+            start = int(np.argmin(np.linalg.norm(fragment-anchor,axis=1)))
+            if (distance[0] < -.020 and start < len(fragment)-2
+                    and np.linalg.norm(fragment[start]-anchor) <= .060):
+                fragment, distance = fragment[start:], distance[start:]
+            if distance[-1] <= .022 or distance[0] < -.028 or np.any(
+                    np.linalg.norm(np.diff(fragment,axis=0),axis=1) > .060):
+                continue
+            fragments.append(fragment)
+
+        points = [anchor]
+        bridges = []
+        tip_observed = False
+        for fragment in sorted(fragments,key=lambda f:float((f[0]-anchor)@direction)):
+            gap = np.linalg.norm(fragment[0]-points[-1])
+            limit = .105 if len(points)==1 else .145
+            if gap > limit or (fragment[0]-points[-1])@direction < -.025:
+                continue
+            if len(points)>1 and gap > .045 and (fragment[-1]-points[-1])@direction <= .018:
+                continue
+            if tip is not None and (tip-anchor)@direction > .06:
+                tip_gaps = np.linalg.norm(fragment-tip,axis=1)
+                near = int(tip_gaps.argmin())
+                if near >= min(2,len(fragment)-1) and tip_gaps[near] <= .020:
+                    fragment = fragment[:near+1].copy()
+                    fragment[-1] = tip
+                    tip_observed = True
+            bridges.append(gap)
+            points.extend(fragment)
+            if tip_observed:
+                break
+        curve = np.asarray(points)
+        if len(curve) < 6:
+            return None
+        edges = np.linalg.norm(np.diff(curve,axis=0),axis=1)
+        arc = np.r_[0., np.cumsum(edges)]
+        if abs(arc[-1]-reach[-1]) > (.145 if tip_observed else .070):
+            return None
+        if sum(bridges) > .42*arc[-1]:
+            return None
+        keep = np.r_[True, edges > 1.e-6]
+        arc, curve = arc[keep], curve[keep]
+        if tip_observed:
+            # Keep the last material stations at their measured distances to
+            # the tip. Reconcile length mismatch on the supported inner span.
+            inner = arc[-1] - .125
+            arc += ((reach[-1]-arc[-1])*np.minimum(arc/inner,1.) if inner > .15
+                    else arc*(reach[-1]/arc[-1]-1.))
+        fitted = np.column_stack([np.interp(reach,arc,column) for column in curve.T])
+        if not tip_observed and reach[-1] > arc[-1]:
+            start = max(0,int(np.searchsorted(arc,arc[-1]-.035))-1)
+            tangent = curve[-1]-curve[start]
+            tangent /= max(np.linalg.norm(tangent),1.e-9)
+            fitted += np.maximum(0.,reach-arc[-1])[:,None]*tangent
+        nearest = np.min(np.linalg.norm(fitted[:,None]-curve[None,1:],axis=-1),axis=1)
+        visible = (nearest <= .016) & (reach <= arc[-1]+1.e-9)
+        return fitted, visible, tip_observed
+
     def _align_working_span(self, wire, previous, grasps):
         """Lay out material stations backwards from the tip and the FK pads."""
         left, right = (np.asarray(grasps[name], dtype=float) for name in ('left', 'right'))
@@ -5410,7 +5495,7 @@ class BandedRoutingWire:
         if 'right' not in grasps:
             return None
         if frame.get('physics_cantilever'):
-            from dh116.physics.routing_cantilever import cantilever_tangent
+            from dh116.physics.routing_cantilever import cantilever_send_tangent
 
             grip = frame['right_fk']
             wrist = frame['right_rotation']@self.send_exit_local
@@ -5427,7 +5512,7 @@ class BandedRoutingWire:
                 incoming = points[(.020 < s) & (s < .078) & (n < .032)]
                 if len(incoming) >= 3:
                     upstream = incoming
-            return grip,cantilever_tangent(upstream,grip,wrist)
+            return grip,cantilever_send_tangent(upstream,grip,wrist,frame['exit_axis'])
         direction = .65*frame['exit_axis'] + .35*(frame['right_rotation']@self.send_exit_local)
         direction /= max(1.e-9,np.linalg.norm(direction))
         return frame['right_fk'], direction
@@ -5666,7 +5751,8 @@ class BandedRoutingWire:
         # is still admissible to the bounded distal angular update.
         return tip - .90 * depth * ray, 'axial_outlier_downweighted'
 
-    def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None, send_frame=None, anchor_stable=True):
+    def update(self, wire, *, tick, grasps, forecast=None, ei_nm2=None, send_frame=None,
+               anchor_stable=True, hanging_station_m=None, hanging_forward=None):
         from time import perf_counter
 
         elapsed = tick-self.tick
@@ -5786,6 +5872,19 @@ class BandedRoutingWire:
                 support[idx] = .5*(support[idx]+p)
             else:
                 support[idx] = p
+        hanging = None
+        if (send_frame is None and fresh and next_grasps.keys() == {'left'}
+                and hanging_station_m is not None and hanging_forward is not None):
+            left = next_grasps['left']
+            register = int(np.rint(hanging_station_m/self.initializer.step_m))
+            if 0 <= register < self.nodes-4 and register != left:
+                support[register] = support.pop(left)
+                left = next_grasps['left'] = register
+            if left < self.nodes-4:
+                hanging = self._hanging_distal_arc(wire,support[left],prior,left,hanging_forward)
+                if hanging is not None:
+                    prior[left:] = hanging[0]
+                    self.bias = 0.
         if send_frame is not None:
             next_grasps = self.send_indices.copy()
             support = {idx: np.asarray(grasps[name],dtype=float)
@@ -5863,7 +5962,7 @@ class BandedRoutingWire:
             else:
                 tip = None
         elif send_constraint is not None and send_frame.get('physics_cantilever') and not guiding:
-            from dh116.physics.routing_cantilever import fit_bilateral_cantilever
+            from dh116.physics.routing_cantilever import cantilever_pixel_evidence, fit_live_cantilever
 
             idx = next_grasps['right']
             count = self.nodes-1-idx
@@ -5873,15 +5972,18 @@ class BandedRoutingWire:
             if verified is not None and (span is None or abs(span-verified) > .012):
                 span = verified
             span = nominal if span is None else span
+            probabilities = send_frame.get('probability_maps')
+            evidence = (None if probabilities is None else cantilever_pixel_evidence(
+                probabilities,send_frame.get('image'),send_frame.get('background'),
+                projection=send_frame['projection'],segments=send_frame.get('static_segments',()),
+                hand_bounds=send_frame.get('hand_bounds')))
             started = perf_counter()
-            distal,angles,accepted = fit_bilateral_cantilever(
+            distal,angles,accepted = fit_live_cantilever(
                 *send_constraint,span,ei_nm2,send_frame.get('wire_weight_per_m'),
-                send_frame.get('projection'),send_frame.get('probability_maps'),count=count,
-                previous_angles=self.cantilever_angles,ray_origins=send_frame.get('camera_origins'),
-                hand_bounds=send_frame.get('hand_bounds'),tip_maps=send_frame.get('tip_maps'),
-                bore=(np.asarray(send_frame['bore_center']),np.asarray(send_frame['exit_axis'])))
+                send_frame['projection'],evidence,count=count,previous=self.cantilever_angles,
+                tip_maps=send_frame.get('tip_maps'),dark=send_frame.get('dark_wire',False))
             self.cantilever_fit_ms = (perf_counter()-started)*1e3
-            self.cantilever_angles = angles if accepted else None
+            self.cantilever_angles = angles if accepted or self.cantilever_angles is not None else None
             self.cantilever_pose = (send_constraint[0].copy(),send_frame['right_rotation'].copy())
             self.tip_gate = 'bilateral_cantilever' if accepted else 'c1_cantilever_prior'
             self.bore_calibrated_tip_m = distal[-1].copy()
@@ -5964,6 +6066,11 @@ class BandedRoutingWire:
             previous_bias=self.bias, ei_nm2=ei_nm2, max_bias_m=.026, axial_precision=axial_precision,
             clamped_tangents=clamped,
         )
+        if hanging is not None:
+            points, mask, accepted = hanging
+            positions[left:] = points
+            observed[left:] = mask
+            self.tip_gate = 'left_anchored_stereo' if accepted else 'left_anchored_partial'
         if distal is not None:
             positions[idx:] = distal
             observed[-1] = accepted
@@ -5996,7 +6103,7 @@ class BandedRoutingWire:
         self.last_solver_ms = (perf_counter()-start)*1000.
         velocity = ((positions-previous)*(60./elapsed)).clip(-.5,.5)
         self.state = RoutingWireBelief(tick, positions, velocity, np.where(observed,.006,.028),
-                                       observed, accepted or tip is not None, 0)
+                                       observed, accepted or (hanging is None and tip is not None), 0)
         return self.state
 
 
@@ -6005,10 +6112,14 @@ def _routing_wrist_arch(t, length, slopes):
     return length*(left*t*(1.-t)**2 - right*t**2*(1.-t))
 
 
-def _routing_midspan_is_settled(heights):
+def _routing_midspan_is_settled(heights, *, positive=False, minimum_samples=8):
     heights = np.asarray(heights, dtype=float)
-    return (len(heights) >= 8
-            and abs(np.median(heights[-3:])-np.median(heights[:3])) < .001
+    if len(heights) < minimum_samples:
+        return False
+    edge = min(3, len(heights)//2)
+    early, late = np.median(heights[:edge]), np.median(heights[-edge:])
+    return ((not positive or min(early, late) >= .0003)
+            and abs(late-early) < .001
             and np.median(abs(heights-np.median(heights))) < .0007)
 
 
@@ -6025,13 +6136,17 @@ def _fit_routing_gravity_sag(t, deflection, length, slopes):
     return sag, float(np.median(abs(residual)))
 
 
-def _fit_routing_fk_suspension(t, deflection, length, fk_slopes):
+def _fit_routing_fk_suspension(t, deflection, length, fk_slopes, *, stabilise_noisy_bins=False):
     """Jointly fit gravity sag and small grip-angle corrections on the interior arc."""
     sag, _ = _fit_routing_gravity_sag(t, deflection, length, fk_slopes)
     shape = 16.*(t*(1.-t))**2
     basis = np.column_stack((shape, length*t*(1.-t)**2, -length*t*t*(1.-t)))
     observed = deflection - _routing_wrist_arch(t, length, fk_slopes)
-    prior = np.array([[0., 1., 0.], [0., 0., 1.]]) * np.sqrt(.0006)
+    penalty = .0006
+    if stabilise_noisy_bins:
+        residual = abs(observed-shape*sag)
+        penalty *= 1.+np.clip((np.quantile(residual,.85)-.0015)/.0025, 0., 1.)
+    prior = np.array([[0., 1., 0.], [0., 0., 1.]]) * np.sqrt(penalty)
     params = np.array([sag, 0., 0.])
     for _ in range(4):
         residual = observed-basis @ params
@@ -6042,11 +6157,69 @@ def _fit_routing_fk_suspension(t, deflection, length, fk_slopes):
     return float(params[0]), residual, np.asarray(fk_slopes) + params[1:]
 
 
+def _routing_peg_clear_ei_rays(points, camera, peg_segment):
+    """Exclude sightlines through the observed peg neighbourhood."""
+    start, end = np.asarray(peg_segment, dtype=float)
+    camera = np.asarray(camera, dtype=float)
+    rays = np.asarray(points, dtype=float) - camera
+    direction = end-start
+    delta = camera-start
+    rr = np.square(rays).sum(axis=1)
+    dd = float(direction@direction)
+    if dd <= 1.e-10:
+        return np.ones(len(rays), dtype=bool)
+    rd = rays@direction
+    rc = rays@delta
+    dc = float(direction@delta)
+    rr_safe = np.maximum(rr, 1.e-12)
+    # An interior closest pair, plus the minima on the four boundaries.
+    determinant = np.maximum(rr*dd-rd**2, 1.e-20)
+    t = (rd*dc-dd*rc)/determinant
+    u = (rr*dc-rd*rc)/determinant
+    interior = (t>=0.) & (t<=1.) & (u>=0.) & (u<=1.)
+    closest = np.where(interior, np.linalg.norm(delta+t[:,None]*rays-u[:,None]*direction,axis=1), np.inf)
+    for u_edge in (0.,1.):
+        t_edge = np.clip((u_edge*rd-rc)/rr_safe,0.,1.)
+        closest = np.minimum(closest, np.linalg.norm(delta+t_edge[:,None]*rays-u_edge*direction,axis=1))
+    for t_edge in (0.,1.):
+        u_edge = np.clip((dc+t_edge*rd)/dd,0.,1.)
+        closest = np.minimum(closest, np.linalg.norm(delta+t_edge*rays-u_edge[:,None]*direction,axis=1))
+    return closest > .025
+
+
+def _routing_ei_temporal_curve(frames):
+    """Keep station bins backed by at least six separate optical frames."""
+    if len(frames) < 6:
+        return None
+    samples = np.full((len(frames),41), np.nan)
+    observed_stations = samples.copy()
+    for i,(stations,values) in enumerate(frames):
+        bins = np.clip(np.rint(stations/.025).astype(int),0,40)
+        samples[i,bins] = values
+        observed_stations[i,bins] = stations
+    accepted = np.isfinite(samples).sum(axis=0) >= 6
+    if accepted.sum() < 9:
+        return None
+    return np.nanmedian(observed_stations[:,accepted],axis=0), np.nanmedian(samples[:,accepted],axis=0)
+
+
+def _suspension_vertical_load(measured, signed_support):
+    measured = np.asarray(measured, dtype=float)
+    if measured.shape != (2,) or not np.isfinite(measured).all():
+        return None
+    total = float(measured.sum())
+    if total <= 0. or measured.min() < (-.35 * total if signed_support else .010):
+        return None
+    return total
+
+
 class RoutingEIProbe:
     """Identify bending stiffness from causal optical and tactile suspension samples."""
 
     def __init__(self, table_z, spacing_m, *, wire_length_m=None, nominal_weight_n=None,
-                 camera_origin=None, settle_windows=0):
+                 camera_origin=None, settle_windows=0, inline_temporal=False):
+        self.inline_temporal = bool(inline_temporal)
+        self.span_frames = []
         self.table_z = float(table_z)
         self.spacing = float(spacing_m)
         self.wire_length_m = wire_length_m
@@ -6066,7 +6239,8 @@ class RoutingEIProbe:
         self.nominal_weight_n = nominal_weight_n
         self.camera_origin = None if camera_origin is None else np.asarray(camera_origin, dtype=float)
 
-    def _bimanual_sample(self, wire, anchors, vertical_loads_n, tick, end_tangents=None):
+    def _bimanual_sample(self, wire, anchors, vertical_loads_n, tick, end_tangents=None, peg_segment=None,
+                         signed_support=False):
         if anchors is None or vertical_loads_n is None or wire is None or not wire.valid:
             return None
         left, right = np.asarray(anchors, dtype=float)
@@ -6078,6 +6252,7 @@ class RoutingEIProbe:
             if elapsed <= 0. or np.max(np.linalg.norm(anchor_pair-old[1],axis=1)) > .008*elapsed:
                 self.previous_midspan = None
                 self.midspan_history.clear()
+                self.span_frames.clear()
                 self.reason = 'suspension_not_quasistatic'
                 return None
         chord = right-left
@@ -6093,6 +6268,8 @@ class RoutingEIProbe:
         across /= np.linalg.norm(across)
         planar_rays = self.camera_origin is not None
         if planar_rays:
+            if self.inline_temporal and peg_segment is not None:
+                points = points[_routing_peg_clear_ei_rays(points,self.camera_origin,peg_segment)]
             # An unloaded inter-hand span under gravity lies in the vertical
             # plane of the two tactile anchors. Preserve the image bearings.
             rays = points-self.camera_origin
@@ -6106,7 +6283,8 @@ class RoutingEIProbe:
         delta = points-left
         u = (delta@chord)/length**2
         mid = (.15 <= u) & (u <= .85) & (np.abs(delta@across) < .030)
-        if np.count_nonzero(mid) < 8 or np.ptp(u[mid]) < .33:
+        temporal = self.inline_temporal and end_tangents is not None
+        if np.count_nonzero(mid) < (4 if temporal else 8) or (not temporal and np.ptp(u[mid]) < .33):
             self.reason = 'bimanual_span_optical_coverage'
             return None
         z = points[mid,2]
@@ -6140,17 +6318,52 @@ class RoutingEIProbe:
         groups = [slots == slot for slot in np.unique(slots)]
         t = np.array([np.median(t[g]) for g in groups])
         deflection = np.array([np.median(deflection[g]) for g in groups])
-        tf = t*(1.-t)
         measured = np.asarray(vertical_loads_n, dtype=float)
-        total = float(measured.sum())
-        if measured.shape != (2,) or not np.isfinite(measured).all() or measured.min() < .010:
+        total = _suspension_vertical_load(measured, signed_support)
+        finite_pair = measured.shape == (2,) and np.isfinite(measured).all()
+        loads = {'hand_vertical_n': measured.tolist() if finite_pair else None,
+                 'total_n': float(measured.sum()) if finite_pair else None,
+                 'nominal_weight_n': self.nominal_weight_n}
+        if total is None:
+            if signed_support:
+                self.last_measurement = loads
             self.reason = 'bimanual_vertical_load_unavailable'
             return None
         if self.nominal_weight_n is not None and not .72*self.nominal_weight_n <= total <= 1.30*self.nominal_weight_n:
-            self.last_measurement = {'hand_vertical_n': measured.tolist(), 'total_n': total,
-                                     'nominal_weight_n': self.nominal_weight_n}
+            self.last_measurement = loads
             self.reason = 'suspension_gravity_imbalance'
             return None
+
+        if temporal:
+            frames = self.span_frames
+            if frames and tick-frames[-1][0] > 8:
+                frames.clear()
+            frames.append((tick,t,deflection))
+            frames[:] = [entry for entry in frames if tick-entry[0] <= 30]
+            if len(frames) < 12 or tick-frames[0][0] < 14:
+                self.reason = 'suspension_sag_unsettled'
+                return None
+            curve = _routing_ei_temporal_curve([(station,values) for _,station,values in frames])
+            if curve is None:
+                self.reason = 'suspension_temporal_station_coverage'
+                return None
+            t, deflection = curve
+            # Compare temporal medians at the same stations. The center of
+            # the span can be occluded even when both shoulders are stable.
+            split = len(frames)//2
+            bin_values = np.full((len(frames),41),np.nan)
+            for i,(_,station,values) in enumerate(frames):
+                bin_values[i,np.rint(station/.025).astype(int)] = values
+            early, late = bin_values[:split], bin_values[split:]
+            common = ((np.isfinite(early).sum(axis=0)>=3) & (np.isfinite(late).sum(axis=0)>=3))
+            comparable_stations = np.flatnonzero(common)
+            drift = abs(np.nanmedian(early[:, common], axis=0) - np.nanmedian(late[:, common], axis=0))
+            midspan_bins = abs(comparable_stations - 20) <= 2
+            if (len(comparable_stations) < 5 or np.median(drift) >= .001
+                    or (midspan_bins.any() and np.median(drift[midspan_bins]) >= .0008)):
+                self.reason = 'suspension_sag_unsettled'
+                return None
+        tf = t*(1.-t)
 
         def robust_fit(basis):
             params = np.linalg.lstsq(basis, deflection, rcond=None)[0]
@@ -6174,7 +6387,7 @@ class RoutingEIProbe:
             midspan = clamped + .25*end_rotation
         else:
             clamped, residual, slope_values = _fit_routing_fk_suspension(
-                t, deflection, length, fk_slopes)
+                t, deflection, length, fk_slopes, stabilise_noisy_bins=self.inline_temporal)
             if np.any(abs(slope_values-fk_slopes) > .38):
                 self.reason = 'suspension_end_tangent_unobservable'
                 return None
@@ -6194,10 +6407,20 @@ class RoutingEIProbe:
         if slope_values is None:
             measurement.update(end_rotation_m=end_rotation, asymmetric_rotation_m=asymmetry)
         self.last_measurement = measurement
-        if residual > .0035 or clamped < .0006 or clamped > .12*length or (slope_values is None and midspan <= .0006):
+        sag_floor = max(.0015, 3.5*residual) if temporal else .0006
+        if residual > .0035 or clamped < sag_floor or clamped > .12*length or (slope_values is None and midspan <= .0006):
             self.reason = 'bimanual_sag_or_weight_unobservable'
             return None
-        if self.settle_windows:
+        if temporal:
+            # The temporal curve above already requires two independent
+            # groups of optical frames to agree along the span. Require the
+            # midpoint to be positive and stable in consecutive qualified fits.
+            if (previous_midspan is None or tick - previous_midspan[0] > 4
+                    or not _routing_midspan_is_settled(
+                        [previous_midspan[1], midspan], positive=True, minimum_samples=2)):
+                self.reason = 'suspension_midspan_not_positive' if midspan < .0003 else 'suspension_sag_unsettled'
+                return None
+        if self.settle_windows and not self.inline_temporal:
             if slope_values is not None:
                 if previous_midspan is None or tick-previous_midspan[0] > 4:
                     self.midspan_history.clear()
@@ -6241,26 +6464,32 @@ class RoutingEIProbe:
 
     def observe(self, fit, right_index, load_n, *, tick, other_grasp=False, left_index=None,
                 vertical_loads_n=None, optical_wire=None, anchors_m=None, fixture_loaded=False,
-                end_tangents_xyz=None):
+                end_tangents_xyz=None, peg_segment_m=None, grasp_settled=True, signed_support=False):
         from time import perf_counter
         from dh116.rl.cosserat_fgn import estimate_suspended_ei
 
         if self.locked is not None:
             return self.locked
-        if tick < self.settle_windows:
+        # Observe an already quiet grasp before the minimum lock age. Its
+        # optical settling evidence is checked by the same stationary-span fit.
+        sample_start = self.settle_windows - (18 if self.inline_temporal else 0)
+        if tick < sample_start:
             self.reason = 'waiting_for_settled_suspension'
             return None
-        if fixture_loaded:
+        if fixture_loaded or not grasp_settled:
             self.previous_anchors = None
             self.previous_midspan = None
             self.midspan_history.clear()
+            self.span_frames.clear()
             self.samples.clear()
             self.sample_ticks.clear()
-            self.reason = 'suspension_fixture_contact'
+            self.reason = ('suspension_fixture_contact' if fixture_loaded
+                           else 'suspension_grasp_not_settled')
             return None
         if left_index is not None and right_index is not None:
             mode = 'bimanual'
-            sample = self._bimanual_sample(optical_wire, anchors_m, vertical_loads_n, tick, end_tangents_xyz)
+            sample = self._bimanual_sample(optical_wire, anchors_m, vertical_loads_n, tick,
+                                            end_tangents_xyz, peg_segment_m, signed_support)
         else:
             mode = 'cantilever'
             sample = None if other_grasp else self._cantilever_sample(fit,right_index,load_n)
@@ -6269,6 +6498,7 @@ class RoutingEIProbe:
             self.previous_anchors = None
             self.previous_midspan = None
             self.midspan_history.clear()
+            self.span_frames.clear()
         # Keep only recent, individually qualified samples. A transient
         # occlusion or loss of one tactile frame does not invalidate the
         # other views of the same quasi-static span.
@@ -6286,7 +6516,7 @@ class RoutingEIProbe:
         self.samples.append(sample)
         self.sample_ticks.append(tick)
         self.reason = 'collecting_suspension'
-        if len(self.samples) >= 12:
+        if len(self.samples) >= 12 and tick >= self.settle_windows:
             start = perf_counter()
             self.initial = estimate_suspended_ei(*np.asarray(self.samples).T,support=mode)
             if self.initial is not None:

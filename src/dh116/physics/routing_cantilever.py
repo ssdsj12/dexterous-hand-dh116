@@ -142,3 +142,184 @@ def fit_bilateral_cantilever(grip, tangent, length, ei_nm2, weight_per_m, projec
     accepted = bool(score >= .19)
     angles = angles if accepted else np.zeros(2)
     return cantilever_curve(grip,direction(angles),length,base,ei_nm2,weight_per_m),angles,accepted
+
+
+_LIVE_COARSE = np.stack(np.meshgrid(
+    np.deg2rad([-18,-9,0,9,18]), np.deg2rad([-24,-12,0,12,24]), [.055,.070,.085,.100,.115]),
+    axis=-1).reshape(-1,3).astype(np.float32)
+_LIVE_OFFSETS = np.stack(np.meshgrid(
+    np.deg2rad([-4,0,4]), np.deg2rad([-5,0,5]), [-.007,0.,.007]),
+    axis=-1).reshape(-1,3).astype(np.float32)
+_LIVE_MIN = np.array([-np.deg2rad(18),-np.deg2rad(25),.055], dtype=np.float32)
+_LIVE_MAX = np.array([np.deg2rad(18),np.deg2rad(25),.115], dtype=np.float32)
+_BODY_SAMPLES = np.array([.22,.37,.52,.67,.82,1.], dtype=np.float32)
+_POST_SAMPLES_M = np.array([.005,.012,.020], dtype=np.float32)
+
+
+def cantilever_send_tangent(upstream, grip, wrist, bore_axis):
+    """Retain measured incoming pitch, with yaw on the registered send heading."""
+    upstream_tangent = cantilever_tangent(upstream, grip, wrist)
+    heading = .65*np.asarray(bore_axis) + .35*np.asarray(wrist)
+    heading = heading[:2]/max(np.linalg.norm(heading[:2]),1.e-8)
+    pitch = np.clip(upstream_tangent[2],-.65,.65)
+    return np.r_[heading*np.sqrt(1.-pitch*pitch),pitch]
+
+
+def cantilever_pixel_evidence(probabilities, image, reference, *, projection=None, segments=(), hand_bounds=None):
+    """Downweight stationary pixels using same-trial, lighting-normalized RGB."""
+    evidence = np.asarray(probabilities,dtype=np.float32)
+    if probabilities.dtype == np.uint8:
+        evidence *= 1./255.
+    if image is None or reference is None:
+        return evidence
+    height,width = evidence.shape[-2:]
+    if image.shape != evidence.shape or reference.shape != evidence.shape:
+        raise ValueError('cantilever images must match the calibrated probability raster')
+    for eye in range(2):
+        current = image[eye].astype(np.float32)
+        background = reference[eye].astype(np.float32)
+        probe = current[::32,::32] - background[::32,::32]
+        illumination = np.clip(np.median(probe),-20.,20.)
+        changed = np.clip((np.abs(current-background-illumination)-3.)/15.,0.,1.)
+        # Retain limited support for a still or genuinely low-contrast wire.
+        reliability = .42 + .58*changed
+        if projection is not None and (segments or hand_bounds is not None):
+            import cv2
+
+            mat = projection[eye]
+            def project(points):
+                q = np.asarray(points) @ mat[:,:3].T+mat[:,3]
+                if np.any(q[:,2] <= 0.) or not np.isfinite(q).all():
+                    return None
+                return np.clip(np.rint(q[:,:2]/q[:,2,None]),-32000,32000).astype(np.int32)
+            static = np.zeros((height,width),dtype=np.uint8)
+            ring_mask = np.zeros((height,width),dtype=np.uint8)
+            for endpoints, support_m in segments:
+                pts = np.asarray(endpoints, dtype=np.float32)
+                pix = project(pts)
+                spread = project(pts[0] + [[0.,0.,support_m],[0.,0.,-support_m]])
+                if pix is None or spread is None:
+                    continue
+                footprint = int(np.clip(np.linalg.norm(spread[1]-spread[0]),3,100))
+                cv2.line(static,tuple(pix[0]),tuple(pix[1]),1,footprint)
+                # First static segment [bore_center, [front_x, cy, cz]] marks the bore eyelet.
+                # Suppress stationary annular metal-ring pixels (r in [8mm, 17mm]) while keeping center open.
+                if abs(float(pts[0,1] - pts[1,1])) < 1.e-4 and abs(float(pts[0,2] - pts[1,2])) < 1.e-4:
+                    angles_ring = np.linspace(0., 2.*np.pi, 24, endpoint=False)
+                    outer_3d = pts[0] + np.column_stack((.017*np.cos(angles_ring), np.zeros(24), .017*np.sin(angles_ring)))
+                    inner_3d = pts[0] + np.column_stack((.0075*np.cos(angles_ring), np.zeros(24), .0075*np.sin(angles_ring)))
+                    outer_px, inner_px = project(outer_3d), project(inner_3d)
+                    if outer_px is not None and inner_px is not None:
+                        cv2.fillPoly(ring_mask, [outer_px], 1)
+                        cv2.fillPoly(ring_mask, [inner_px], 0)
+            reliability[static!=0] *= .36+.64*changed[static!=0]
+            reliability[ring_mask!=0] *= .18+.82*changed[ring_mask!=0]
+            if hand_bounds is not None:
+                for low,high in hand_bounds:
+                    corners = np.stack(np.meshgrid(*zip(low,high)),axis=-1).reshape(-1,3)
+                    region = project(corners)
+                    if region is not None:
+                        mask = np.zeros((height,width),dtype=np.uint8)
+                        cv2.fillConvexPoly(mask,cv2.convexHull(region),1)
+                        reliability[mask!=0] *= .72
+        evidence[eye] *= reliability
+    return evidence
+
+
+def _sample_bilateral(projection, points, raster):
+    """Project and interpolate all two-eye and hypothesis samples in one batch."""
+    import cv2
+
+    q = points @ np.swapaxes(projection[:,:,:3],-1,-2)+projection[:,None,:,3]
+    height,width = raster.shape[-2:]
+    uv = q[...,:2]/np.maximum(q[...,2,None],1.e-6)
+    x,y = uv[...,0],uv[...,1]
+    valid = (q[...,2]>0.) & (x>=0.) & (x<width-1) & (y>=0.) & (y<height-1)
+    y = np.where(valid,y+np.array([[0.],[height]],dtype=np.float32),-1.)
+    p = cv2.remap(raster.reshape(2*height,width),x.copy(),y,cv2.INTER_LINEAR,
+                  borderMode=cv2.BORDER_CONSTANT,borderValue=0)
+    return p*valid
+
+
+def fit_live_cantilever(grip, tangent, length, ei_nm2, weight_per_m, projection, evidence, *,
+                        count, previous=None, tip_maps=None, dark=False):
+    """Fit signed yaw, pitch and free length against bilateral body and termination evidence."""
+    base = np.linspace(0.,1.,count+1)
+    length = float(np.clip(length,.055,.115))
+    default = np.array([0.,0.,length],dtype=np.float32)
+    if previous is not None:
+        default[2] = previous[2]
+    if evidence is None:
+        return cantilever_curve(grip,tangent,default[2],base,ei_nm2,weight_per_m),default,False
+
+    tangent = np.asarray(tangent,dtype=np.float32)
+    tangent /= max(np.linalg.norm(tangent),1.e-8)
+    lateral = np.array([-tangent[1],tangent[0],0.],dtype=np.float32)
+    lateral /= max(np.linalg.norm(lateral),1.e-8)
+    basis = np.stack((lateral,np.cross(tangent,lateral)))
+    projection = np.asarray(projection,dtype=np.float32)
+    grip = np.asarray(grip,dtype=np.float32)
+    bend = (weight_per_m/(24.*ei_nm2)
+            if ei_nm2 is not None and ei_nm2 > 0. and weight_per_m is not None else 0.)
+    history = default if previous is None else previous
+    samples = len(_BODY_SAMPLES)+len(_POST_SAMPLES_M)
+    end = len(_BODY_SAMPLES)-1
+
+    def direction(params):
+        v = tangent + np.tan(params[...,:2]) @ basis
+        return v/np.sqrt(np.sum(v*v,axis=-1,keepdims=True))
+
+    def choose(params):
+        dirs = direction(params)
+        length_m = params[:,2,None]
+        stations = np.concatenate((length_m*_BODY_SAMPLES,length_m+_POST_SAMPLES_M),axis=1)
+        ratio = stations/length_m
+        shape = ratio**2*(6.-4.*ratio+ratio**2)
+        gravity = dirs[:,2,None]*dirs - np.array([0.,0.,1.],dtype=np.float32)
+        curve = grip+stations[...,None]*dirs[:,None,:]
+        curve += (np.minimum(.03,bend*length_m**4)*shape)[...,None]*gravity[:,None,:]
+        p = _sample_bilateral(projection,curve.reshape(-1,3),evidence).reshape(2,len(params),samples)
+        # Evaluate the two complete projected segments rather than accepting
+        # a strong monocular match from a stem or pegboard edge.
+        arbor = p[:,:,:end+1]
+        front = arbor.mean(axis=2)
+        # Stationary residuals below half of the preceding strand response
+        # do not extend a visible termination into the background.
+        past = np.maximum(0.,p[:,:,end+1:]-.50*arbor[:,:,:end].mean(axis=2,keepdims=True)).mean(axis=2)
+        score = np.min(front-.50*past,axis=0) + .12*np.min(p[:,:,end],axis=0)
+        if tip_maps is not None:
+            tips = _sample_bilateral(projection,curve[:,end,:],tip_maps)
+            if tip_maps.dtype == np.uint8:
+                tips = tips.astype(np.float32)*(1./255.)
+            score += .21*np.min(tips*p[:,:,end],axis=0)
+        score -= (.060 if dark else .032)*np.sum((params[:,:2]/_MAX_ANGLES.astype(np.float32))**2,axis=1)
+        score -= (.045 if dark else .018)*((params[:,2]-length)/.040)**2
+        if previous is not None:
+            score -= .055*np.minimum(2.5,np.sum(((params-history)/[.065,.080,.014])**2,axis=1))
+        else:
+            score -= .016*np.minimum(1.,np.sum(((params-history)/[.30,.40,.025])**2,axis=1))
+        support = (arbor>.12).sum(axis=2)
+        score = np.where(np.min(support,axis=0)>=3,score,-np.inf)
+        best = int(np.argmax(score))
+        return params[best],float(score[best])
+
+    fine_offsets = (.45*_LIVE_OFFSETS).astype(np.float32)
+    local = None if previous is None else choose(np.clip(previous+fine_offsets,_LIVE_MIN,_LIVE_MAX))
+    keep_threshold = .24 if dark else .20
+    if local is not None and local[1] >= .52:
+        params, score = local
+    else:
+        params, score = choose(_LIVE_COARSE)
+        if np.isfinite(score):
+            refined, better = choose(np.clip(params+_LIVE_OFFSETS,_LIVE_MIN,_LIVE_MAX))
+            if better > score:
+                params, score = refined, better
+        if local is not None and local[1] >= keep_threshold and (
+                not np.isfinite(score) or score <= local[1] + .18):
+            params, score = local
+    if previous is not None and np.isfinite(score) and float(np.linalg.norm(params[:2]-previous[:2])) <= .16:
+        params = (.50*params + .50*previous).astype(np.float32)
+    accepted = score >= (.18 if dark else .10)
+    if not accepted:
+        params = default
+    return cantilever_curve(grip,direction(params),float(params[2]),base,ei_nm2,weight_per_m),params,accepted

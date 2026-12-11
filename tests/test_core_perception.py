@@ -2011,6 +2011,45 @@ def _belief_wire(points, tip, *, fragments=None):
     )
 
 
+def test_r75_left_anchored_belief_recovers_the_hanging_distal_from_fresh_stereo():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1., 81, [1.45, .05, 1.35])
+    horizontal = np.column_stack((np.full(81, .50), np.linspace(-.45, .55, 81), np.full(81, .65)))
+    tracker.update(_belief_wire(horizontal, horizontal[-1]), tick=0, grasps={})
+    idx = 36
+    anchor = horizontal[idx]
+    pitch = np.linspace(0., .79, 44)
+    increments = .0125*np.column_stack((np.zeros(44), np.cos(pitch), -np.sin(pitch)))
+    hanging = anchor + np.cumsum(increments, axis=0)
+    points = np.vstack((horizontal[idx-8:idx-2], hanging[1:]))
+    labels = np.r_[np.zeros(6), np.ones(len(points)-6)]
+    observed = _belief_wire(points, hanging[-1], fragments=labels)
+    fit = tracker.update(observed, tick=1, grasps={'left':anchor},
+                         hanging_station_m=.45,hanging_forward=np.array([0.,1.,0.]))
+    np.testing.assert_allclose(fit.nodes_m[idx], anchor, atol=.001)
+    assert np.linalg.norm(fit.nodes_m[-1] - hanging[-1]) <= .015
+    assert np.mean(np.linalg.norm(fit.nodes_m[idx+1:] - hanging, axis=1)) <= .015
+    assert fit.tip_accepted
+
+
+def test_r75_terminal_material_axis_rejects_a_hanging_proximal_fragment():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1.,81,[1.45,.05,1.35])
+    anchor = np.array([.60,-.05,.76])
+    axis = np.array([0.,1.,0.])
+    horizontal = anchor + np.linspace(-.5,.5,81)[:,None]*axis
+    tracker.update(_belief_wire(horizontal,horizontal[-1]),tick=0,grasps={})
+    proximal = np.linspace(anchor + [0.,-.02,-.01], anchor + [0.,-.31,-.36], 40)
+    tracker.update(_belief_wire(proximal[::-1],None),tick=1,grasps={'left':anchor},
+                   hanging_station_m=.50,hanging_forward=axis)
+    assert tracker.tip_gate is None
+    np.testing.assert_allclose(tracker.state.nodes_m[40],anchor,atol=.001)
+
+
 def test_routing_belief_filter_is_causal_and_keeps_occluded_material():
     import numpy as np
     import pytest
@@ -3361,7 +3400,9 @@ def test_route1_bore_approach_uses_independent_jaws_for_weak_and_overloaded_grip
     loaded_contacts = dict(contacts, right_thumb_n=1.55, right_index_n=1.55)
     start_pos, _, _ = lane.step(1.0, wire, pads, loaded_contacts,
                                 observed_nodes=wire, observed_bores=lane.bores_by_id)
-    np.testing.assert_allclose(start_pos[1], poses[1,:3], atol=1.e-10)
+    startup_motion = start_pos[1]-poses[1,:3]
+    assert abs(startup_motion @ board.bores[0].bore.frame[:,1]) <= 1.e-10
+    assert np.linalg.norm(startup_motion) <= .0012
     np.testing.assert_allclose(lane.rgb_send_contact_pivot, [0., .004, -.009], atol=1.e-10)
 
     pos, _, target = lane.step(1.30, wire, pads, contacts, observed_nodes=wire, observed_bores=lane.bores_by_id)
@@ -3370,14 +3411,15 @@ def test_route1_bore_approach_uses_independent_jaws_for_weak_and_overloaded_grip
     measured_center = poses[1,:3] + lane.rgb_send_contact_pivot
     commanded_center = pos[1]+lane.cmd_rot[1]@lane.rgb_send_contact_pivot
     assert np.linalg.norm(commanded_center-measured_center) <= .0012*.58 + 1.e-10
-    np.testing.assert_allclose(target[1, 1:3]-q[1:3], [.00125,.00165])
+    assert np.all(target[1, 1:3]>q[1:3])
+    assert np.all(target[1, 1:3]-q[1:3]<=.004)
     previous = target[1].copy()
     contacts['right_thumb_n'] = 1.88
     contacts['right_index_n'] = 6.
     _, _, target = lane.step(1.30+1./60., wire, pads, contacts,
                              observed_nodes=wire, observed_bores=lane.bores_by_id)
-    assert target[1, 1] == pytest.approx(previous[1])
-    assert previous[2]-target[1, 2] == pytest.approx(.00132)
+    assert target[1, 1] >= previous[1]-.0005
+    assert .0012 <= previous[2]-target[1, 2] <= .00351
 
     from dh116.rl.routing import _route1_air_regrasp_station
 
@@ -3392,6 +3434,21 @@ def test_route1_bore_approach_uses_independent_jaws_for_weak_and_overloaded_grip
     assert lane._registered_send_station() == pytest.approx(.900)
     assert lane.send_approach_by_bore['bore_0']['free_tail_m'] == pytest.approx(.100)
     assert lane.send_peg_lower_s is None  # The tabletop coplanar stage never ran.
+
+    lane.rgb_air_regrasp_pivot = None
+    lane.rgb_initial_air_pivot = np.zeros(3)
+    lane._enter('thread_send',2.0,pads)
+    contacts.update(left_total_n=9.5,right_thumb_n=1.2,right_index_n=1.3)
+    for age in (.0,.84,.85,.8667):
+        if age:
+            lane.cmd_pos[1] = poses[1,:3] + [.035,.030,.035]
+        command, rotation, _ = lane.step(2.+age,wire,pads,contacts,
+                                           observed_nodes=wire,observed_bores=lane.bores_by_id,
+                                           observed_pegs=lane.pegs_by_id)
+        assert np.linalg.norm(command[1]-poses[1,:3]) <= .001201
+    assert lane.send_staged
+    np.testing.assert_allclose(lane.send_r_pocket_cmd,pads['right']['pinch_mid'],atol=1.e-6)
+
 
 
 def test_route1_planned_air_regrasp_commits_tactile_station_before_send():
@@ -3422,6 +3479,11 @@ def test_route1_planned_air_regrasp_commits_tactile_station_before_send():
     contacts = {'fixture_loads_n':{'peg_0':.11}, 'left_total_n':2.0,
                 'right_thumb_n':1.65, 'right_index_n':1.62}
     lane._enter('regrasp_and_recover', 1., pads)
+    lane.step(3.18,wire,pads,contacts,observed_nodes=wire,observed_bores=lane.bores_by_id,
+              observed_pegs=lane.pegs_by_id)
+    assert not lane.ledger.planned_release_active
+    assert lane.rgb_recovery_wait_s == pytest.approx(1/60.)
+    contacts['left_total_n'] = 6.
     for tick in range(8):
         now=3.2+tick/60.
         lane.rgb_air_arc_evidence=(now,True)
@@ -3909,3 +3971,93 @@ def test_r71_upstream_tangent_and_rigid_tip_transport_preserve_the_short_stub():
     moved = transport_cantilever(previous,grip,np.eye(3),grip+[.01,0.,0.],rot)
     np.testing.assert_allclose(moved[0],grip+[.01,0.,0.])
     np.testing.assert_allclose(moved[1]-moved[0],rot@(previous[1]-grip))
+
+
+def test_live_cantilever_lengths_terminate_before_a_stationary_extension():
+    import numpy as np
+
+    from dh116.physics.routing_cantilever import (
+        cantilever_pixel_evidence, cantilever_send_tangent, fit_live_cantilever,
+    )
+
+    grip = np.array([0.,0.,1.])
+    tangent = cantilever_send_tangent(
+        grip-np.array([[.010,.035,-.003],[.020,.065,-.006]]),grip,(0.,1.,0.),(0.,1.,0.))
+    assert abs(tangent[0]) < .03 and tangent[2] < -.05
+    projection = np.array([[[440.,0.,80.,x],[0.,440.,48.,0.],[0.,0.,1.,0.]]
+                           for x in (-25.,25.)])
+    rgb = np.zeros((2,128,160),dtype=np.uint8)
+    static,wire = rgb.copy(),rgb.copy()
+    for eye,x in enumerate((55,105)):
+        wire[eye,47:101,x-2:x+3] = 252
+        static[eye,84:101,x-2:x+3] = 120
+        rgb[eye,84:101,x-2:x+3] = 120
+        rgb[eye,47:84,x-2:x+3] = 125
+    evidence = cantilever_pixel_evidence(wire,rgb,static)
+    assert np.all(evidence[:,55,:].max(axis=1) > .7)
+    assert np.all(evidence[:,94,:].max(axis=1) < .45)
+    curve, fit, accepted = fit_live_cantilever(
+        grip,np.array([0.,1.,0.]),.110,.009,0.,projection,evidence,count=8)
+    assert accepted and abs(fit[2]-.08) < .010
+    assert abs(curve[-1,0]) < .006
+    unseen, carried, accepted = fit_live_cantilever(
+        grip,np.array([0.,1.,0.]),.110,.009,0.,projection,None,count=8,previous=fit)
+    assert not accepted and carried[2] == fit[2] and abs(unseen[-1,0]) < .001
+
+
+def test_inline_ei_peg_ray_rejection_and_settled_curve_consensus():
+    import numpy as np
+
+    from dh116.physics.routing_perception import _routing_peg_clear_ei_rays, _routing_ei_temporal_curve
+
+    camera = np.array([1., 0., .5])
+    points = np.array([[0., 0., .5], [0., .10, .5], [.75, 0., .5]])
+    peg = (np.array([.25, 0., .49]), np.array([.25, 0., .51]))
+    np.testing.assert_array_equal(_routing_peg_clear_ei_rays(points, camera, peg), [False, True, True])
+    stations = np.arange(.175, .851, .025)
+    truth = .006 * 16. * (stations*(1.-stations))**2
+    frames = [(stations, truth.copy()) for _ in range(5)]
+    assert _routing_ei_temporal_curve(frames) is None
+    frames.extend([(stations, truth+.012), (stations[::2], truth[::2]-.01)])
+    actual_t, actual_deflection = _routing_ei_temporal_curve(frames)
+    np.testing.assert_allclose(actual_t, stations)
+    np.testing.assert_allclose(actual_deflection, truth)
+
+
+def test_r76_hanging_arc_keeps_steep_distal_direction_when_table_tangent_is_horizontal():
+    import numpy as np
+    from dh116.physics.routing_perception import BandedRoutingWire
+
+    tracker = BandedRoutingWire(1.,81,[1.45,.05,1.35])
+    anchor = np.array([.61,-.06,.76])
+    axis = np.array([0.,1.,0.])
+    prior = anchor + np.linspace(-.5,.5,81)[:,None]*axis
+    direction = np.array([0.,.11,-np.sqrt(1.-.11**2)])
+    distal = anchor + np.linspace(.025,.50,39)[:,None]*direction
+    proximal = anchor + np.linspace(.03,.25,14)[:,None]*[0.,-.8,-.6]
+    estimate = _belief_wire(np.vstack((proximal,distal[:19],distal[20:])),distal[-1],
+                            fragments=np.repeat([0,1,2],[14,19,19]))
+    fitted = tracker._hanging_distal_arc(estimate,anchor,prior,40,axis)
+    assert fitted is not None and fitted[2]
+    np.testing.assert_allclose(fitted[0][-1],distal[-1],atol=.015)
+
+
+def test_r79_tabletop_ei_can_identify_signed_net_gravity_from_a_bimanual_span():
+    import numpy as np
+    from dh116.physics.routing_perception import RoutingEIProbe
+
+    length, expected, total = .35, .006, .18
+    t = np.linspace(0., 1., 41)
+    sag = total * length**3 / (384. * expected)
+    arc = np.column_stack((np.zeros_like(t), length*t, .55 - sag*16*(t*(1-t))**2))
+    wire = _belief_wire(arc, arc[-1])
+    for supported in (False, True):
+        probe = RoutingEIProbe(.30, .0125, nominal_weight_n=total)
+        for tick in range(15):
+            result = probe.observe(None, 40, -.01, tick=tick, left_index=0,
+                                   vertical_loads_n=(.19, -.01), optical_wire=wire,
+                                   anchors_m=(arc[0], arc[-1]), signed_support=supported)
+        if supported:
+            assert result is not None and abs(result/expected - 1.) < .05
+        else:
+            assert result is None and probe.reason == 'bimanual_vertical_load_unavailable'

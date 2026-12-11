@@ -1057,6 +1057,7 @@ def build_routing_task_bundle(
     start_mode: str = 'airborne',
     routing_cfg: dict | None = None,
     free_suspension_reset: bool = False,
+    airborne_force_servo_reset: bool = False,
 ) -> tuple[SimpleNamespace, dict, dict]:
     """Assemble a support-free routing bundle for Isaac.
 
@@ -1236,6 +1237,10 @@ def build_routing_task_bundle(
             left_pos[2] += clearance
             right_pos[2] += clearance
         left_active = np.minimum(np.asarray(left_ref['active_fingers_rad'], dtype=np.float64), [1.55, 1.00, 1.20, 1.20, 1.20, 1.20])
+        if airborne_force_servo_reset:
+            # Avoid an impulse from starting the compliant cable inside a
+            # fully preloaded grasp before the first tactile control sample.
+            left_active[1:] -= .045
         right_active = np.asarray(right_ref['active_fingers_rad'], dtype=np.float64)
         left_anchor = left_pos.copy()
         right_anchor = right_pos.copy()

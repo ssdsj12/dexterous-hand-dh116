@@ -5,6 +5,57 @@ from collections import deque
 import numpy as np
 
 
+class TerminalRegraspLock:
+    """Retain a settled, stereo-supported material target through hand occlusion."""
+
+    def __init__(self):
+        self.samples = deque(maxlen=3)
+        self.locked = None
+
+    def observe(self, now, anchor, point, tangent):
+        length = np.linalg.norm(tangent)
+        if length < .008 or not np.isfinite([anchor, point, tangent]).all():
+            return
+        direction = tangent/length
+        if self.samples and now <= self.samples[-1][0]:
+            return
+        if any(now-t > 2.80 or np.linalg.norm(anchor-a) > .005
+               or np.linalg.norm(point-p) > .012 or direction@d < .96
+               for t,a,p,d in self.samples):
+            self.samples.clear()
+        self.samples.append((now,np.copy(anchor),np.copy(point),direction))
+        if len(self.samples) == 3:
+            stable_anchor, stable_point, stable_direction = (
+                np.median([sample[i] for sample in self.samples],axis=0) for i in (1,2,3))
+            self.locked = (now,stable_anchor,stable_point,stable_direction)
+
+    def target(self, now, anchor):
+        if self.locked is None:
+            return None
+        stamp, stationary_anchor, point, direction = self.locked
+        if now-stamp > 5.95 or np.linalg.norm(anchor-stationary_anchor) > .012:
+            self.locked = None
+            self.samples.clear()
+            return None
+        return point,direction
+
+
+    def contact_stations(self, now, anchor, center, pads, station, spacing):
+        target = self.target(now,anchor)
+        if target is None:
+            return None
+        point,direction = target
+        if np.linalg.norm(center-point) > .014:
+            return None
+        offsets = np.asarray(pads)-point
+        axial = offsets@direction
+        radial = offsets-axial[:,None]*direction
+        if (np.linalg.norm(radial,axis=1).max() > .028
+                or abs(axial.mean()) > spacing or np.ptp(axial) > .035):
+            return None
+        return station+axial
+
+
 class TabletopPickupLock:
     """Freeze the table-plane probes after three consistent stereo observations."""
 
@@ -73,6 +124,82 @@ def carry_closure_frozen(gap, loads):
     """Hold the current flexion targets in the usable force band or at the gap floor."""
     low_n, high_n = AIRBORNE_PINCH_DEADBAND_N
     return gap <= AIRBORNE_PINCH_GAP_FLOOR_M or (min(loads) >= low_n and max(loads) <= high_n)
+
+
+def handoff_pinch_feedback(previous, measured):
+    """Smooth ordinary carry feedback while preserving immediate safety responses."""
+    measured = np.asarray(measured, dtype=float)
+    if previous is None or measured.min() < .35 or measured.max() > 2.55:
+        return measured
+    return np.asarray(previous) + .45 * (measured - previous)
+
+
+def pinch_preload_relief(gap, shrink, loads, lead, *, after_palm_contact=False):
+    """Reduce queued flexion only with enough force reserve before touch."""
+    if after_palm_contact or min(loads) < 1.45 or max(loads) > 2.55:
+        return np.zeros(2)
+    creeping = gap < .0178 and (shrink >= .00001 or gap <= .01755)
+    fast_creep = gap <= .0185 and shrink >= .000045
+    if not (creeping or fast_creep):
+        return np.zeros(2)
+    return np.clip(np.asarray(lead) - .0055, 0., .00035)
+
+
+class AdmittanceFingerController:
+    """Filtered force feedback with independent jaw and power-wrap channels."""
+
+    def __init__(self):
+        self.filtered_n = None
+
+    def _feedback(self, loads, cap):
+        loads = np.asarray(loads, dtype=float)
+        previous = loads if self.filtered_n is None else self.filtered_n
+        filtered = previous + .40*(loads-previous)
+        # Only the exceptional channel bypasses filtering.
+        self.filtered_n = np.where((loads > cap) | (loads < .35), loads, filtered)
+        return self.filtered_n, self.filtered_n-previous
+
+    @staticmethod
+    def _compliant_target(previous, measured, step, limits, close_rad, open_rad):
+        target = np.clip(previous+step, measured-open_rad, measured+close_rad)
+        target = np.minimum(target, limits)
+        return previous+np.clip(target-previous, -.020, .020)
+
+    def pinch(self, previous, measured, loads, *, bounds=None, target_n=1.55, cap_n=2.85,
+              oppose_weak_thumb=True):
+        force, rate = self._feedback(loads, cap_n)
+        step = np.clip(.0016*(target_n-force)-.0010*rate, -.0014, .0024)
+        overload = np.asarray(loads) > cap_n
+        step[overload] = np.minimum(step[overload], -.0012)
+        result = np.array(previous, dtype=float, copy=True)
+        lo_arr, hi_arr = (np.array([.255, .802]), np.array([.305, .885])) if bounds is None else (
+            np.asarray(bounds[0], dtype=float), np.asarray(bounds[1], dtype=float))
+        lower = np.minimum(result[1:3], lo_arr)
+        result[1:3] = np.maximum(lower, self._compliant_target(
+            result[1:3], measured[1:3], step, hi_arr, .024, .006))
+        if oppose_weak_thumb and loads[1] >= .30 and loads[0] < .45:
+            result[0] -= min(.003*(1.-loads[0]/.45), max(0., result[0]-.260))
+        return result
+
+    def power_grasp(self, previous, measured, limits, palm_n, total_n, digits):
+        digits = np.asarray(digits, dtype=float)
+        force, rate = self._feedback(np.r_[palm_n, digits[1:5]], np.r_[9.8, np.full(4, 2.)])
+        step = np.empty(5)
+        gain0, cap0 = (.0018, .0055) if palm_n < 5.5 else (.0012, .0032)
+        step[0] = np.clip(gain0*(7.6-force[0])-.0008*rate[0], -.004, cap0)
+        step[1:] = np.clip(.006*(.55-force[1:])-.0010*rate[1:], -.002, .0028)
+        unloaded = digits[1:5] < .15
+        overload = max(palm_n-9.8, total_n-13.5)
+        if overload > 0.:
+            step[0] = -min(.008, .0015+.0020*overload)
+            step[1:] = np.where(unloaded, 0., np.minimum(step[1:], 0.))
+        elif total_n < 13.5:
+            step[1:] = np.where(unloaded, np.maximum(.0018, step[1:]), step[1:])
+        result = np.array(previous, dtype=float, copy=True)
+        result[1:] = self._compliant_target(result[1:], measured[1:], step, limits[1:], .030, .016)
+        result[2:] = np.where(unloaded, np.maximum(result[2:], np.minimum(previous[2:], measured[2:])),
+                              result[2:])
+        return result
 
 
 def handoff_lift_inhibited(slip_or_falling, grip_unsafe):
@@ -196,7 +323,13 @@ class AirborneStubLock:
         if self._release_windows >= 4:
             self.clear()
 
-    def retained(self, tick, *, station_m):
+    def retained(self, tick, *, station_m, registered=False):
+        # During a registered grasp the endpoints of the reconstructed arc
+        # can re-index behind the peg even when the observed stub and grip persist.
+        # Actual release and corroborated changes in stub length still clear it.
+        if registered:
+            self._slip_windows = 0
+            return self.length_m
         if self.length_m is None or tick <= self._last_slip_tick:
             return self.length_m
         if self.station_m is None and station_m is not None:
@@ -289,6 +422,8 @@ def compact_entry_underreach(envelope, pocket, observed_arc, table_z, wire_radiu
 
 
 EMPTY_HANDOFF_OUTBOARD_M = .065
+EMPTY_HANDOFF_RISE_M = .085
+EMPTY_HANDOFF_MIN_WRIST_RISE_M = .076
 CAUSAL_BORE_LIGHT_CONTACT_N = .45
 
 
@@ -297,11 +432,37 @@ def empty_handoff_lift(origin, elapsed_s):
     retreat = float(np.clip(elapsed_s/.85, 0., 1.))
     rise = float(np.clip((elapsed_s-.85)/1.45, 0., 1.))
     retreat = EMPTY_HANDOFF_OUTBOARD_M*retreat*retreat*(3.-2.*retreat)
-    rise = .070*rise*rise*(3.-2.*rise)
+    rise = EMPTY_HANDOFF_RISE_M*rise*rise*(3.-2.*rise)
     return rise, np.asarray(origin)+[retreat, 0., rise]
 
 
-def handoff_wire_rise(observed_rise, fk_rise, *, retained, visible_fraction):
+def airborne_left_hold_target(target, measured, limit, *, palm_n, total_n, seating=False, digit_loads=None):
+    """Regulate the suspended grasp with a deadband and bounded target steps."""
+    updated = np.array(target, dtype=float, copy=True)
+    measured = np.asarray(measured)
+    limit = np.asarray(limit)
+    overload = max(palm_n - 9.0, total_n - 12.0)
+    if overload > 0. and total_n >= 6.:
+        relief = min(.0038, .0012 + .0026*overload)
+        updated[1:] = np.maximum(updated[1:] - relief, np.minimum(updated[1:], measured[1:] - .004))
+    elif (palm_n < 5.2 or total_n < 9.2) and palm_n <= 9.0 and total_n <= 12.0:
+        step = .0028 if seating else .0018
+        # Retain finite servo authority under load without accumulating a large lead.
+        lead = .022 if seating else .021
+        advance = np.minimum.reduce([limit, updated + step, measured + lead])
+        updated = np.maximum(updated, advance)
+    if digit_loads is not None and overload <= 0. and max(digit_loads[1:], default=0.) < .10:
+        # Seat the four caging fingers without tightening the already loaded thumb.
+        advance = np.minimum.reduce([limit[2:], np.asarray(target)[2:] + .0015, measured[2:] + .021])
+        updated[2:] = np.maximum(updated[2:], advance)
+    return updated
+
+
+def handoff_wire_rise(observed_rise, fk_rise, *, retained, visible_fraction, empty_right_outboard=False):
+    if retained and empty_right_outboard:
+        # Global visibility can be high while the supported material station
+        # is occluded. Reserve pocket seating travel in the tactile FK bound.
+        return max(observed_rise, fk_rise-.018)
     if retained and visible_fraction <= .20:
         return max(observed_rise, fk_rise-.003)
     return observed_rise
@@ -345,6 +506,7 @@ class PowerEntry:
         self.cradle_tactile_confirmed = False
         self.reopen_requested = False
         self.wrap_preload_ceiling = None
+        self.wrap_force_recovery_windows = 0
         self.seat_x = None
         self.seat_z = None
         self.seat_extension_m = 0.
@@ -363,12 +525,22 @@ class PowerEntry:
     def standby_target(target, outside_x, *, under_wire=False, extra_drop_m=0.):
         return np.array([outside_x, target[1], target[2] - (.010 + extra_drop_m if under_wire else 0.)])
 
-    def standby_step(self, wrist, target, outside_x, *, under_wire=False):
+    def standby_step(self, wrist, target, outside_x, *, under_wire=False, step_m=.003):
         goal = self.standby_target(target, outside_x, under_wire=under_wire, extra_drop_m=self.extra_drop_m)
         cmd = wrist.copy()
         self.ready = False
         if abs(wrist[0] - outside_x) > .003:
-            cmd[0] += np.clip(outside_x - wrist[0], -.003, .003)
+            cmd[0] += np.clip(outside_x - wrist[0], -step_m, step_m)
+        elif step_m > .003:
+            need_y = abs(wrist[1] - goal[1]) > .003
+            need_z = abs(wrist[2] - goal[2]) > .0025
+            if need_y or need_z:
+                if need_y:
+                    cmd[1] += np.clip(goal[1] - wrist[1], -step_m, step_m)
+                if need_z:
+                    cmd[2] += np.clip(goal[2] - wrist[2], -step_m, step_m)
+            else:
+                self.ready = True
         elif abs(wrist[1] - goal[1]) > .003:
             cmd[1] += np.clip(goal[1] - wrist[1], -.003, .003)
         elif abs(wrist[2] - goal[2]) > .0025:
@@ -451,12 +623,65 @@ class PowerEntry:
             self.scoop_active = True
         return .62 if self.scoop_active else 0.
 
-    def limit_wrap_preload(self, target, measured, total, *, opposing):
-        if self.wrap_preload_ceiling is None and opposing and total >= 4.:
-            self.wrap_preload_ceiling = np.asarray(measured).copy()
+    def limit_wrap_preload(self, target, measured, total, *, opposing, palm=0., thumb_reseat=False,
+                           loaded_digits=None, digit_loads=None):
+        if self.wrap_force_limit(palm, total):
+            self.wrap_force_recovery_windows = 0
+            if self.wrap_preload_ceiling is None:
+                self.wrap_preload_ceiling = np.asarray(measured).copy()
+        elif digit_loads is None and self.wrap_preload_ceiling is not None and not opposing:
+            self.wrap_force_recovery_windows = (
+                self.wrap_force_recovery_windows + 1 if palm < 1.5 and total < 2.75 else 0)
+            if self.wrap_force_recovery_windows >= 3:
+                self.wrap_preload_ceiling = None
         if self.wrap_preload_ceiling is None:
-            return target
+            if palm < .05:
+                return target
+            # Keep soft unloaded-air finger closing brisk until a digit loads or palm >= 0.25 N;
+            # tighten command lead immediately once digits or palm carry real wrap load.
+            if loaded_digits == 0 and palm < .25:
+                lead = .055
+            else:
+                lead = .024 if palm <= 1.5 else .010 * np.clip(2.5 - palm, 0., 1.)
+            limited = target.copy()
+            limited[1:] = np.minimum(target[1:], np.asarray(measured)[1:] + lead)
+            return limited
+        if digit_loads is not None:
+            digits = np.asarray(digit_loads, dtype=float)
+            measured = np.asarray(measured)
+            ceiling = self.wrap_preload_ceiling
+            flexion = ceiling[1:]
+            loaded = digits >= .15
+            if palm > 3.5 or total > 5.0 or np.any(digits > 2.5):
+                flexion[loaded] = np.minimum(flexion[loaded], measured[1:][loaded] - .008)
+            elif palm < 2.5 and total < 4.0:
+                unloaded = ~loaded
+                flexion[unloaded] = np.minimum(
+                    target[1:][unloaded],
+                    np.minimum(measured[1:][unloaded] + .020, flexion[unloaded] + .014))
+                if unloaded[0]:
+                    ceiling[0] = min(target[0], measured[0] + .025, ceiling[0] + .018)
+                if palm < 1.5 and total < 2.75:
+                    light = loaded & (digits < .60)
+                    flexion[light] = np.minimum(
+                        target[1:][light], np.minimum(measured[1:][light] + .008, flexion[light] + .002))
+        elif palm > 3.5:
+            self.wrap_preload_ceiling[1:] = np.minimum(
+                self.wrap_preload_ceiling[1:], np.asarray(measured)[1:]-.008)
+        elif thumb_reseat and opposing and .10 <= palm <= .75 and .40 <= total < .85:
+            # Two supported fingers can retain the cable while the thumb
+            # finishes seating after an earlier force-limit event.
+            self.wrap_preload_ceiling[1] = min(target[1], measured[1] + .024,
+                                               self.wrap_preload_ceiling[1] + .006)
         return np.minimum(target, self.wrap_preload_ceiling)
+
+    @staticmethod
+    def wrap_force_limit(palm, total):
+        return palm >= 2.5 or total >= 4.
+
+    def wrap_motion_limited(self, palm, total):
+        # Keep wrist seating paused until the flexion cap has recovered.
+        return self.wrap_preload_ceiling is not None or self.wrap_force_limit(palm, total)
 
     def retain_caught_cable(self, contacts, *, right_lost_windows, cable_clear, opposing_support=False):
         if not cable_clear or contacts.get('table_n', 0.) > .75 or right_lost_windows <= 0:
@@ -529,7 +754,7 @@ class PowerEntry:
         empty_air = fast_transit and digits == 0 and palm_n < .02
         if empty_air:
             progress = np.clip((abs(gap[0])-.006)/.019, 0., 1.)
-            speed = .0022 + (.010-.0022)*progress
+            speed = .0022 + (.011-.0022)*progress
         align_tolerance = .006 if empty_air else .0045 if compact_cradle else .002
         if self.vertical_entry or np.linalg.norm(gap[:2]) <= align_tolerance:
             self.vertical_entry = True
@@ -616,41 +841,48 @@ def empty_handoff_outboard(origin, wrist, points, pegs, *, axis, other_points=No
     """Find a measured-envelope escape that also permits the full vertical lift."""
     if not pegs:
         return None
-    lift = np.array([0., 0., max(0., origin[2]+.070-wrist[2])])
+    lift = np.array([0., 0., max(0., origin[2]+EMPTY_HANDOFF_RISE_M-wrist[2])])
     peg_y = np.mean([peg.center_m[1] for peg in pegs])
     direction = 1. if wrist[1] >= peg_y else -1.
     lateral_options = (0., .020, .035, .050)
     if other_points is not None:
         direction = 1. if wrist[1] >= np.mean(other_points,axis=0)[1] else -1.
         lateral_options = (0., .025, .035, .045)
-    for lateral in lateral_options:
-        for sign in (direction, -direction) if lateral else (direction,):
-            goal = np.array([origin[0]+.075, origin[1]+lateral*sign, wrist[2]])
-            shift = goal-wrist
-            if other_points is not None:
-                advance = np.array([shift[0],0.,0.])
-                side = shift-advance
-                constraints = dict(table_z=table_z,front_x=front_x,pegs=pegs,peg_axis=axis,
-                                   separating_hands=True,separating_pegs=True)
-                if hand_bounds is None:
-                    horizontal_clear = (handoff_clearance(points,other_points,advance,**constraints)
-                        and handoff_clearance(points+advance,other_points,side,**constraints))
-                    final_bounds = None
+    for outboard in (.075, .090, .105, .125):
+        for lateral in lateral_options:
+            for sign in (direction, -direction) if lateral else (direction,):
+                goal = np.array([origin[0]+outboard, origin[1]+lateral*sign, wrist[2]])
+                shift = goal-wrist
+                if other_points is not None:
+                    advance = np.array([shift[0],0.,0.])
+                    side = shift-advance
+                    constraints = dict(table_z=table_z,front_x=front_x,pegs=pegs,peg_axis=axis,
+                                       separating_hands=True,separating_pegs=True)
+                    if hand_bounds is None:
+                        horizontal_clear = (handoff_clearance(points,other_points,advance,**constraints)
+                            and handoff_clearance(points+advance,other_points,side,**constraints))
+                        final_bounds = None
+                    else:
+                        moving, receiving = hand_bounds
+                        horizontal_clear = handoff_clearance(
+                            points, other_points, shift, hand_bounds=hand_bounds, **constraints,
+                        ) or (
+                            handoff_clearance(points, other_points, advance, hand_bounds=hand_bounds, **constraints)
+                            and handoff_clearance(points + advance, other_points, side,
+                                                  hand_bounds=(moving + advance, receiving), **constraints)
+                        )
+                        final_bounds = (moving+shift,receiving)
+                    if not horizontal_clear or not handoff_clearance(
+                            points+shift,other_points,np.zeros(3),table_z=table_z,front_x=front_x,
+                            hand_bounds=final_bounds):
+                        continue
                 else:
-                    moving, receiving = hand_bounds
-                    horizontal_clear = handoff_clearance(points,other_points,shift,hand_bounds=hand_bounds,**constraints)
-                    final_bounds = (moving+shift,receiving)
-                if not horizontal_clear or not handoff_clearance(
-                        points+shift,other_points,np.zeros(3),table_z=table_z,front_x=front_x,
-                        hand_bounds=final_bounds):
-                    continue
-            else:
-                start, swept, finish = peg_handoff_clearance(points,shift,pegs,axis=axis)
-                separating = ((start >= 0.) & (swept >= start-1.e-9) & (finish > start))
-                if not np.all((swept >= .025) | separating):
-                    continue
-            if peg_handoff_clearance(points+shift,lift,pegs,axis=axis).min() >= .045:
-                return goal
+                    start, swept, finish = peg_handoff_clearance(points,shift,pegs,axis=axis)
+                    separating = ((start >= 0.) & (swept >= start-1.e-9) & (finish > start))
+                    if not np.all((swept >= .025) | separating):
+                        continue
+                if peg_handoff_clearance(points+shift,lift,pegs,axis=axis).min() >= .045:
+                    return goal
     return None
 
 
