@@ -32,7 +32,7 @@ def test_no_retired_production_modules_remain():
     sources = [p for p in package.rglob('*') if p.is_file() and '__pycache__' not in p.parts]
     routing = {package / name for name in (
         "env/routing.py", "env/routing_evidence.py", "env/routing_stereo_replay.py",
-        "physics/bore.py", "physics/routing_cantilever.py", "physics/routing_perception.py",
+        "physics/bore.py", "physics/ei_integral.py", "physics/routing_cantilever.py", "physics/routing_perception.py",
         "physics/stereo_dlo_net.py", "rl/routing.py", "rl/routing_bypass.py", "rl/routing_data.py",
         "rl/routing_handoff.py", "rl/routing_state.py",
         "rl/cosserat_fgn.py", "rl/routing_mpc.py",

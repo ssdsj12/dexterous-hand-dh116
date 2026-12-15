@@ -3909,3 +3909,109 @@ def test_r71_upstream_tangent_and_rigid_tip_transport_preserve_the_short_stub():
     moved = transport_cantilever(previous,grip,np.eye(3),grip+[.01,0.,0.],rot)
     np.testing.assert_allclose(moved[0],grip+[.01,0.,0.])
     np.testing.assert_allclose(moved[1]-moved[0],rot@(previous[1]-grip))
+
+
+def _noisy_ei_span(material):
+    # Integrate a spatial rod independently of the small-slope inverse model.
+    from scipy.integrate import solve_ivp
+    import numpy as np
+
+    eye = np.array([1.42, -.03, 1.36])
+    length = .43
+    q = np.array([0., 0., -.55])
+    force = np.array([0., -.94, -.1155])
+    initial_tangent = np.array([0., 1., .20])
+    initial_moment = [.008 if material == .003 else -.021, 0., 0.]
+
+    def equilibrium(s, state):
+        tangent, moment = state[3:6], state[6:]
+        return np.r_[tangent, np.cross(moment/material, tangent), -np.cross(tangent, force-s*q)]
+
+    initial = np.r_[.61, -.02, .71, initial_tangent/np.linalg.norm(initial_tangent), initial_moment]
+    grid = np.linspace(0., length, 51)
+    reference = solve_ivp(equilibrium, (0., length), initial, t_eval=grid, rtol=1.e-10, atol=1.e-12).y[:3].T
+    anchors = reference[[0, -1]]
+    loads = np.stack((-force, force-length*q)) - np.array([.49, .08])[:, None]*q
+    kept = np.r_[7:17, 19:32, 34:44]
+    segments = np.repeat([2, 3, 4], [10, 13, 10])
+    generator = np.random.default_rng(192)
+    for tick in range(48):
+        xyz = reference[kept]
+        rays = (xyz-eye)/np.linalg.norm(xyz-eye, axis=1)[:, None]
+        depth_error = np.choose(segments-2, [.030, -.018, .035])
+        points = xyz + rays*depth_error[:, None] + generator.normal(0., .00035, xyz.shape)
+        yield dict(loads=loads, points=points, anchors=anchors, stations=(.49, .92),
+                   length_m=1., nominal_weight_n=.55, settled=True,
+                   camera_origin=eye, segment_ids=segments)
+
+
+@pytest.mark.parametrize("material", [.003, .009])
+def test_ei_refinement_votes_and_reprojection(material):
+    import numpy as np
+    from dh116.physics.ei_integral import IntegralEIProbe, _EI_GRID
+
+    probes = [IntegralEIProbe(), IntegralEIProbe(refinement="visual"), IntegralEIProbe(refinement="joint")]
+    for tick, observation in enumerate(_noisy_ei_span(material)):
+        coarse, visual, joint = [p.observe(tick, **observation) for p in probes]
+        if joint.get("refined"):
+            assert tick in (7, 15, 23)
+            assert joint["grid_ei_nm2"] == coarse["ei_nm2"]
+            assert joint["refined_score"] < joint["grid_score"]
+            assert joint["evaluations"] <= 12
+            i = int(np.searchsorted(_EI_GRID, coarse["ei_nm2"]))
+            assert _EI_GRID[i-1] <= joint["ei_nm2"] <= _EI_GRID[i+1]
+        if joint["locked_nm2"] is not None:
+            break
+    assert [p.lock_tick for p in probes] == [23]*3
+    assert coarse["locked_nm2"] in _EI_GRID
+    assert abs(joint["locked_nm2"]-material) < abs(coarse["locked_nm2"]-material)
+    assert joint["locked_nm2"] != visual["locked_nm2"]
+
+
+def test_ei_refinement_rejects_unobservable_and_falls_back_on_failure(monkeypatch):
+    import numpy as np
+    from dh116.physics import ei_integral as ei
+
+    with pytest.raises(ValueError):
+        ei.IntegralEIProbe(refinement="unknown")
+    calls = []
+
+    def failed(*args, **kwargs):
+        calls.append(1)
+        raise np.linalg.LinAlgError("degenerate trial")
+
+    monkeypatch.setattr(ei, "minimize_scalar", failed)
+    probe = ei.IntegralEIProbe(refinement="joint")
+    anchors = np.array([[0., 0., .5], [.42, 0., .5]])
+    for i in range(8):
+        r = probe.observe(i, [[0., 0., .3], [0., 0., .25]], points=np.linspace(*anchors, 61),
+                          anchors=anchors, stations=(.46, .88), length_m=1., nominal_weight_n=.55,
+                          settled=True, camera_origin=np.array([.2, 0., 1.5]))
+    assert r["status"] == "bending_unobservable" and not calls and not probe.candidates
+
+    probe = ei.IntegralEIProbe(refinement="joint")
+    for i, observation in enumerate(_noisy_ei_span(.009)):
+        r = probe.observe(i, **observation)
+        if i == 7:
+            break
+    assert calls == [1] and not r["refined"] and r["ei_nm2"] == r["grid_ei_nm2"]
+    assert probe.observe(8, **dict(observation, slip_detected=True))["status"] == "material_slip"
+    assert not probe.candidates
+
+
+def test_ei_joint_votes_never_rescue_bad_grid_or_drop_good_grid():
+    import numpy as np
+    from dh116.physics.ei_integral import IntegralEIProbe
+
+    for coarse, refined, expected in [
+        ([.008, .009, .010], [.0077, .009, .0103], .009),
+        ([.0077, .009, .0103], [.008, .009, .010], None),
+    ]:
+        probe = IntegralEIProbe(refinement="joint")
+        for i, (grid, value) in enumerate(zip(coarse, refined)):
+            probe.accept_candidate(8*i, value, np.zeros((2, 3)), np.zeros(2), grid_ei_nm2=grid)
+        assert probe.locked_nm2 == expected
+        if expected is None:
+            assert probe.lock_guard == "inconsistent_votes"
+        else:
+            assert probe.lock_source == "baseline_inconsistent_refinement"
