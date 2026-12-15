@@ -19494,5 +19494,46 @@
     "camera_exit_counts": {
       "-11": 30
     }
+  },
+  "routing_shared_ei_20261215": {
+    "date": "2026-12-15",
+    "scope": "Project source snapshot, CPU tests and recorded EI vote replay only",
+    "default": "joint",
+    "comparison": "--ei-refinement grid",
+    "cpu": {
+      "passed": 1442,
+      "skipped": 14,
+      "failed": 0
+    },
+    "recorded_vote_replay": {
+      "source": "R212-R217 matched three-vote locks, original anchors, stations, loads and slip",
+      "reference_ei_nm2": 0.009,
+      "black": {
+        "locks": 8,
+        "grid_mape_pct": 11.949,
+        "joint_mape_pct": 10.3945,
+        "better": 5,
+        "worse": 0
+      },
+      "orange": {
+        "locks": 22,
+        "grid_mape_pct": 4.6226,
+        "joint_mape_pct": 4.3772,
+        "better": 4,
+        "worse": 1
+      }
+    },
+    "native_rerun": false,
+    "strict_qualification": false,
+    "source_sha256": {
+      "src/dh116/physics/routing_cantilever.py": "39b36be93aa84423f3215eef5f772bc4e7c621c3d492cc35da8a6d1d7e974a7c",
+      "src/dh116/rl/routing_handoff.py": "402ecc4da2b14e9e8a560cd813104d66b9433590348f141cb2e4bd3424222273",
+      "src/dh116/physics/ei_integral.py": "f7dbcf6cbcb59e90f7a2fea25ff87369b447de8caefe5a6feb5b71b3d1d4f8f6",
+      "src/dh116/physics/routing_perception.py": "986a1e04701d0bf067773135aa2ebfce3113a706cf7f9cfcbade0a84bee7b214",
+      "src/dh116/physics/solver.py": "bb5643140fc17adfe4edfef8f907f362bd8543abe09aec5c99a290fb48dbfd04",
+      "src/dh116/physics/stereo_match.py": "fceb16388543a7763ce3dea0d5929355f1b2ccf63c4b9b4fcc504fb8544dede6",
+      "src/dh116/env/contracts.py": "a2906684089f425270d0b55856c96661a6c3f74ab4ac7b079cb32f631db06cd0",
+      "src/dh116/rl/routing_mpc.py": "d3e5635e1b68ee37056101e5f1c65ef1db52fadcb30ebcf1794a2c903a707840"
+    }
   }
 }

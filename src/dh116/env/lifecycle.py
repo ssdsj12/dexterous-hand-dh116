@@ -161,8 +161,9 @@ BOUNDARY_VERSION = 'dh116-pinch-import-boundary-v3'
 
 def scene_lanes(count, table_size, *, min_spacing_m=0.):
     size = np.asarray(table_size, dtype=float)
-    if count not in (2, 32, 64, 128, 512, 1024, 2048, 4096) or size.shape != (3,) or (not np.isfinite(size).all()) or (size <= 0).any():
-        raise ValueError('2, 32, 64, 128, 512, 1024, 2048 or 4096 lanes and a positive original table size required')
+    counts = (2, 4, 6, 32, 64, 128, 512, 1024, 2048, 4096)
+    if count not in counts or size.shape != (3,) or not np.isfinite(size).all() or (size <= 0).any():
+        raise ValueError(f'expected lane count in {counts} and a positive original table size')
     columns = nativ_sessi__math.ceil(nativ_sessi__math.sqrt(count))
     spacing = max(float(max(size[:2]) + 1.0), float(min_spacing_m))
     width = max(3, len(str(count - 1)))

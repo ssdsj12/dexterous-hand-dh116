@@ -127,6 +127,11 @@ class BypassReleaseController:
         self._enter_phase(BypassPhase.COLLISION_FREE_RETREAT)
         return True
 
+    def replan_retreat(self) -> None:
+        if self.phase is BypassPhase.COLLISION_FREE_RETREAT:
+            self._retreat_clearance_m = None
+            self._enter_phase(BypassPhase.PALM_RELEASE)
+
     def begin_regrasp(self) -> bool:
         if self.phase is not BypassPhase.COLLISION_FREE_RETREAT or self._rollback_hold:
             return False

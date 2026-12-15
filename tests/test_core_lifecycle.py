@@ -338,7 +338,7 @@ def test_native_session_restores_arguments_and_closes_after_post_launch_import_f
     assert events == [('launch', ('teacher',)), ('close', {'wait_for_replicator': False})]
 
 
-@pytest.mark.parametrize(('count', 'columns', 'width'), [(512, 23, 3), (1024, 32, 4), (2048, 46, 4), (4096, 64, 4)])
+@pytest.mark.parametrize(('count', 'columns', 'width'), [(4, 2, 3), (6, 3, 3), (512, 23, 3), (1024, 32, 4), (2048, 46, 4), (4096, 64, 4)])
 def test_scene_lanes_order_and_stage_paths(count, columns, width):
     from dh116.env.lifecycle import scene_lanes
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-15 · Route 1 project snapshot
+
+- Include the tabletop routing controller, belief updates, spatial cantilever checks, perception, handoff, motion planning and their regression tests.
+- Default to shared three-window EI refinement with fixed moment normalization. Preserve the grid lock when no verified improvement is available. Use `--ei-refinement grid` for comparisons.
+- CPU suite passed 1442 tests with 14 skipped. Replayed 30 previously locked cases. Native end-to-end qualification is pending.
+
+## Route 1 tabletop EI
+
+- Publish and freeze a qualified first-pickup EI for the routing controller and material model at the same decision point, including when the current wire reconstruction or fusion context is unavailable.
+- Require fresh bimanual geometry from the current control window for tabletop EI wrist adjustment. Preserve the prior optical measurements for diagnostics and pause adjustment after rejected or missing observations.
+- Update the tabletop suspension regressions for the calibrated span and independent anchors. The affected CPU suites and 24D/371D contract checks passed 544 tests. The existing r139f native exit `-11` after `App.close()` remains a separate diagnostic.
+
 ## Route 1 maintenance
 
 - Remove retired teacher/student CLI entry points and learned routing execution. Retain the native solver loader, FGN data assembly, and stereo capture/replay.
